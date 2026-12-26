@@ -12,7 +12,7 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
-from typing import Any
+from typing import Any, Callable
 import zlib
 
 import numpy as np
@@ -23,7 +23,7 @@ import pytest
 
 from workpaper_engine.native_editor import cff_fonts, fonts
 from workpaper_engine.native_editor.api import native_edit_apply, native_edit_inspect, native_edit_preview
-from workpaper_engine.native_editor.cff_fonts import CffFont, build_cid_subset, same_glyph
+from workpaper_engine.native_editor.cff_fonts import _STD_STRINGS, CffFont, build_cid_subset, same_glyph
 from workpaper_engine.native_editor.fonts import OpenTypeCffFace, TrueTypeFace, get_bundled_font_face
 from workpaper_engine.native_editor.models import NativeEditRefusal
 
@@ -150,7 +150,9 @@ def _name_keyed_cff(
     names = [_glyph_name(ch).encode() for ch in chars]
     head = b"\1\0\4\4" + _index([b"CorpusSerif"])
     strings = _index(names) + _index([])
-    charset = b"\0" + struct.pack(f">{len(names)}H", *(391 + i for i in range(len(names))))
+    charset = b"\0" + struct.pack(f">{len(names)}H", *(
+        _STD_STRINGS.index(name.decode()) if name.decode() in _STD_STRINGS else 391 + i for i, name in enumerate(names)
+    ))
     keep = lambda charstring: charstring  # noqa: E731
     glyphs = _index(
         [(change or {}).get(ch, keep)(font.glyph(g).charstring) for ch, g in zip(["", *chars], gids)]
@@ -577,8 +579,9 @@ def test_a_mac_table_does_not_stand_in_for_the_unicode_table(tmp_path: Path, mon
     [
         lambda data: data[:-1] + b"\x0c\x00" + data[-1:],
         lambda _data: b"\x8b\x8b" + b"\x1c\x00\x61" + b"\x1c\x00\x6f" + b"\x0e",
+        lambda _data: b"\x8b\x8c\x01" + b"\x8b\x8b" + b"\x1c\x00\x61" + b"\x1c\x00\x6f" + b"\x0e",
     ],
-    ids=["old-hint", "two-glyph-accent"],
+    ids=["old-hint", "two-glyph-accent", "two-glyph-accent-with-a-hint"],
 )
 def test_a_glyph_that_cannot_be_compared_can_still_be_reused(
     charstring: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -586,6 +589,8 @@ def test_a_glyph_that_cannot_be_compared_can_still_be_reused(
     _install(monkeypatch)
     chars = "".join(sorted(set(BEFORE)))
     pdf = _cff_sample(_name_keyed_cff(_cff_parts()[1], chars, change={"u": charstring}))
+    without = _cff_sample(_name_keyed_cff(_cff_parts()[1], chars, change={"u": lambda _data: b"\x0e"}))
+    assert (_ink(pdf) != _ink(without)).any(), "the renderer draws the character"
     out, result = _edit(pdf, tmp_path, SHUFFLED)
     assert {plan["tier"] for plan in result["fontPlans"].values()} == {"exact-preservation"}
     assert _read_back(out, tmp_path) == [SHUFFLED] * 2
@@ -594,8 +599,10 @@ def test_a_glyph_that_cannot_be_compared_can_still_be_reused(
 @needs_cff
 @pytest.mark.parametrize(
     "charstring",
-    [b"", b"\x1c\x00", b"\x8b\x0a\x0e", b"\x8b\x02\x0e", b"\x8b\x8b\x8b\x8c\x0e"],
-    ids=["empty", "cut short", "missing subroutine", "reserved operator", "accent without its parts"],
+    [
+        b"", b"\x1c\x00", b"\x8b\x0a\x0e", b"\x8b\x02\x0e", b"\x8b\x8b\x8b\x8c\x0e", b"\xef\xef\x15\xef\xef\x05\x0e",
+    ],
+    ids=["empty", "cut short", "missing subroutine", "reserved operator", "accent without its parts", "only a line"],
 )
 def test_a_damaged_glyph_is_asked_about(charstring: bytes, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The renderer leaves a gap there, so 725 would print as 25."""
@@ -609,24 +616,22 @@ def test_a_damaged_glyph_is_asked_about(charstring: bytes, tmp_path: Path, monke
     assert _asked(pdf, tmp_path, BEFORE.replace("1", "7"))[0]["characters"] == ["7"]
 
 
-@pytest.mark.parametrize(
-    "glyph",
-    [
-        struct.pack(">hhhhh", 3, 0, 0, 900, 900),
-        struct.pack(">hhhhh", 0, 0, 0, 0, 0),
-        struct.pack(">hhhhhHHbb", -1, 0, 0, 900, 900, 2, 60000, 0, 0),
-    ],
-    ids=["cut short", "no outline", "built from a missing glyph"],
-)
-def test_a_damaged_truetype_glyph_is_asked_about(
-    glyph: bytes, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _install(monkeypatch)
+def _composite(*parts: tuple[int, int, bytes]) -> bytes:
+    """A TrueType glyph built from (glyph, scale flags, scale) parts."""
+    more = [0x20] * (len(parts) - 1) + [0]
+    return struct.pack(">hhhhh", -1, 0, 0, 900, 900) + b"".join(
+        struct.pack(">HHbb", 2 | flags | go_on, gid, 0, 0) + scale for (gid, flags, scale), go_on in zip(parts, more)
+    )
+
+
+def _truetype_sample(change: Callable[[dict[str, int]], dict[int, bytes]]) -> bytes:
+    """A font with a 7 the page doesn't use yet. change gets {character: glyph}."""
     face = get_bundled_font_face("Liberation Sans")
     subset = TrueTypeFace(fonts.build_truetype_subset(face, {*BEFORE, "7"})[0])
     tables = _tables(subset)
     glyphs = [subset.glyph_bytes(gid) for gid in range(subset.num_glyphs)]
-    glyphs[subset.unicode_cmap()[ord("7")]] = glyph
+    for gid, data in change({chr(cp): gid for cp, gid in subset.unicode_cmap().items()}).items():
+        glyphs[gid] = data
     glyphs = [data + b"\0" * (-len(data) % 4) for data in glyphs]
     head = bytearray(tables[b"head"])
     struct.pack_into(">h", head, 50, 1)
@@ -634,11 +639,71 @@ def test_a_damaged_truetype_glyph_is_asked_about(
         b"glyf": b"".join(glyphs), b"head": bytes(head),
         b"loca": struct.pack(f">{len(glyphs) + 1}I", *(sum(map(len, glyphs[:i])) for i in range(len(glyphs) + 1))),
     }
-    pdf = _simple_pdf(
+    return _simple_pdf(
         BEFORE, "".join(sorted({*BEFORE, "7"})), name="AAAAAB+ClientSans", codec="cp1252", encoding="WinAnsiEncoding",
         subtype="/TrueType", key="/FontFile2", program=_sfnt(b"\0\1\0\0", tables), width_of=_truetype_width(face),
     )
+
+
+@pytest.mark.parametrize(
+    "glyph",
+    [
+        lambda _g: struct.pack(">hhhhh", 3, 0, 0, 900, 900),
+        lambda _g: struct.pack(">hhhhh", 0, 0, 0, 0, 0),
+        lambda _g: struct.pack(">hhhhhHHBB4h", 1, 0, 0, 900, 900, 1, 0, 1, 1, 100, 400, 100, 800),
+        lambda _g: _composite((60000, 0, b"")),
+        lambda g: _composite((g["1"], 0, b""), (60000, 0, b"")),
+        lambda g: _composite((g["1"], 8, b"\0\0")),
+        lambda g: _composite((g[" "], 0, b"")),
+        lambda g: _composite((g["7"], 0, b"")),
+    ],
+    ids=[
+        "cut short", "no outline", "only a line", "a missing part", "a drawn and a missing part", "scaled to nothing",
+        "only a space", "built from itself",
+    ],
+)
+def test_a_damaged_truetype_glyph_is_asked_about(
+    glyph: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install(monkeypatch)
+    pdf = _truetype_sample(lambda g: {g["7"]: glyph(g)})
     assert _asked(pdf, tmp_path, BEFORE.replace("1", "7"))[0]["characters"] == ["7"]
+
+
+def test_a_character_built_from_a_drawn_part_and_a_space_is_reused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Noteworthy builds its fractions this way."""
+    _install(monkeypatch)
+    pdf = _truetype_sample(lambda g: {g["7"]: _composite((g["1"], 0, b""), (g[" "], 0, b""))})
+    text = BEFORE.replace("1", "7")
+    out, result = _edit(pdf, tmp_path, text)
+    assert {plan["tier"] for plan in result["fontPlans"].values()} == {"exact-preservation"}
+    assert _read_back(out, tmp_path) == [text] * 2
+
+
+def test_parts_inside_parts_are_checked_quickly(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each level uses the next one 200 times, so following every path would take hours."""
+    _install(monkeypatch)
+
+    def nested(g: dict[str, int]) -> dict[int, bytes]:
+        chain = [g[ch] for ch in "7Totu"]
+        return {gid: _composite(*[(part, 0, b"")] * 200) for gid, part in zip(chain, [*chain[1:], g["1"]])}
+
+    pdf = pikepdf.open(BytesIO(_truetype_sample(nested)))
+    font = pdf.pages[0].Resources.Font.F1
+    program = fonts._EmbeddedProgram(font, fonts.inspect_font_resource("/F1", font))
+    calls = 0
+    look = TrueTypeFace.glyph_bytes
+
+    def counted(face: TrueTypeFace, gid: int) -> bytes:
+        nonlocal calls
+        calls += 1
+        return look(face, gid)
+
+    monkeypatch.setattr(TrueTypeFace, "glyph_bytes", counted)
+    assert program.draws(ord("7"), "7")
+    assert calls < 100
 
 
 def test_a_glyph_the_fonts_own_table_leaves_out_must_match_too(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -172,6 +172,13 @@ class _FontDict:
     subrs: tuple[bytes, ...]
 
 
+def encloses_area(points: list[tuple[float, float]]) -> bool:
+    """False when every point is on one line, so that a filled contour leaves no mark."""
+    x0, y0 = points[0] if points else (0, 0)
+    x1, y1 = next((p for p in points if p != (x0, y0)), (x0, y0))
+    return any((x1 - x0) * (y - y0) != (x - x0) * (y1 - y0) for x, y in points)
+
+
 @dataclass(frozen=True)
 class CffGlyph:
     """One executed glyph: its advance, absolute outline, and charstring without subroutine calls."""
@@ -179,6 +186,16 @@ class CffGlyph:
     width: float
     outline: tuple[tuple[Any, ...], ...]
     charstring: bytes
+
+    @property
+    def has_area(self) -> bool:
+        """Whether filling the outline can mark the page."""
+        contours: list[list[tuple[float, float]]] = []
+        for op, *values in self.outline:
+            if op == "M":
+                contours.append([])
+            contours[-1].extend(zip(values[::2], values[1::2]))
+        return any(map(encloses_area, contours))
 
 
 class CffFont:
@@ -339,6 +356,14 @@ class CffFont:
     def gid_for_name(self, name: str) -> int | None:
         return self._gid_by_name.get(name)
 
+    def gid_for_standard_code(self, code: float) -> int | None:
+        """Glyph for a StandardEncoding code. Renderers look for the standard string's own number."""
+        from reportlab.pdfbase import _fontdata
+
+        name = _fontdata.StandardEncoding[int(code)] if code == int(code) and 0 <= code <= 255 else None
+        sid = _STD_STRINGS.index(name) if name in _STD_STRINGS else None
+        return self.charset.index(sid) if sid in self.charset and not self.is_cid else None
+
     def builtin_encoding(self) -> dict[int, int] | None:
         """{code: glyph} from the font's own encoding, or None when it uses a predefined one."""
         off = self._encoding_off
@@ -419,7 +444,7 @@ def _encode_charstring_number(value: float) -> bytes:
 class AccentedGlyph(ValueError):
     """endchar with four operands: a letter and an accent, each by its StandardEncoding code."""
 
-    def __init__(self, base: int, accent: int) -> None:
+    def __init__(self, base: float, accent: float) -> None:
         super().__init__("Accents built from two glyphs are not supported")
         self.parts = (base, accent)
 
@@ -544,8 +569,8 @@ class _Type2Run:
             elif b0 == 11:
                 return
             elif b0 == 14:
-                if len(self.stack) in (4, 5) and not self.out:
-                    raise AccentedGlyph(int(self.stack[-2]), int(self.stack[-1]))
+                if len(self.stack) == 4 or (len(self.stack) == 5 and not self.width_seen):
+                    raise AccentedGlyph(self.stack[-2], self.stack[-1])
                 self._take_width(0)
                 self._emit(b"\x0e")
                 self.ended = True

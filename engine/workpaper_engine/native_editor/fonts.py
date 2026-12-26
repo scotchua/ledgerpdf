@@ -20,7 +20,7 @@ import zlib
 import pikepdf
 from pikepdf import Array, Dictionary, Name, Stream, String
 
-from .cff_fonts import AccentedGlyph, CffFont, build_cid_subset, same_glyph
+from .cff_fonts import AccentedGlyph, CffFont, encloses_area, build_cid_subset, same_glyph
 from .content_parser import _build_simple_encoding, inspect_font_resource
 from .models import FontInfo, NativeEditRefusal
 
@@ -29,6 +29,8 @@ MAX_FONT_BYTES = 8_000_000
 MAX_REFERENCE_FONT_BYTES = 64_000_000
 # Charstring work allowed for one CFF font inside a PDF, about half a second.
 MAX_EMBEDDED_CFF_STEPS = 1_500_000
+# Glyph data looked at to tell which characters a PDF's TrueType font draws.
+MAX_INK_CHECK_BYTES = 2_000_000
 MAX_REFERENCE_FILES = 3_000
 MAX_COLLECTION_FACES = 64
 MAX_TABLES = 64
@@ -1376,6 +1378,9 @@ class _EmbeddedProgram:
         self._mapped = True
         self._names: dict[int, str] = {}
         self._builtin: dict[int, int] = {}
+        self._ink: dict[tuple[int, int], bool] = {}
+        self._ink_bytes = 0
+        self._spaces: set[int | None] | None = None
         target = font_dict
         if info.is_cid:
             descs = font_dict.get(Name("/DescendantFonts"))
@@ -1502,24 +1507,57 @@ class _EmbeddedProgram:
     def has_ink(self, gid: int) -> bool:
         if self.cff is not None:
             try:
-                return bool(self.cff.glyph(gid).outline)
+                return self.cff.glyph(gid).has_area
             except AccentedGlyph as accented:
                 # It can't be compared or copied, but it is drawn when both of its parts are.
-                from reportlab.pdfbase import _fontdata
+                gids = [self.cff.gid_for_standard_code(code) for code in accented.parts]
+                return all(part and self.cff.glyph(part).has_area for part in gids)
+        return self._truetype_ink(gid, 0)
 
-                names = [_fontdata.StandardEncoding[c] if 0 <= c <= 255 else None for c in accented.parts]
-                gids = [self.cff.gid_for_name(str(name)) for name in names]
-                return all(part and self.cff.glyph(part).outline for part in gids)
-        return self.face is not None and self._truetype_ink(self.face, gid, 0)
+    def _truetype_ink(self, gid: int, depth: int) -> bool:
+        """Each glyph is looked at once per level, however often others are built from it."""
+        known = self._ink.get((gid, depth))
+        if known is None:
+            assert self.face is not None
+            data = self.face.glyph_bytes(gid)
+            self._ink_bytes += len(data)
+            if not data or depth > 5 or self._ink_bytes > MAX_INK_CHECK_BYTES:
+                known = False
+            elif self.face.is_composite(gid):
+                known = self._composite_ink(gid, depth)
+            else:
+                ends, _on_curve, xs, ys = _simple_outline(data)
+                points = list(zip(xs, ys))
+                starts = [0, *(end + 1 for end in ends)]
+                # The renderer drops a glyph whose contours are out of order.
+                known = all(a < b for a, b in zip(ends, ends[1:])) and any(
+                    encloses_area(points[a:b]) for a, b in zip(starts, starts[1:])
+                )
+            self._ink[gid, depth] = known
+        return known
 
-    def _truetype_ink(self, face: TrueTypeFace, gid: int, depth: int) -> bool:
-        if depth > 5:
-            return False
-        if face.is_composite(gid):
-            parts = face.composite_components(gid)
-            return bool(parts) and all(self._truetype_ink(face, part, depth + 1) for part in parts)
-        data = face.glyph_bytes(gid)
-        return bool(data) and bool(_simple_outline(data)[0])
+    def _composite_ink(self, gid: int, depth: int) -> bool:
+        assert self.face is not None
+        inked = False
+        flags = 0
+        for part, record in self.face.composite_records(gid):
+            flags = struct.unpack_from(">H", record)[0]
+            scale = [v[0] for v in struct.iter_unpack(">h", record[6 if flags & _ARG_1_AND_2_ARE_WORDS else 4 :])]
+            if len(scale) == 4:
+                scale = [scale[0] * scale[3] - scale[1] * scale[2]]
+            if all(scale) and self._truetype_ink(part, depth + 1):
+                inked = True
+            elif self.face.glyph_bytes(part) or part not in self._space_glyphs():
+                return False
+        return inked and not flags & _MORE_COMPONENTS
+
+    def _space_glyphs(self) -> set[int | None]:
+        """Some fonts build a character from a drawn part and their blank space."""
+        if self._spaces is None:
+            assert self.face is not None
+            self._spaces = {table.get(32) for table in self.face.viewer_cmaps()[:2]}
+            self._spaces |= {self.gid(code, ch) for code, ch in self.info.unicode_map.items() if ch == " "}
+        return self._spaces
 
     def draws(self, code: int, ch: str) -> bool:
         """True only when the font is known to draw this character for this code."""
