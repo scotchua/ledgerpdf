@@ -120,11 +120,14 @@ def test_signed_plain_number_blanks_and_text_identifiers(tmp_path):
     command = _request(form, {"a": "(10.004)", "b": "20.001-", "reference": "000123.456"},
                        preserve_input_precision=True)
     signed = tmp_path / "signed.pdf"
-    _save(command, signed)
+    result = _save(command, signed)
     assert _read(signed, "a") == ("-10.004", ["(10.00)"])
     assert _read(signed, "b") == ("-20.001", ["(20.00)"])
     assert _read(signed, "total") == ("-30.005", ["-$30.01"])
     assert _read(signed, "reference") == ("000123.456", ["000123.456"])
+    listed = form_fields({"path": str(signed), "page_index": 0})["fields"]
+    assert all("display_value" not in field for field in listed)
+    assert all("display_before" not in row for row in result["changes"])
 
     cleared = tmp_path / "cleared.pdf"
     _save(_request(signed, {"a": ""}, preserve_input_precision=True), cleared)
@@ -150,6 +153,7 @@ def test_typed_negative_zero_matches_acrobat_paint_and_keeps_legacy_format(tmp_p
     precise = tmp_path / "precise.pdf"
     result = _save({**command, "preserve_input_precision": True}, precise)
     assert [row["after"] for row in result["changes"]] == [signed_zero, signed_zero]
+    assert all("display_before" not in row for row in result["changes"])
     assert _read(precise, "a") == _read(precise, "b") == ("-0.004", [signed_zero])
     assert _read(precise, "total") == ("-0.008", ["-$0.01"])
     assert _display(form_calc_preview(_request(precise, {})), "total") == "-$0.01"
@@ -158,12 +162,12 @@ def test_typed_negative_zero_matches_acrobat_paint_and_keeps_legacy_format(tmp_p
     command = _request(precise, {"a": "-0.003"}, include_images=True, preserve_input_precision=True)
     draft = form_batch_preview(command)
     result = _save(command, revised, draft)
-    listed = next(field["value"] for field in form_fields({"path": str(precise), "page_index": 0})["fields"]
+    listed = next(field for field in form_fields({"path": str(precise), "page_index": 0})["fields"]
                   if field["label"] == "a")
     for response in (draft, result):
         row = response["changes"][0]
-        assert row["before"] == listed == "$0.00"
-        assert row["after"] == signed_zero
+        assert row["before"] == listed["value"] == "$0.00"
+        assert row["display_before"] == listed["display_value"] == row["after"] == signed_zero
         assert response["before_png"] == response["after_png"]
     assert _read(revised, "a") == ("-0.003", [signed_zero])
     assert _read(revised, "b") == ("-0.004", [signed_zero])
@@ -173,10 +177,14 @@ def test_typed_negative_zero_matches_acrobat_paint_and_keeps_legacy_format(tmp_p
     command = _request(revised, {"a": "0"}, include_images=True, preserve_input_precision=True)
     result = _save(command, zeroed)
     assert result["changes"][0]["before"] == result["changes"][0]["after"] == "$0.00"
+    assert result["changes"][0]["display_before"] == signed_zero
     assert result["before_png"] != result["after_png"]
     assert _read(zeroed, "a") == ("0", ["$0.00"])
     assert _read(zeroed, "b") == ("-0.004", [signed_zero])
     assert _read(zeroed, "total") == ("-0.004", ["-$0.00"])
+    listed = {f["label"]: f for f in form_fields({"path": str(zeroed), "page_index": 0})["fields"]}
+    assert "display_value" not in listed["a"] and "display_value" not in listed["total"]
+    assert listed["b"]["display_value"] == signed_zero
 
 
 @pytest.mark.parametrize("bad_flag", ["true", 1, None])

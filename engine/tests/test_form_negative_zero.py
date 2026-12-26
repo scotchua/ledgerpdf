@@ -266,12 +266,27 @@ def test_typed_and_saved_inputs_keep_their_unsigned_text(tmp_path):
     values = _values(external)
     assert values["a"] == "$0.00"             # an uncalculated input reports what it always did
     assert values["tot"] == "-$0.00"          # a calculated total reports what it paints
+    listed = _listing(external)
+    assert listed["a"]["display_value"] == "-$0.00"
+    assert all("display_value" not in listed[name] for name in ("b", "tot"))
+    out = tmp_path / "legacy-edit.pdf"
+    preview, applied = _batch(external, out, {"a": "1"})
+    for reply in (preview, applied):
+        assert reply["changes"][0]["before"] == listed["a"]["value"]
+        assert reply["changes"][0]["display_before"] == listed["a"]["display_value"]
+        assert reply["changes"][0]["after"] == "$1.00"
+    unsigned_external = _external_save(form, tmp_path / "unsigned-legacy.pdf", {
+        "a": ("-0.004", "$0.00"), "tot": ("-0.004", "$0.00"),
+    })
+    assert "display_value" not in _listing(unsigned_external)["a"]
     external = _external_save(form, tmp_path / "second.pdf", {
         "a": ("10.004", "$10.00"), "b": ("0", "$0.00"), "tot": ("10.004", "$10.00"),
     })
     out = tmp_path / "typed.pdf"
-    _batch(external, out, {"a": "-0.004"})    # typed text is rounded to its box and is not a raw saved number
+    preview, applied = _batch(external, out, {"a": "-0.004"})    # typed text is rounded to its box
+    assert all("display_before" not in reply["changes"][0] for reply in (preview, applied))
     assert _painted(out, "a") == "$0.00" == _values(out)["a"]
+    assert "display_value" not in _listing(out)["a"]
     assert Decimal(_stored(out)["a"]) == 0
     assert _painted(out, "tot") == "$0.00" and Decimal(_stored(out)["tot"]) == 0
 
@@ -331,3 +346,14 @@ def test_the_general_formatter_and_helper_leave_zero_unsigned():
     assert signed_zero_text(Decimal("-0.004"), zero, {**CUR2, "negative_style": "trailing_minus"}) is None
     assert signed_zero_text(Decimal("-0.00004"), zero, {"kind": "percent", "decimals": 2}) is None
     assert signed_zero_text(None, zero, CUR2) is None and signed_zero_text(Decimal("-1"), None, CUR2) is None
+
+
+@pytest.mark.parametrize("style,raw", [("trailing_minus", "-0.004"), ("minus", "-0")])
+def test_do_not_expose_an_unverified_extra_precision_sign(tmp_path, style, raw):
+    form = _author(tmp_path, [
+        {"name": "a", "default_value": "10.00", "format": {**CUR2, "negative_style": style}},
+    ])
+    external = _external_save(form, tmp_path / "external.pdf", {"a": (raw, "-$0.00")})
+    field = _listing(external)["a"]
+    assert field["value"] == "$0.00"
+    assert "display_value" not in field

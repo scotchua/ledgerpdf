@@ -22,6 +22,7 @@ const source = path.join(root, 'packet.pdf')
 const outside = path.join(deniedRoot, 'packet.pdf')
 const output = path.join(root, 'packet-filled.pdf')
 const gateEngine = path.join(root, 'delayed-engine.py')
+const displayFaultPath = path.join(root, 'display-fault.json')
 const digest = (file) => createHash('sha256').update(readFileSync(file)).digest('hex')
 let client
 try {
@@ -54,7 +55,24 @@ if command.get('cmd') == 'form_batch_apply' and changes and changes[0].get('valu
         time.sleep(.02)
 reply = subprocess.run([${JSON.stringify(PY)}, *sys.argv[1:]], input=json.dumps(command),
     text=True, capture_output=True)
-sys.stdout.write(reply.stdout); sys.stderr.write(reply.stderr); sys.exit(reply.returncode)
+fault_path = pathlib.Path(${JSON.stringify(displayFaultPath)})
+stdout = reply.stdout
+if fault_path.exists() and reply.returncode == 0:
+    fault = json.loads(fault_path.read_text())
+    if command.get('cmd') == fault['command']:
+        parsed = json.loads(stdout)
+        result = parsed.get('result') or {}
+        rows = result.get('fields' if fault['command'] == 'form_fields' else 'changes', [])
+        key = 'display_value' if fault['command'] == 'form_fields' else 'display_before'
+        row = next((row for row in rows if key in row), None)
+        if row is None:
+            raise ValueError(f'Fixture did not produce {key}')
+        if fault['value'] is None:
+            del row[key]
+        else:
+            row[key] = fault['value']
+        stdout = json.dumps(parsed)
+sys.stdout.write(stdout); sys.stderr.write(reply.stderr); sys.exit(reply.returncode)
 `)
     chmodSync(gateEngine, 0o700)
   }
@@ -238,6 +256,7 @@ sys.stdout.write(reply.stdout); sys.stderr.write(reply.stderr); sys.exit(reply.r
   const typedValues = Object.fromEntries(typedReadback.fields.map((item) => [item.name, item.value]))
   assert.equal(typedValues.base_amt, '$200.55')
   assert.equal(typedValues.carryover, '$0.00')
+  assert.equal('display_value' in typedReadback.fields.find(item => item.name === 'carryover'), false)
   assert.equal(typedValues.ded_total, '$15,200.56')
   const stored = spawnSync(PY, ['-c', `
 import json, pikepdf, sys
@@ -259,23 +278,45 @@ with pikepdf.open(sys.argv[1]) as pdf:
   const signedPath = path.join(root, 'tiny-signed.pdf')
   const signedFields = await success('form_fields', { path: signedPath, pageNumber: 1 })
   const carry = signedFields.fields.find(field => field.name === 'carryover')
+  assert.equal(carry.label, typedReadback.fields.find(item => item.name === 'carryover').label)
+  assert.equal(carry.value, '$0.00')
+  assert.equal(carry.display_value, '-$0.00')
   const revise = { path: signedPath, sourceSha256: digest(signedPath), preserve_input_precision: true,
     changes: [{ pageNumber: 1, fieldId: carry.id, value: '-0.003' }] }
   const again = await success('form_batch_preview', revise)
   assert.equal(again.changes[0].before, carry.value)
+  assert.equal(again.changes[0].display_before, carry.display_value)
   assert.equal(again.changes[0].after, '-$0.00')
-  const revised = await success('form_batch_apply', {
-    ...revise, previewId: again.preview_id, output: path.join(root, 'tiny-revised.pdf')
-  })
+  const revisedParams = { ...revise, previewId: again.preview_id, output: path.join(root, 'tiny-revised.pdf') }
+  if (process.platform !== 'win32') {
+    async function denyDisplayFault(command, args, value) {
+      writeFileSync(displayFaultPath, JSON.stringify({ command, value }))
+      try { await denied(command, args, 'altered signed display value') }
+      finally { rmSync(displayFaultPath) }
+    }
+    await denyDisplayFault('form_fields', { path: signedPath, pageNumber: 1 }, '-$1.00')
+    for (const invalid of [null, '-$1.00']) {
+      await denyDisplayFault('form_batch_preview', revise, invalid)
+      await denyDisplayFault('form_batch_apply', revisedParams, invalid)
+      assert(!existsSync(revisedParams.output), 'a mismatched signed display was published')
+    }
+  }
+  const revised = await success('form_batch_apply', revisedParams)
   assert.equal(total(revised), '$14,999.99')
+  assert.deepEqual(revised.changes, again.changes)
   const clearing = { ...revise, changes: [{ ...revise.changes[0], value: '' }] }
   const blank = await success('form_batch_preview', clearing)
+  assert.equal(blank.changes[0].display_before, carry.display_value)
   assert.equal(blank.changes[0].after, '')
   assert.equal(total(blank), '$15,000.00')
   const blankPath = path.join(root, 'cleared.pdf')
-  await success('form_batch_apply', { ...clearing, previewId: blank.preview_id, output: blankPath })
+  const blankSaved = await success('form_batch_apply', { ...clearing, previewId: blank.preview_id, output: blankPath })
+  assert.deepEqual(blankSaved.changes, blank.changes)
   const blankFields = await success('form_fields', { path: blankPath, pageNumber: 1 })
-  assert.equal(blankFields.fields.find(field => field.name === 'carryover').value, '')
+  const blankCarry = blankFields.fields.find(field => field.name === 'carryover')
+  assert.equal(blankCarry.label, carry.label)
+  assert.equal(blankCarry.value, '')
+  assert.equal('display_value' in blankCarry, false)
   assert.equal(digest(signedPath), revise.sourceSha256)
   const legacyOutput = path.join(root, 'precision-legacy.pdf')
   const legacyResult = await success('form_batch_apply', { ...legacy,

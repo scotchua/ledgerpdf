@@ -218,6 +218,8 @@ export interface FormCopyField {
   label: string
   kind: FormCopyFieldKind
   value: string | boolean
+  /** Signed appearance from the validated PDF when the compatibility value is unsigned zero. */
+  display_value?: string
   /** Radio choices also identify the individual widget on the page. */
   options?: { value: string; label: string; rect?: FormCopyRect }[]
   /** Normalized top-left rectangle: x, y, width, height. */
@@ -309,6 +311,7 @@ export interface FormBatchResultChange {
   label: string
   kind: FormCopyField['kind']
   rect: FormCopyField['rect']
+  display_before?: string
   before: string | boolean
   after: string | boolean
 }
@@ -379,7 +382,18 @@ const optionalMeta = {
   calculated_value: z.string().max(FORM_TEXT_LIMIT).optional()
 }
 
-const fieldBase = z.object({ id: fieldIdSchema, label: z.string().max(256), rect: rectSchema, ...optionalMeta })
+// Legacy form clients compare unsigned zero. Only admit an alternate painted
+// sign when it is exactly the same zero in this field's number format.
+function validSignedAppearance(kind: string, logical: string | boolean,
+  display?: string, format?: FormFormatSpec): boolean {
+  if (display === undefined) return true
+  if (kind !== 'text' || !format || !['number', 'currency'].includes(format.kind) ||
+      format.negative_style === 'trailing_minus') return false
+  const zero = formatCanonicalScaledDecimal(0n, format, false)
+  return logical === zero && display === (format.negative_style === 'parens' ? `(${zero})` : `-${zero}`)
+}
+
+const fieldBase = z.object({ id: fieldIdSchema, label: z.string().max(256), rect: rectSchema, display_value: z.string().max(FORM_TEXT_LIMIT).optional(), ...optionalMeta })
 
 export const formCopyFieldSchema = z.discriminatedUnion('kind', [
   fieldBase.extend({ kind: z.literal('text'), value: z.string().max(FORM_TEXT_LIMIT), options: z.undefined().optional() }),
@@ -389,6 +403,8 @@ export const formCopyFieldSchema = z.discriminatedUnion('kind', [
   fieldBase.extend({ kind: z.literal('choice'), value: z.string().max(FORM_TEXT_LIMIT), options: formChoiceOptionsSchema }),
   fieldBase.extend({ kind: z.literal('radio'), value: z.string().max(FORM_TEXT_LIMIT), options: formRadioOptionsSchema })
 ]).refine(field => {
+  if (field.display_value !== undefined && (field.calculation ||
+      !validSignedAppearance(field.kind, field.value, field.display_value, field.format))) return false
   if (field.kind !== 'radio' && field.kind !== 'choice') return true
   if (field.value !== '' && !field.options.some(option => option.value === field.value)) return false
   if (field.kind !== 'radio') return true
@@ -463,10 +479,14 @@ const batchResultChangeSchema = z.object({
   page_index: pageIndexSchema, field_id: fieldIdSchema,
   label: z.string().max(256), kind: z.enum(['text', 'checkbox', 'choice', 'radio', 'date', 'signature']),
   rect: rectSchema, before: formValueSchema, after: formValueSchema,
+  display_before: z.string().max(FORM_TEXT_LIMIT).optional(),
   format: formFormatSpecSchema.optional(),
   date_format: formDateFormatSchema.optional()
-}).refine(({ kind, before, after }) => typeof before === typeof after &&
+}).refine(({ kind, before, after, display_before, format }) =>
+  validSignedAppearance(kind, before, display_before, format) && typeof before === typeof after &&
   (kind !== 'checkbox') === (typeof before === 'string'))
+
+export const formBatchResultChangeSchema = batchResultChangeSchema
 
 export const formBatchPreviewSchema = z.object({
   source_sha256: shaSchema, page_count: pageCountSchema,

@@ -8,7 +8,7 @@ import type { FormDateFormat, FormFormatSpec } from '../../../shared/form-author
 import type { BinderPageOriginal } from '../edit-copy-original'
 
 interface QueuedField extends FormBatchChange {
-  label: string; kind: FormCopyField['kind']; before: string | boolean; options?: FormCopyField['options']
+  label: string; kind: FormCopyField['kind']; before: string | boolean; display_before?: string; options?: FormCopyField['options']
   format?: FormFormatSpec; date_format?: FormDateFormat
 }
 function queueKey(item: Pick<FormBatchChange, 'page_index' | 'field_id'>): string {
@@ -87,10 +87,10 @@ export function FormCopyWorkspace({ binderPage = null, onClose }: { binderPage?:
   const selected = current?.fields.find((field) => field.id === fieldId) ?? null
   const queuedSelected = selected ? queue.find(item => item.page_index === pageIndex && item.field_id === selected.id) : null
   const editableSelected = selected && selected.kind !== 'signature' && !selected.read_only && !selected.calculation
-  const pending = !!editableSelected && value !== (queuedSelected?.value ?? selected.value)
-  const request: QueuedField | null = source && current && editableSelected && value !== selected.value
+  const pending = !!editableSelected && value !== (queuedSelected?.value ?? selected.display_value ?? selected.value)
+  const request: QueuedField | null = source && current && editableSelected && value !== (selected.display_value ?? selected.value)
     ? { page_index: pageIndex, field_id: selected.id, label: selected.label,
-      kind: selected.kind, before: selected.value, value, options: selected.options,
+      kind: selected.kind, before: selected.value, display_before: selected.display_value, value, options: selected.options,
       format: selected.format, date_format: selected.date_format }
     : null
   const working = choosing || loading || saving
@@ -214,7 +214,7 @@ export function FormCopyWorkspace({ binderPage = null, onClose }: { binderPage?:
             jumpTargetName.current = null
             jumpHops.current = 0
             setFieldId(match.id)
-            setValue(queue.find(q => q.page_index === pageIndex && q.field_id === match.id)?.value ?? match.value)
+            setValue(queue.find(q => q.page_index === pageIndex && q.field_id === match.id)?.value ?? match.display_value ?? match.value)
             setOverrideInput(match.name ? (overrides[match.name] ?? '') : '')
             requestAnimationFrame(() => editor.current?.focus())
           } else if (pageIndex + 1 < result.page_count && jumpHops.current < 24) {
@@ -364,7 +364,7 @@ export function FormCopyWorkspace({ binderPage = null, onClose }: { binderPage?:
       setNotice(`${kept.label} on page ${kept.page_index + 1} added to the queue.`)
     }
     setFieldId(field.id)
-    setValue(option ?? queue.find(item => item.page_index === pageIndex && item.field_id === field.id)?.value ?? field.value)
+    setValue(option ?? queue.find(item => item.page_index === pageIndex && item.field_id === field.id)?.value ?? field.display_value ?? field.value)
     setOverrideInput(field.name ? (overrides[field.name] ?? '') : '')
     requestAnimationFrame(() => editor.current?.focus())
   }
@@ -417,7 +417,7 @@ export function FormCopyWorkspace({ binderPage = null, onClose }: { binderPage?:
     invalidate()
     setQueue(rows => rows.filter(row => queueKey(row) !== queueKey(item)))
     if (selected?.id === item.field_id && pageIndex === item.page_index) {
-      setValue(selected.value)
+      setValue(selected.display_value ?? selected.value)
       setNotice('Queued field and its current draft removed.')
     }
   }
@@ -436,7 +436,7 @@ export function FormCopyWorkspace({ binderPage = null, onClose }: { binderPage?:
   const discardDraft = (): void => {
     if (!selected) return
     invalidate()
-    setValue(queuedSelected?.value ?? selected.value)
+    setValue(queuedSelected?.value ?? selected.display_value ?? selected.value)
     setNotice('Unqueued change discarded.')
   }
 
@@ -487,7 +487,7 @@ export function FormCopyWorkspace({ binderPage = null, onClose }: { binderPage?:
       if (run !== generation.current) return
       if (result.source_sha256 !== snapshot.source_sha256 || result.changes.length !== rows.length ||
           result.changes.some((change, index) => queueKey(change) !== queueKey(rows[index]) ||
-            change.before !== rows[index].before ||
+            change.before !== rows[index].before || change.display_before !== rows[index].display_before ||
             !valuesMatchFormRequest(rows[index].kind, rows[index].value, change.after, {
               format: rows[index].format, date_format: rows[index].date_format,
               preserve_input_precision: snapshot.preserve_input_precision
@@ -578,7 +578,7 @@ export function FormCopyWorkspace({ binderPage = null, onClose }: { binderPage?:
                 <button type="button" onClick={() => editQueued(item)} disabled={working}
                   aria-label={`Edit queued field ${index + 1}, page ${item.page_index + 1}, ${item.label}`}>
                   <strong>{index + 1}. Page {item.page_index + 1} · {item.label}</strong>
-                  <small>{shown(item.before, item.options)} → {shown(item.value, item.options)}</small>
+                  <small>{shown(item.display_before ?? item.before, item.options)} → {shown(item.value, item.options)}</small>
                 </button>
                 <button type="button" onClick={() => removeQueued(item)} disabled={working}
                   aria-label={`Remove ${item.label} on page ${item.page_index + 1} from queue`}>Remove</button>
@@ -638,10 +638,10 @@ export function FormCopyWorkspace({ binderPage = null, onClose }: { binderPage?:
                 {current.fields.length ? current.fields.map((field, index) => <button key={field.id} type="button"
                   className={field.id === fieldId ? 'is-selected' : ambiguous.includes(field.id) ? 'is-nearby' : ''}
                   data-field-id={field.id} aria-pressed={field.id === fieldId}
-                  aria-label={`Field ${index + 1}: ${field.label}, ${fieldKinds[field.kind].toLowerCase()}, ${fieldValueText(field.kind, field.value, field.options)}, ${location(field.rect)}`}
+                  aria-label={`Field ${index + 1}: ${field.label}, ${fieldKinds[field.kind].toLowerCase()}, ${fieldValueText(field.kind, field.display_value ?? field.value, field.options)}, ${location(field.rect)}`}
                   disabled={working} onClick={() => select(field)}>
                   <strong>{field.label}{field.required ? ' *' : ''}{field.calculation ? ' [fx]' : ''}{field.overridden ? ' [override]' : ''}</strong>
-                  <small>{fieldKinds[field.kind]} · {fieldValueText(field.kind, field.value, field.options)} · {location(field.rect)}</small>
+                  <small>{fieldKinds[field.kind]} · {fieldValueText(field.kind, field.display_value ?? field.value, field.options)} · {location(field.rect)}</small>
                 </button>) : <p>No supported native fields on this page.</p>}
               </div>
               <p className="form-copy-count">{current.fields.length} of {current.field_count} supported field{current.field_count === 1 ? '' : 's'} shown.</p>
@@ -667,7 +667,7 @@ export function FormCopyWorkspace({ binderPage = null, onClose }: { binderPage?:
                   </p>
                 ) : selected.calculation ? (
                   <div className="form-copy-calc-box">
-                    <p>Current value: <strong>{shown(selected.value)}</strong>
+                    <p>Current value: <strong>{shown(selected.display_value ?? selected.display_value ?? selected.value)}</strong>
                       {selected.overridden && selected.calculated_value !== undefined && ` (Formula: ${selected.calculated_value})`}
                     </p>
                     {selected.allow_override !== false && selected.name && <>
@@ -697,10 +697,11 @@ export function FormCopyWorkspace({ binderPage = null, onClose }: { binderPage?:
                     </>}
                   </div>
                 ) : selected.read_only ? (
-                  <p className="form-copy-count">This field is read-only ({shown(selected.value)}).</p>
+                  <p className="form-copy-count">This field is read-only ({shown(selected.display_value ?? selected.display_value ?? selected.value)}).</p>
                 ) : selected.kind === 'text' ? <label>New text
                   <input ref={setEditor} type="text" aria-label="New text" maxLength={FORM_TEXT_LIMIT} value={typeof value === 'string' ? value : ''}
                     onChange={(event) => { invalidate(); setValue(event.target.value) }} disabled={working} />
+                  {selected.display_value && <small>Printed on the PDF: {selected.display_value}. The original number has extra decimal places.</small>}
                   <small>Use single-line standard keyboard characters; the text must fit in this field.</small>
                 </label> : selected.kind === 'date' ? <label>Date ({selected.date_format ?? 'YYYY-MM-DD'})
                   <input ref={setEditor} type="text" aria-label="New date" maxLength={64} value={typeof value === 'string' ? value : ''}
@@ -757,7 +758,7 @@ export function FormCopyWorkspace({ binderPage = null, onClose }: { binderPage?:
               <button key={queueKey(item)} type="button" disabled={working || previewing}
                 aria-pressed={preview.preview_field_id === item.field_id}
                 onClick={() => void makePreview(item.field_id, queue)}>
-                {index + 1}. Page {item.page_index + 1} · {item.label} · {shown(item.before, queue[index]?.options)} → {shown(item.after, queue[index]?.options)}
+                {index + 1}. Page {item.page_index + 1} · {item.label} · {shown(item.display_before ?? item.before, queue[index]?.options)} → {shown(item.after, queue[index]?.options)}
               </button>)}</div>}
             {preview.recalculated && preview.recalculated.length > 0 && <div className="form-copy-recalc-list" aria-label="Recalculated fields">
               <h4>Dependent Recalculated Fields</h4>
@@ -771,7 +772,7 @@ export function FormCopyWorkspace({ binderPage = null, onClose }: { binderPage?:
               if (!inspected) return null
               const options = queue.find(item => queueKey(item) === queueKey(inspected))?.options
               return <><p>Inspecting page {inspected.page_index + 1} · {inspected.label} · {location(inspected.rect)}</p>
-                <div className="form-copy-values"><p><strong>Before</strong> {shown(inspected.before, options)}</p>
+                <div className="form-copy-values"><p><strong>Before</strong> {shown(inspected.display_before ?? inspected.before, options)}</p>
                   <p><strong>After</strong> {shown(inspected.after, options)}</p></div></>
             })()}
             <div className="form-copy-images">

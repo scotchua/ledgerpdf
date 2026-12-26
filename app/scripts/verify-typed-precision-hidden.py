@@ -84,7 +84,13 @@ def save_signed_case(root, source, destination, *, clear):
         panel.get_by_role("button", name=re.compile(r"^Choose (a PDF form|a saved PDF|another PDF)…$")).click()
         edits = {"carryover": ""} if clear else {"base_amt": "-0.004", "carryover": "-0.004"}
         for name, value in edits.items():
-            panel.locator(".form-copy-field-list button").filter(has_text=name).click()
+            button = panel.locator(".form-copy-field-list button").filter(has_text=name)
+            if clear:
+                expect(button).to_contain_text("-$0.00")
+                expect(button).to_have_accessible_name(re.compile(r"-\$0\.00"))
+            button.click()
+            if clear:
+                expect(panel.get_by_role("textbox", name="New text")).to_have_value("-$0.00")
             panel.get_by_role("textbox", name="New text").fill(value)
             panel.get_by_role("button", name="Add to queue").click()
         panel.get_by_role("checkbox", name=re.compile("Keep extra decimal places", re.I)).press("Space")
@@ -95,6 +101,8 @@ def save_signed_case(root, source, destination, *, clear):
         except AssertionError:
             print("Visible error", panel.get_by_role("alert").all_text_contents(), flush=True)
             raise
+        if clear:
+            expect(preview.locator(".form-copy-values")).to_contain_text("Before -$0.00")
         if not clear:
             expect(preview).to_contain_text("-$0.00")
         preview.get_by_role("button", name="Save filled copy…").click()

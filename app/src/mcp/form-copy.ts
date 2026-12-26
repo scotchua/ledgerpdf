@@ -1,10 +1,9 @@
 /** Public, text-only form-copy & calculation results. Engine render bytes and
  * source paths are deliberately omitted at the MCP boundary. */
 import { z } from 'zod'
-import { formDateFormatSchema, formFormatSpecSchema, formOverridesRecordSchema,
-  formResetOverridesArraySchema } from '../shared/form-author'
+import { formOverridesRecordSchema, formResetOverridesArraySchema } from '../shared/form-author'
 import type { FormCopyField } from '../shared/form-copy'
-import { FORM_TEXT_LIMIT, formCalcPreviewSchema, formCopyFieldSchema,
+import { FORM_TEXT_LIMIT, formBatchResultChangeSchema, formCalcPreviewSchema, formCopyFieldSchema,
   formRecalculatedFieldSchema, valuesMatchFormRequest } from '../shared/form-copy'
 
 export const formShaSchema = z.string().regex(/^[a-f0-9]{64}$/i)
@@ -124,28 +123,11 @@ export function publicFormApply(value: unknown): unknown {
   return { ...result, pageNumber: result.page_index + 1 }
 }
 
-const formBatchChangeSchema = z.object({
-  page_index: z.number().int().min(0),
-  field_id: formFieldIdSchema,
-  label: z.string().max(256),
-  kind: z.enum(['text', 'checkbox', 'choice', 'radio', 'date']),
-  rect: rectSchema,
-  before: formValueSchema,
-  after: formValueSchema,
-  format: formFormatSpecSchema.optional(),
-  date_format: formDateFormatSchema.optional()
-}).superRefine((change, context) => {
-  if (((change.kind !== 'checkbox') && (typeof change.before !== 'string' || typeof change.after !== 'string')) ||
-      (change.kind === 'checkbox' && (typeof change.before !== 'boolean' || typeof change.after !== 'boolean'))) {
-    context.addIssue({ code: 'custom', message: 'form field value does not match its kind' })
-  }
-})
-
 export const formBatchPreviewSchema = z.object({
   source_sha256: formShaSchema,
   page_count: z.number().int().min(1),
   preview_id: z.string().min(1).max(256),
-  changes: z.array(formBatchChangeSchema).max(24),
+  changes: z.array(formBatchResultChangeSchema.refine(change => change.kind !== 'signature')).max(24),
   recalculated: z.array(formRecalculatedFieldSchema).optional()
 })
 
@@ -354,7 +336,7 @@ export function formBatchMatchesRequest(
     if (meta.id !== req.fieldId || isProtectedTarget(meta)) return false
     if (change.kind !== meta.kind || change.label !== meta.label) return false
     if (!sameRect(change.rect, meta.rect)) return false
-    if (change.before !== meta.value) return false
+    if (change.before !== meta.value || change.display_before !== meta.display_value) return false
     // The reply's own format/date_format claims are never authoritative.
     if (!sameFormatSpec(change.format, meta.format) || change.date_format !== meta.date_format) return false
     if (meta.kind === 'choice' && !(meta.options ?? []).some(option => option.value === req.value)) return false
@@ -375,7 +357,8 @@ export function publicFormBatchPreview(value: unknown): unknown {
     preview_id: result.preview_id, changes: result.changes.map((change) => ({
       pageNumber: change.page_index + 1, fieldId: change.field_id,
       label: change.label, kind: change.kind, rect: change.rect,
-      before: change.before, after: change.after
+      before: change.before, after: change.after,
+      ...(change.display_before !== undefined ? { display_before: change.display_before } : {})
     })),
     ...(result.recalculated ? { recalculated: result.recalculated } : {}) }
 }

@@ -1430,9 +1430,9 @@ def _choice_options(item) -> tuple[list[dict], int | None, str]:
     return options, actual_index, display
 
 
-def _signed_zero_total(item: dict, plain: str, fmt: dict | None) -> str | None:
-    """Signed zero text for a calculated box whose saved number is negative but rounds to zero, else None."""
-    if (item.get("meta") or {}).get("calculation") is None or not isinstance(fmt, dict):
+def _signed_zero_appearance(item: dict, plain: str, fmt: dict | None) -> str | None:
+    """Signed zero text for a formatted box whose saved number is negative but rounds to zero, else None."""
+    if not isinstance(fmt, dict):
         return None
     try:
         exact = parse_numeric(plain, currency_symbol=fmt.get("currency_symbol", "$"), allow_extra_frac=True)
@@ -1474,7 +1474,8 @@ def _values(fields: list[dict]) -> None:
                 except FormCopyRefusal:
                     del item["display_value"]
                 else:
-                    if _signed_zero_total(item, plain, fmt) == item["display_value"]:
+                    if ((item.get("meta") or {}).get("calculation") is not None
+                            and _signed_zero_appearance(item, plain, fmt) == item["display_value"]):
                         # A calculated total reports the signed zero its box prints; inputs keep the
                         # unsigned text they have always reported.
                         item["value"] = item["display_value"]
@@ -1521,6 +1522,19 @@ def _has_advanced_meta(item: dict) -> bool:
     )
 
 
+def _signed_input_display(item: dict) -> str | None:
+    """Read the validated signed appearance when it differs from the input's logical value."""
+    display = item.get("display_value")
+    if item["kind"] != "text" or display is None or display == item["value"]:
+        return None
+    meta = item.get("meta") or {}
+    fmt = meta.get("format")
+    if (meta.get("calculation") is None
+            and _signed_zero_appearance(item, item["raw_value"], fmt) == display):
+        return display
+    return None
+
+
 def _public(item: dict, page_index: int) -> dict:
     # Keep legacy fields completely minimal when no FORM-04/FORM-05 metadata is present.
     rect = item["rect"]
@@ -1552,6 +1566,9 @@ def _public(item: dict, page_index: int) -> dict:
     }
     if options is not None:
         out["options"] = options
+    display = _signed_input_display(item)
+    if display is not None:
+        out["display_value"] = display
 
     if _has_advanced_meta(item):
         meta = item.get("meta") or {}
@@ -2321,6 +2338,9 @@ def _edited(command: dict, *, apply: bool, batch: bool = False) -> dict:
                          "kind": item["kind"], "rect": target_rect, "before": item["value"], "after": wanted}
             fmeta_row = item.get("meta") or {}
             if batch:
+                display = _signed_input_display(item)
+                if display is not None:
+                    row["display_before"] = display
                 if fmeta_row.get("format"):
                     row["format"] = fmeta_row["format"]
                 if fmeta_row.get("date_format"):

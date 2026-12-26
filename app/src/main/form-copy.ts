@@ -177,7 +177,8 @@ function batchPlan(raw: unknown, source: SourceGrant, allowEmpty = false): FormB
     const listing = source.listings.get(item.page_index)
     const original = listing?.fields.find(field => field.id === item.field_id)
     if (!listing || listing.source_sha256 !== plan.source_sha256 || !original ||
-        typeof original.value !== typeof item.value || original.value === item.value)
+        typeof original.value !== typeof item.value ||
+        (original.value === item.value && !(plan.preserve_input_precision && original.display_value !== undefined)))
       throw new Error('The form field queue changed. Read the page and queue it again.')
   }
   const listedFields = [...source.listings.values()].flatMap(l => l.fields)
@@ -273,7 +274,7 @@ function nativeBatch(raw: unknown, plan: FormBatchPlan, source: SourceGrant): Fo
     if (!original || listing?.page_count !== result.page_count ||
         actual.page_index !== requested.page_index || actual.field_id !== requested.field_id ||
         actual.kind !== original.kind || actual.label !== original.label ||
-        actual.before !== original.value ||
+        actual.before !== original.value || actual.display_before !== original.display_value ||
         !valuesMatchFormRequest(original.kind, requested.value, actual.after, {
           format: original.format,
           preserve_input_precision: plan.preserve_input_precision,
@@ -297,7 +298,8 @@ function nativeBatchApply(raw: unknown, pin: NonNullable<SourceGrant['batchPrevi
         const original = pin.result.changes[index]
         return item.page_index !== original.page_index || item.field_id !== original.field_id ||
           item.label !== original.label || item.kind !== original.kind ||
-          item.before !== original.before || item.after !== original.after ||
+          item.before !== original.before || item.display_before !== original.display_before ||
+          item.after !== original.after ||
           item.rect.some((value, rectIndex) => value !== original.rect[rectIndex])
       }))
     throw new Error('The engine reported a save, but the new PDF could not be verified. Check the destination before trying again.')

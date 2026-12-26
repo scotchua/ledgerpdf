@@ -26,6 +26,7 @@ const numericFields = [
   { ...field, label: 'Amount', value: '200.00', format: { kind: 'number', decimals: 2 } },
   { ...second, label: 'Adjustment', value: '$1.00', format: { kind: 'currency', decimals: 2 } }
 ]
+const signedField = { ...numericFields[0], value: '0.00', display_value: '-0.00' }
 const preview = { source_sha256: sha, page_count: 2, page_index: 0,
   field_id: field.id, before: 'DRAFT', after: 'FINAL', rect,
   preview_id: 'preview-1', before_png: png, after_png: png,
@@ -61,6 +62,8 @@ try {
       lastCommand = command
       if (command.cmd === 'form_calc_preview')
         return { ok: true, result: { source_sha256: sha, page_count: 2, order: [], recalculated: [] } }
+      if (command.cmd === 'form_fields' && mode === 'signed')
+        return { ok: true, result: replyOverride ?? { ...fields, fields: [signedField] } }
       if (command.cmd === 'form_fields' && mode === 'precision')
         return { ok: true, result: { ...fields, page_index: command.page_index,
           fields: [numericFields[command.page_index]] } }
@@ -78,13 +81,15 @@ try {
         if (command.cmd === 'form_batch_apply') ++applyCalls
         if (mode === 'stale') return { ok: false, error: 'FORM_SOURCE_CHANGED: source changed' }
         const rows = command.changes.map(item => {
-          const original = mode === 'precision'
+          const original = mode === 'signed' ? signedField : mode === 'precision'
             ? numericFields[item.page_index]
             : item.field_id === field.id ? field : second
           const after = mode === 'precision' ? ['200.55', '$0.00'][item.page_index] : item.value
           return { page_index: item.page_index, field_id: item.field_id,
             label: original.label, kind: original.kind, rect: original.rect,
-            before: original.value, after, privatePath: '/secret/source.pdf' }
+            before: original.value, after, format: original.format,
+            ...(original.display_value !== undefined ? { display_before: original.display_value } : {}),
+            privatePath: '/secret/source.pdf' }
         })
         const result = { source_sha256: sha, page_count: 2, preview_id: 'batch-1',
           changes: rows, preview_field_id: command.preview_field_id ?? rows[0].field_id,
@@ -95,7 +100,7 @@ try {
           result.output_path = command.output_path
           result.output_sha256 = outputSha
         }
-        return { ok: true, result: replyOverride ?? result }
+        return { ok: true, result: typeof replyOverride === 'function' ? replyOverride(result) : replyOverride ?? result }
       }
       throw Error('unexpected command')
     } })
@@ -268,12 +273,50 @@ try {
   assert.equal(lastCommand.preserve_input_precision, undefined, 'omitting the default flag changed the wire format')
   mode = ''
 
+  mode = 'signed'
+  id = await choose()
+  replyOverride = { ...fields, fields: [{ ...signedField, display_value: '-1.00' }] }
+  await assert.rejects(call('fields', id, 0), /field list was incomplete/)
+  replyOverride = null
+  const signedListing = await call('fields', id, 0)
+  assert.equal(signedListing.fields[0].label, signedField.label)
+  assert.equal(signedListing.fields[0].value, '0.00')
+  assert.equal(signedListing.fields[0].display_value, '-0.00')
+  const unsignedEdit = { source_sha256: sha, preserve_input_precision: true,
+    changes: [{ page_index: 0, field_id: field.id, value: '0.00' }] }
+  const withDisplayBefore = display_before => result => ({ ...result,
+    changes: [{ ...result.changes[0], display_before }] })
+  for (const altered of [undefined, '-1.00']) {
+    replyOverride = withDisplayBefore(altered)
+    await assert.rejects(call('batchPreview', id, unsignedEdit), /form packet preview/)
+  }
+  replyOverride = null
+  let signedPreview = await call('batchPreview', id, unsignedEdit)
+  assert.equal(signedPreview.changes[0].before, '0.00')
+  assert.equal(signedPreview.changes[0].display_before, '-0.00')
+  assert.equal(signedPreview.changes[0].after, '0.00')
+  for (const altered of [undefined, '-1.00']) {
+    replyOverride = withDisplayBefore(altered)
+    await assert.rejects(call('batchSave', id, unsignedEdit, signedPreview.preview_id), /could not be verified/)
+    replyOverride = null
+    signedPreview = await call('batchPreview', id, unsignedEdit)
+  }
+  assert.deepEqual(await call('batchSave', id, unsignedEdit, signedPreview.preview_id),
+    { output, outputSha256: outputSha })
+  const clearSigned = { ...unsignedEdit, changes: [{ ...unsignedEdit.changes[0], value: '' }] }
+  const clearPreview = await call('batchPreview', id, clearSigned)
+  assert.equal(clearPreview.changes[0].display_before, '-0.00')
+  assert.equal(clearPreview.changes[0].after, '')
+  assert.deepEqual(await call('batchSave', id, clearSigned, clearPreview.preview_id),
+    { output, outputSha256: outputSha })
+  mode = ''
+
   const huge = path.join(root, 'huge.pdf')
   await writeFile(huge, '%PDF-1.7\n')
   await truncate(huge, 128 * 1024 * 1024 + 1)
   process.env.WPT_DEV_FORM_COPY_SOURCE = huge
   await assert.rejects(call('open'), /128 MiB/)
-  console.log('PASS form copy IPC: reply whitelist, batch plan, precision binding, cancel/retry, size and stale guards')
+  console.log('PASS form copy IPC: reply whitelist, batch plan, precision and signed display binding, cancel/retry, size and stale guards')
 } finally {
   delete process.env.WPT_DEV_FORM_COPY_SOURCE
   delete process.env.WPT_DEV_FORM_COPY_SAVE
