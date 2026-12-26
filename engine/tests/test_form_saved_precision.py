@@ -1,0 +1,281 @@
+"""FORM-RAW-1: a total saved by Acrobat from unrounded boxes must not lose a cent here.
+
+Acrobat adds what each box stores, not what it shows. The forms below are synthetic. The "external save"
+is made by rewriting /V and the printed text of a checked-in or freshly authored form the way Acrobat
+saves them; nothing here starts Acrobat.
+"""
+
+from hashlib import sha256
+from pathlib import Path
+import re
+
+import pikepdf
+from pikepdf import Name, String
+import pytest
+from reportlab.pdfgen.canvas import Canvas
+
+from workpaper_engine.form_author import form_author_apply, form_author_preview
+from workpaper_engine.form_calc import acrobat_raw_chain_fields, evaluate_form
+from workpaper_engine.form_copy import (
+    FormCopyRefusal,
+    form_batch_apply,
+    form_batch_preview,
+    form_calc_preview,
+    form_fields,
+    form_fill_apply,
+    form_fill_preview,
+)
+
+CORPUS = Path(__file__).resolve().parents[2] / "docs" / "form-calculations" / "corpus" / "01_schedule_c_chained_sums.pdf"
+CUR2 = {"kind": "currency", "decimals": 2, "rounding": "half_up", "thousands_sep": True, "negative_style": "minus"}
+_SHOWN_RUN = re.compile(rb"\(((?:\\.|[^\\()])*)\)\s*Tj")
+
+
+def _sha(path: Path) -> str:
+    return sha256(path.read_bytes()).hexdigest()
+
+
+def _listing(path: Path) -> dict:
+    return {f["label"]: f for f in form_fields({"path": str(path), "page_index": 0})["fields"]}
+
+
+def _values(path: Path) -> dict:
+    return {label: field["value"] for label, field in _listing(path).items()}
+
+
+def _stored(path: Path) -> dict:
+    with pikepdf.open(path) as pdf:
+        return {str(f.T): str(f.get("/V", "")) for f in pdf.Root.AcroForm.Fields}
+
+
+def _drawn(path: Path) -> dict:
+    with pikepdf.open(path) as pdf:
+        return {str(f.T): f.AP.N.read_bytes() for f in pdf.Root.AcroForm.Fields}
+
+
+def _external_save(src: Path, out: Path, saved: dict, drop_calc_action: tuple = ()) -> Path:
+    """Store ``saved[name] = (stored /V text, text the box prints)`` the way Acrobat leaves a recalculated form."""
+    with pikepdf.open(src) as pdf:
+        for field in pdf.Root.AcroForm.Fields:
+            name = str(field.T)
+            if name in saved:
+                stored, shown = saved[name]
+                normal = field.AP.N
+                data = normal.read_bytes()
+                run = _SHOWN_RUN.search(data)
+                assert run is not None
+                normal.write(data[:run.start(1)] + shown.encode("ascii") + data[run.end(1):])
+                field[Name("/V")] = String(stored)
+            if name in drop_calc_action:
+                del field.AA[Name("/C")]
+        pdf.save(out)
+    return out
+
+
+def _batch(src: Path, out: Path, values: dict) -> tuple[dict, dict]:
+    ids = {label: field["id"] for label, field in _listing(src).items()}
+    command = {"path": str(src), "source_sha256": _sha(src), "include_images": False,
+               "changes": [{"page_index": 0, "field_id": ids[k], "value": v} for k, v in values.items()]}
+    preview = form_batch_preview(command)
+    applied = form_batch_apply({**command, "preview_id": preview["preview_id"], "output_path": str(out)})
+    return preview, applied
+
+
+def _author(folder: Path, fields: list[dict]) -> Path:
+    src, out = folder / "blank.pdf", folder / "authored.pdf"
+    canvas = Canvas(str(src), pagesize=(612, 792), invariant=1)
+    canvas.drawString(72, 740, "Made-up form")
+    canvas.save()
+    rows = [{"kind": "text", "page_number": 1, "rect": [0.1, 0.1 + 0.1 * i, 0.28, 0.03], "format": CUR2, **f}
+            for i, f in enumerate(fields)]
+    command = {"path": str(src), "expected_sha256": _sha(src), "preview_page_number": 1, "fields": rows}
+    form_author_apply({**command, "preview_id": form_author_preview(command)["preview_id"], "output_path": str(out)})
+    return out
+
+
+def _locked(name: str, calculation: dict) -> dict:
+    return {"name": name, "read_only": True, "allow_override": False, "calculation": {"blank_mode": "zero", **calculation}}
+
+
+# Signed variants of the brief: wages 51000.004 and interest 1300.754 saved unrounded by Acrobat.
+SCHEDULE_C = {
+    "positive": {
+        "saved": {"wages": ("51000.004", "$51,000.00"), "interest": ("1300.754", "$1,300.75"),
+                  "gross_income": ("52300.758", "$52,300.76"), "combined_total": ("50505.258", "$50,505.26")},
+        "after": {"wages": "$51,000.00", "interest": "$1,300.75", "gross_income": "$52,300.76",
+                  "rent": "-$1,300.00", "total_expenses": "($1,895.50)", "combined_total": "$50,405.26"},
+    },
+    "negative": {
+        "saved": {"wages": ("-51000.004", "-$51,000.00"), "interest": ("-1300.754", "-$1,300.75"),
+                  "gross_income": ("-52300.758", "-$52,300.76"), "combined_total": ("-54096.258", "-$54,096.26")},
+        "after": {"wages": "-$51,000.00", "interest": "-$1,300.75", "gross_income": "-$52,300.76",
+                  "rent": "-$1,300.00", "total_expenses": "($1,895.50)", "combined_total": "-$54,196.26"},
+    },
+}
+
+
+@pytest.fixture(params=sorted(SCHEDULE_C))
+def schedule_c(request, tmp_path):
+    case = SCHEDULE_C[request.param]
+    corpus_before = CORPUS.read_bytes()
+    external = _external_save(CORPUS, tmp_path / "external.pdf", case["saved"])
+    yield external, case
+    assert CORPUS.read_bytes() == corpus_before  # the checked-in fixture is only ever copied
+
+
+def test_changing_one_input_keeps_the_saved_cents_of_the_others(schedule_c, tmp_path):
+    external, case = schedule_c
+    source_bytes = external.read_bytes()
+    stored_before, drawn_before = _stored(external), _drawn(external)
+    assert _values(external)["gross_income"] == case["after"]["gross_income"]
+
+    out = tmp_path / "filled.pdf"
+    preview, applied = _batch(external, out, {"rent": "-1300.00"})
+
+    by_name = {row["name"]: row for row in preview["recalculated"]}
+    assert by_name["gross_income"]["after"] == case["after"]["gross_income"]
+    assert by_name["gross_income"]["before"] == by_name["gross_income"]["after"]
+    assert by_name["combined_total"]["after"] == case["after"]["combined_total"]
+    assert by_name["total_expenses"]["after"] == case["after"]["total_expenses"]
+    assert {row["name"] for row in applied["recalculated"]} == set(by_name)
+
+    # Read back from the saved copy.
+    assert {k: v for k, v in _values(out).items() if k in case["after"]} == case["after"]
+    stored_after, drawn_after = _stored(out), _drawn(out)
+    for name in ("wages", "interest", "gross_income", "supplies", "neg_adj", "opt_credit"):
+        assert stored_after[name] == stored_before[name], name
+        assert drawn_after[name] == drawn_before[name], name
+    for name in ("rent", "total_expenses", "combined_total"):
+        assert drawn_after[name] != drawn_before[name], name
+    assert stored_after["rent"] == "-1300"
+    # The original is untouched and the copy is independent.
+    assert external.read_bytes() == source_bytes
+    assert applied["output_path"] == str(out) and applied["output_sha256"] == _sha(out) != _sha(external)
+
+
+def test_single_field_fill_and_a_zero_edit_preview_keep_the_saved_cents(schedule_c, tmp_path):
+    external, case = schedule_c
+    quiet = form_calc_preview({"path": str(external), "source_sha256": _sha(external)})
+    assert quiet["recalculated"] and all(not row["changed"] for row in quiet["recalculated"])
+    assert {row["name"]: row["after"] for row in quiet["recalculated"]}["gross_income"] == case["after"]["gross_income"]
+
+    rent_id = _listing(external)["rent"]["id"]
+    command = {"path": str(external), "source_sha256": _sha(external), "page_index": 0, "field_id": rent_id,
+               "value": "-1300.00", "include_images": False}
+    preview = form_fill_preview(command)
+    applied = form_fill_apply({**command, "preview_id": preview["preview_id"], "output_path": str(tmp_path / "one.pdf")})
+    assert {row["name"]: row["after"] for row in applied["recalculated"]}["combined_total"] == case["after"]["combined_total"]
+    assert _values(tmp_path / "one.pdf")["gross_income"] == case["after"]["gross_income"]
+
+
+def test_a_total_saved_in_acrobat_without_its_script_keeps_the_rounding_contract(tmp_path):
+    saved = SCHEDULE_C["positive"]["saved"]
+    external = _external_save(CORPUS, tmp_path / "bare.pdf", saved, drop_calc_action=("gross_income",))
+    preview = form_calc_preview({"path": str(external), "source_sha256": _sha(external)})
+    rows = {row["name"]: row for row in preview["recalculated"]}
+    # Nothing vouches for the saved precision of this chain, so inputs are rounded to what they show.
+    assert rows["gross_income"]["after"] == "$52,300.75" and rows["gross_income"]["changed"]
+
+
+@pytest.mark.parametrize("sign", [1, -1], ids=["positive", "negative"])
+def test_rounding_boundary_edit_contract_and_unrelated_fields(tmp_path, sign):
+    form = _author(tmp_path, [
+        {"name": "a", "default_value": "10.00"},
+        {"name": "b", "default_value": "20.00"},
+        {"name": "memo", "default_value": "5.00"},
+        {"name": "other", "default_value": "7.00"},
+        _locked("tot", {"op": "sum", "fields": ["a", "b"]}),
+    ])
+    with pikepdf.open(form) as pdf:  # the authored chain is one Acrobat recalculates
+        assert all("/C" in f.AA for f in pdf.Root.AcroForm.Fields if str(f.T) == "tot")
+    minus = "-" if sign < 0 else ""
+    external = _external_save(form, tmp_path / "external.pdf", {
+        "a": (f"{minus}10.004", f"{minus}$10.00"), "b": (f"{minus}20.001", f"{minus}$20.00"),
+        "tot": (f"{minus}30.005", f"{minus}$30.01"), "other": (f"{minus}7.005", f"{minus}$7.01"),
+    })
+    assert _values(external)["tot"] == f"{minus}$30.01"
+    stored_before, drawn_before = _stored(external), _drawn(external)
+
+    # An unrelated edit leaves the boundary total, and every saved box, exactly as saved.
+    first = tmp_path / "unrelated.pdf"
+    preview, _ = _batch(external, first, {"memo": "6.00"})
+    assert preview["recalculated"] and all(row["before"] == row["after"] for row in preview["recalculated"])
+    assert _values(first)["tot"] == f"{minus}$30.01" and _values(first)["other"] == f"{minus}$7.01"
+    for name in ("a", "b", "tot", "other"):
+        assert _stored(first)[name] == stored_before[name] and _drawn(first)[name] == drawn_before[name]
+
+    # A typed figure is still rounded to what its box shows; the untouched box keeps its saved precision.
+    # Unrounded, a would add up to 30.995 and show 31.00 here.
+    second = tmp_path / "typed.pdf"
+    _batch(external, second, {"a": f"{minus}10.994"})
+    assert _values(second)["a"] == f"{minus}$10.99" and _values(second)["tot"] == f"{minus}$30.99"
+    assert _stored(second)["b"] == stored_before["b"] and _stored(second)["other"] == stored_before["other"]
+
+
+def test_hidden_precision_outside_a_supported_chain_is_refused_or_rounded_as_before(tmp_path):
+    form = _author(tmp_path, [
+        {"name": "x", "default_value": "10.00"},
+        {"name": "y", "default_value": "20.00"},
+        {"name": "z", "default_value": "3.00"},
+        _locked("tot", {"op": "sum", "fields": ["x", "y"]}),
+        _locked("d", {"op": "difference", "minuend": "x", "subtrahends": ["z"]}),
+    ])
+    with pikepdf.open(form) as pdf:
+        scripts = {str(f.T): "/C" in f.AA if "/AA" in f else False for f in pdf.Root.AcroForm.Fields}
+    assert scripts["tot"] and not scripts["d"]
+
+    # x feeds Acrobat's total and LedgerPDF's own difference: the two cannot agree, so nothing is written.
+    shared = _external_save(form, tmp_path / "shared.pdf", {"x": ("10.004", "$10.00")})
+    with pytest.raises(FormCopyRefusal, match="more decimal places"):
+        form_calc_preview({"path": str(shared), "source_sha256": _sha(shared)})
+    ids = {label: field["id"] for label, field in _listing(shared).items()}
+    with pytest.raises(FormCopyRefusal, match="more decimal places"):
+        form_batch_preview({"path": str(shared), "source_sha256": _sha(shared), "include_images": False,
+                            "changes": [{"page_index": 0, "field_id": ids["y"], "value": "21.00"}]})
+
+    # z only feeds the LedgerPDF-only difference, so it keeps the existing rounding to 3.01.
+    private = _external_save(form, tmp_path / "private.pdf", {"z": ("3.005", "$3.01")})
+    rows = {row["name"]: row for row in
+            form_calc_preview({"path": str(private), "source_sha256": _sha(private)})["recalculated"]}
+    assert rows["d"]["after"] == "$6.99" and rows["tot"]["after"] == "$30.00" and not rows["tot"]["changed"]
+
+
+def test_evaluate_form_keeps_saved_precision_only_when_asked():
+    def fields(trust: bool) -> list[dict]:
+        extra = {"trust_raw": True} if trust else {}
+        return [
+            {"name": "a", "kind": "text", "value": "10.004", "format": CUR2, "allow_extra_frac": True, **extra},
+            {"name": "b", "kind": "text", "value": "10.001", "format": CUR2, "allow_extra_frac": True, **extra},
+            {"name": "tot", "kind": "text", "value": "", "format": CUR2, "allow_override": False, **extra,
+             "calculation": {"op": "sum", "fields": ["a", "b"], "blank_mode": "zero"}},
+            {"name": "c", "kind": "text", "value": "0.004", "format": CUR2, "allow_extra_frac": True, **extra},
+            {"name": "next", "kind": "text", "value": "", "format": CUR2, "allow_override": False, **extra,
+             "calculation": {"op": "sum", "fields": ["tot", "c"], "blank_mode": "zero"}},
+        ]
+
+    assert evaluate_form(fields(False))["values"]["tot"] == "$20.00"
+    trusted = evaluate_form(fields(True))["values"]
+    assert trusted["tot"] == "$20.01" and trusted["next"] == "$20.01" and trusted["a"] == "$10.00"
+    assert evaluate_form(fields(False))["values"]["next"] == "$20.00"
+
+
+def test_acrobat_raw_chain_needs_the_exact_script_and_a_closed_chain():
+    action_a = 'AFSimple_Calculate("SUM", new Array("a", "b"));'
+    action_n = 'AFSimple_Calculate("SUM", new Array("tot", "c"));'
+    fields = [
+        {"name": n, "kind": "text", "value": "1.00", "format": CUR2} for n in ("a", "b", "c")
+    ] + [
+        {"name": "tot", "kind": "text", "value": "2.00", "format": CUR2, "allow_override": False,
+         "calculation": {"op": "sum", "fields": ["a", "b"], "blank_mode": "zero"}},
+        {"name": "next", "kind": "text", "value": "3.00", "format": CUR2, "allow_override": False,
+         "calculation": {"op": "sum", "fields": ["tot", "c"], "blank_mode": "zero"}},
+    ]
+    assert acrobat_raw_chain_fields(fields, {"tot": action_a, "next": action_n}) == {"a", "b", "c", "tot", "next"}
+    assert acrobat_raw_chain_fields(fields, {"tot": action_a}) == frozenset()          # downstream script missing
+    assert acrobat_raw_chain_fields(fields, {"tot": action_a, "next": "AFSimple_Calculate(\"SUM\", new Array(\"c\"));"}) == frozenset()
+    assert acrobat_raw_chain_fields(fields, {}) == frozenset()
+    # An input that also feeds a calculation LedgerPDF alone computes is never kept unrounded.
+    fields.append({"name": "gap", "kind": "text", "value": "0.00", "format": CUR2, "allow_override": False,
+                   "calculation": {"op": "difference", "minuend": "a", "subtrahends": ["c"], "blank_mode": "zero"}})
+    # a and c also feed "gap", so only b stays unrounded; the totals themselves are still a closed chain.
+    assert acrobat_raw_chain_fields(fields, {"tot": action_a, "next": action_n}) == {"b", "tot", "next"}

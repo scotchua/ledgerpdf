@@ -23,6 +23,10 @@ Design invariants:
   diverge from LedgerPDF's ``Decimal`` values; those cases never receive
   ``/AA /C`` (AF-calc-13). No external reader runtime parity is claimed or
   tested here. Empty or arbitrary ``/AA`` scripts are rejected.
+- Acrobat adds the number a box stores, not the number it shows. ``evaluate_form`` keeps a saved input,
+  and a total's unrounded result, for downstream math only for fields flagged ``trust_raw``;
+  ``acrobat_raw_chain_fields`` decides which fields qualify (exact saved script text, closed chain,
+  no LedgerPDF-only reader). Every other input keeps the round-to-displayed-decimals contract.
 """
 from __future__ import annotations
 
@@ -1192,7 +1196,12 @@ def evaluate_form(
                     currency_symbol=fmt.get("currency_symbol", "$"),
                     allow_extra_frac=bool(f.get("allow_extra_frac")),
                 )
-                numeric_vals[name] = _quantize_stored_decimal(parsed_num, fmt, field=name)
+                if f.get("trust_raw") is True and fmt["kind"] in ("number", "currency"):
+                    # A saved number inside a supported Acrobat chain: Acrobat adds the stored value,
+                    # not the one shown, so the stored precision is kept for downstream math.
+                    numeric_vals[name] = parsed_num
+                else:
+                    numeric_vals[name] = _quantize_stored_decimal(parsed_num, fmt, field=name)
             else:
                 numeric_vals[name] = None
         else:
@@ -1204,7 +1213,8 @@ def evaluate_form(
         spec = normalize_calc_spec(f["calculation"])
         assert spec is not None
         fmt = formats[name]
-        calc_dec = _quantize_stored_decimal(_evaluate_one_spec(name, spec, numeric_vals), fmt, field=name)
+        raw_dec = _evaluate_one_spec(name, spec, numeric_vals)
+        calc_dec = _quantize_stored_decimal(raw_dec, fmt, field=name)
         calc_disp = format_decimal(calc_dec, fmt, field=name)
 
         was_overridden = bool(f.get("overridden"))
@@ -1248,6 +1258,14 @@ def evaluate_form(
                 is_overridden = True
 
         numeric_vals[name] = effective_dec
+        if (
+            not is_overridden
+            and f.get("trust_raw") is True
+            and raw_dec is not None
+            and fmt["kind"] in ("number", "currency")
+        ):
+            # Display rounds, but a total inside a supported Acrobat chain feeds the next total unrounded.
+            numeric_vals[name] = raw_dec
         records[name] = {
             "name": name,
             "calculated_value": calc_disp,
@@ -1756,6 +1774,48 @@ def describe_acrobat_calc_compatibility(fields: list[dict[str, Any]]) -> list[di
     except FormCalcError:
         order = list(details.keys())
     return [details[name] for name in order if name in details]
+
+
+def acrobat_raw_chain_fields(fields: list[dict[str, Any]], saved_actions: dict[str, str | None]) -> frozenset[str]:
+    """Names whose saved precision an external Acrobat recalculation carries through unrounded.
+
+    ``saved_actions`` maps each calculated field to the exact ``/AA /C`` script the file holds (compared
+    as text, never parsed or run). A calculated field is included only when the shared eligibility
+    predicate accepts it AND the file holds exactly the script LedgerPDF would write for it AND every
+    calculated field upstream and downstream of it is included too. An input is included only when it
+    feeds at least one included total and no other calculation, so nothing computed by LedgerPDF alone
+    ever reads an unrounded value. Everything else keeps the rounding contract.
+    """
+    eligible, details = _analyze_external_calcs(fields)
+    if not eligible:
+        return frozenset()
+    try:
+        specs: dict[str, dict[str, Any]] = {}
+        for f in fields:
+            spec = normalize_calc_spec(f.get("calculation"))
+            if spec is not None:
+                specs[f["name"]] = spec
+    except (FormCalcError, KeyError, TypeError, AttributeError):
+        return frozenset()
+    dependents: dict[str, set[str]] = {}
+    for name, spec in specs.items():
+        for dep in spec["dependencies"]:
+            dependents.setdefault(dep, set()).add(name)
+    trusted = {
+        name for name in eligible
+        if details[name]["action"] and saved_actions.get(name) == details[name]["action"]
+    }
+    changed = True
+    while changed:
+        changed = False
+        for name in sorted(trusted):
+            upstream = [d for d in specs[name]["dependencies"] if d in specs]
+            if any(d not in trusted for d in upstream) or any(d not in trusted for d in dependents.get(name, ())):
+                trusted.discard(name)
+                changed = True
+    inputs = {dep for name in trusted for dep in specs[name]["dependencies"] if dep not in specs}
+    inputs = {dep for dep in inputs if dependents.get(dep, set()) <= trusted}
+    return frozenset(trusted | inputs)
 
 
 def is_allowlisted_action_script(key: str, script: str) -> bool:

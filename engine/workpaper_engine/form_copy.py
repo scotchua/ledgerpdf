@@ -41,6 +41,7 @@ from .compare_pages import _geometry
 from .edit_copy_io import MAX_SOURCE_BYTES, publish_new_pdf
 from .form_calc import (
     FormCalcError,
+    acrobat_raw_chain_fields,
     evaluate_form,
     format_from_actions,
     is_allowlisted_aa_dict,
@@ -49,6 +50,8 @@ from .form_calc import (
     normalize_format_spec,
     parse_and_format_date,
     parse_ledger_calc_metadata,
+    parse_numeric,
+    round_decimal,
     serialize_ledger_calc_metadata,
     shown_number_text,
     stored_number_text,
@@ -1431,6 +1434,7 @@ def _values(fields: list[dict]) -> None:
             if not isinstance(value, String):
                 _refuse("FORM_UNSUPPORTED_FIELD", "A text field has an unsupported saved value.")
             item["value"] = _ascii(str(value))
+            item["raw_value"] = item["value"]  # the saved /V text, before it is turned into what the box shows
             fmt = (item.get("meta") or {}).get("format")
             if fmt is None and item["kind"] == "text":
                 fmt = format_from_actions(item["field"])
@@ -1998,7 +2002,73 @@ def _run_document_calcs(fields: list[dict], proposed_values: dict[str, object],
             # while user-proposed edits strictly retain the 12-digit cap (AF-calc-11).
             "allow_extra_frac": f["name"] not in proposed_values,
         })
+    _apply_saved_precision(fields, calc_inputs, proposed_values)
     return evaluate_form(calc_inputs, overrides=norm_ov, reset_overrides=norm_rst)
+
+
+def _saved_calc_action(item: dict) -> str | None:
+    """The exact text of a field's saved /AA /C script. It is compared, never parsed or run."""
+    actions = item["field"].get(Name("/AA"))
+    action = actions.get(Name("/C")) if isinstance(actions, Dictionary) else None
+    script = action.get(Name("/JS")) if isinstance(action, Dictionary) else None
+    return str(script) if isinstance(script, String) else None
+
+
+def _apply_saved_precision(fields: list[dict], calc_inputs: list[dict], proposed_values: dict[str, object]) -> None:
+    """Carry the saved numbers of a supported Acrobat chain into the calculation unrounded.
+
+    Acrobat adds what is stored in each box, not what the box shows. So an untouched input, and every
+    total, in a chain whose saved /AA /C scripts are exactly the ones LedgerPDF writes is calculated
+    from its saved precision. Values the user types in this request keep the rounding contract. An
+    untouched input that holds more precision than its box shows, and feeds an Acrobat calculation
+    here but is not part of such a chain, cannot be added up the way Acrobat will, so it is refused.
+    """
+    by_name = {f["name"]: f for f in fields}
+    saved: dict[str, str | None] = {
+        f["name"]: _saved_calc_action(f) for f in fields if (f.get("meta") or {}).get("calculation") is not None
+    }
+    if not any(saved.values()):
+        return
+    chain = acrobat_raw_chain_fields(calc_inputs, saved)
+    acrobat_fed: set[str] = set()
+    for name, script in saved.items():
+        if script:
+            try:
+                spec = normalize_calc_spec(by_name[name]["meta"]["calculation"])
+            except FormCalcError:
+                continue
+            acrobat_fed.update((spec or {}).get("dependencies", []))
+    for entry in calc_inputs:
+        name = entry["name"]
+        source = by_name[name]
+        if name in chain:
+            entry["trust_raw"] = True
+        if entry["calculation"] is not None or name in proposed_values or entry["kind"] != "text":
+            continue
+        raw = source.get("raw_value")
+        if not isinstance(raw, str) or raw.strip() == "":
+            continue
+        if name in chain:
+            entry["value"] = raw
+        elif name in acrobat_fed and _holds_hidden_precision(entry, raw):
+            _refuse(
+                "FORM_UNSUPPORTED_FIELD",
+                f"Field '{name}' holds more decimal places than it shows and feeds a calculation Acrobat "
+                "also runs, but not in a form LedgerPDF can add up the same way. Round it in Acrobat first.",
+            )
+
+
+def _holds_hidden_precision(entry: dict, raw: str) -> bool:
+    try:
+        fmt = normalize_format_spec(entry.get("format"), kind="text")
+        if fmt["kind"] not in ("number", "currency"):
+            return False
+        value = parse_numeric(raw, field=entry["name"], currency_symbol=fmt.get("currency_symbol", "$"),
+                              allow_extra_frac=True)
+        return value is not None and round_decimal(value, fmt["decimals"], fmt["rounding"],
+                                                    field=entry["name"]) != value
+    except FormCalcError:
+        return False  # evaluate_form reports a malformed number itself
 
 
 def form_calc_preview(command: dict) -> dict:
