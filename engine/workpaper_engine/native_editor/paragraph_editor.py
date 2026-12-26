@@ -1619,6 +1619,7 @@ def replace_paragraph_bytes(
     target_mcid_tag: str = "P",
     target_mcid_language: str | None = None,
     _paragraph_gap_multiplier: float = 1.0,
+    _moved_runs: tuple[TextRun, ...] = (),
 ) -> tuple[bytes, dict[str, Any]]:
     """Edit/reflow one paragraph cleanly inside its column with non-overlap & font guarantees."""
     with pikepdf.open(BytesIO(src_bytes)) as pdf:
@@ -1649,7 +1650,9 @@ def replace_paragraph_bytes(
         refusals: list[NativeEditRefusal] = []
         for fres, ftext in chars_by_font.items():
             try:
-                plan, substitute, sub_chars = resolve_text_fonts(pdf, page_obj, fres, ftext, approved_substitution)
+                plan, substitute, sub_chars = resolve_text_fonts(
+                    pdf, page_obj, fres, ftext, approved_substitution, _moved_runs
+                )
             except NativeEditRefusal as exc:
                 if not exc.details.get("canSubstitute"):
                     raise
@@ -2142,6 +2145,7 @@ def join_paragraphs_bytes(
         new_p1.id,
         spans=all_spans,
         verify_pixels=False,
+        _moved_runs=tuple(p2_runs),
         **kwargs,
     )
     auth_rect = p1.bbox_visual.union(p2.bbox_visual).union(Rect(*meta["afterRect"]))

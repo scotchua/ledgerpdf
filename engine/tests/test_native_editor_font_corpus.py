@@ -26,6 +26,7 @@ from workpaper_engine.native_editor.api import native_edit_apply, native_edit_in
 from workpaper_engine.native_editor.cff_fonts import CffFont, build_cid_subset, same_glyph
 from workpaper_engine.native_editor.fonts import OpenTypeCffFace, TrueTypeFace, get_bundled_font_face
 from workpaper_engine.native_editor.models import NativeEditRefusal
+from workpaper_engine.native_editor.paragraph_editor import join_paragraphs_bytes
 
 BEFORE = "Total due 125. Total due 125. Total due 125."
 AFTER = "Total paid 3,467.89 to Zoë"
@@ -693,3 +694,144 @@ def test_one_yes_covers_only_that_edit(family: str, tmp_path: Path, monkeypatch:
     # Naming the substitute font in the request is not an approval.
     spans = [{"text": "7", "fontResource": substitute}]
     assert _asked(saved, tmp_path, "", spans=spans)[0]["characters"] == ["7"]
+
+
+def _cmap_table(chars: str, kinds: str) -> bytes:
+    """A cmap for glyphs 1, 2, 3... with any of a (u)nicode, (m)ac and (s)ymbol table."""
+    tables = []
+    if "m" in kinds:
+        codes = bytearray(256)
+        for gid, ch in enumerate(chars, start=1):
+            for code in ch.encode("mac_roman", errors="ignore"):
+                codes[code] = gid
+        tables.append((1, 0, struct.pack(">HHH", 0, 262, 0) + bytes(codes)))
+    if "s" in kinds:
+        by_code = {0xF000 + ch.encode("cp1252")[0]: gid for gid, ch in enumerate(chars, start=1)}
+        tables.append((3, 0, _unicode_cmap(by_code)[12:]))
+    if "u" in kinds:
+        tables.append((3, 1, _unicode_cmap({ord(ch): gid for gid, ch in enumerate(chars, start=1)})[12:]))
+    head, body = struct.pack(">HH", 0, len(tables)), b""
+    for platform, encoding, data in tables:
+        head += struct.pack(">HHI", platform, encoding, 4 + 8 * len(tables) + len(body))
+        body += data
+    return head + body
+
+
+ENCODINGS = {
+    "none": None,
+    "windows": Name.WinAnsiEncoding,
+    "mac": Name.MacRomanEncoding,
+    "differences": Dictionary(BaseEncoding=Name.WinAnsiEncoding, Differences=Array([200, Name.section, Name.eacute])),
+}
+
+
+@pytest.mark.parametrize("flags", [0, 4, 32, 36])
+@pytest.mark.parametrize("kinds", ["u", "m", "s", "um", "ms", "us", "ums"])
+def test_a_character_counts_as_drawn_only_when_the_page_shows_it(kinds: str, flags: int) -> None:
+    """Every code, against what the PDF renderer really draws. An empty box must never pass."""
+    chars = "a'\u00df\u00c6\u00ec\u00c8\u00e9\u2022\u2013"
+    square = struct.pack(">hhhhh", 1, 0, 0, 900, 900) + struct.pack(">HH", 3, 0) + bytes([1] * 4)
+    square += struct.pack(">hhhh", 0, 0, 900, 0) + struct.pack(">hhhh", 0, 900, 0, -900)
+    square += b"\0" * (-len(square) % 4)
+    tables = _tables(TrueTypeFace(_mac_writer_truetype(get_bundled_font_face("Liberation Sans"), "abcdefghi")))
+    tables[b"glyf"] = square * len(chars)
+    tables[b"loca"] = struct.pack(">11I", 0, *(len(square) * i for i in range(10)))
+    tables[b"cmap"] = _cmap_table(chars, kinds)
+    program = _sfnt(b"\0\1\0\0", tables)
+    codes = range(33, 256)
+    for label, encoding in ENCODINGS.items():
+        pdf = pikepdf.Pdf.new()
+        font = _simple_font(
+            pdf, "AAAAAB+Squares", "/TrueType", "WinAnsiEncoding", dict.fromkeys(range(32, 256), 1000), "/FontFile2",
+            pdf.make_stream(program),
+        )
+        font.FontDescriptor.Flags = flags
+        if encoding is None:
+            del font["/Encoding"]
+        else:
+            font.Encoding = encoding
+        page = pdf.add_blank_page(page_size=(40, 20 * len(codes)))
+        page.Resources = Dictionary(Font=Dictionary(F1=font))
+        page.Contents = pdf.make_stream(
+            b"BT /F1 20 Tf 20 TL 2 4 Td " + b"".join(b"<%02x> Tj 0 20 Td " % code for code in codes) + b"ET"
+        )
+        image = pdfium.PdfDocument(_saved(pdf))[0].render(grayscale=True).to_numpy()
+        rows = 255 - image.reshape(len(codes), 20, -1)[::-1]
+        info = fonts.inspect_font_resource("F1", font)
+        embedded = fonts._open_embedded(font, info)
+        assert embedded is not None
+        empty = [
+            (label, hex(code), info.unicode_map[code])
+            for row, code in zip(rows, codes)
+            if len(info.unicode_map.get(code, "")) == 1
+            and embedded.draws(code, info.unicode_map[code])
+            and not row[4:14].any()
+        ]
+        assert not empty
+
+
+def test_characters_already_on_the_page_are_never_asked_about(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Curly quotes, dashes and the euro sign in a font whose flags and encoding disagree."""
+    _install(monkeypatch)
+    face = get_bundled_font_face("Liberation Sans")
+    text = "\u201cNet \u20ac125\u201d \u2013 \u2022 due"
+    source = _simple_pdf(
+        text, "".join(sorted(set(text))), name="AAAAAB+ClientSans", codec="cp1252", encoding="WinAnsiEncoding",
+        subtype="/TrueType", key="/FontFile2", program=_sfnt(b"\0\1\0\0", _tables(face)), width_of=_truetype_width(face),
+    )
+    with pikepdf.open(BytesIO(source)) as pdf:
+        pdf.pages[0].Resources.Font.F1.FontDescriptor.Flags = 4
+        source = _saved(pdf)
+    out, result = _edit(source, tmp_path, text.replace("125", "152"))
+    assert {plan["tier"] for plan in result["fontPlans"].values()} == {"exact-preservation"}
+    assert _read_back(out, tmp_path) == [text.replace("125", "152")] * 2
+
+
+def test_a_ligature_elsewhere_in_the_font_does_not_stop_an_edit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    face = get_bundled_font_face("Liberation Sans")
+    installed = tmp_path / "Sans.ttf"
+    installed.write_bytes(_sfnt(b"\0\1\0\0", _tables(face)))
+    _install(monkeypatch, installed)
+    source = _simple_pdf(
+        "Pro 125", " 125Pro", name="AAAAAB+LiberationSans", codec="cp1252", encoding="WinAnsiEncoding",
+        subtype="/TrueType", key="/FontFile2", width_of=_truetype_width(face),
+        program=fonts.build_truetype_subset(face, set("Pro 125\ufb01"))[0],
+    )
+    with pikepdf.open(BytesIO(source)) as pdf:
+        font = pdf.pages[0].Resources.Font.F1
+        font.Encoding = Dictionary(BaseEncoding=Name.WinAnsiEncoding, Differences=Array([2, Name.fi]))
+        font.Widths = Array([500] * 30 + list(font.Widths))
+        font.FirstChar = 2
+        pairs = "".join(f"<{ord(ch):02X}> <{ord(ch):04X}>\n" for ch in " 125Pro") + "<02> <FB01>\n"
+        font.ToUnicode = pdf.make_stream(
+            b"begincmap\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n8 beginbfchar\n"
+            + pairs.encode() + b"endbfchar\nendcmap"
+        )
+        source = _saved(pdf)
+    out, result = _edit(source, tmp_path, "Pro 725")
+    assert {plan["tier"] for plan in result["fontPlans"].values()} == {"verified-subset-extension"}
+    assert _read_back(out, tmp_path) == ["Pro 725"] * 2
+
+
+@needs_cff
+def test_joining_paragraphs_in_an_unreadable_font_keeps_both(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _install(monkeypatch)
+    with pikepdf.open(BytesIO(_cff_sample(b"not a font" * 9, "Total due 125."))) as pdf:
+        pdf.pages[0].Contents = pdf.make_stream(b"BT /F1 14 Tf 72 700 Td (Total) Tj 0 -30 Td (due 125.) Tj ET")
+        source = _saved(pdf)
+    path = tmp_path / "two.pdf"
+    path.write_bytes(source)
+    first, second = native_edit_inspect({"path": str(path), "pageIndex": 0})["page"]["paragraphs"]
+    out, _meta = join_paragraphs_bytes(source, 0, first["id"], second["id"])
+    assert _read_back(out, tmp_path) == ["Total due 125."] * 2
+
+
+@pytest.mark.parametrize("family", ["Liberation Sans", "Bitstream Vera Sans"])
+def test_a_later_edit_never_asks_about_a_blank_space(family: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _install(monkeypatch)
+    source = _type0_pdf(get_bundled_font_face("Liberation Sans"), "Total due 125.")
+    # The line breaks between the two numbers, so the space there belongs to the substitute font.
+    text = "Tot 12 due 9 97 end"
+    saved, _result = _edit(source, tmp_path, text, approvedSubstitution=family, allowExpandIntoClearSpace=True)
+    later, _result = _edit(saved, tmp_path, text.replace("12", "2"), allowExpandIntoClearSpace=True)
+    assert _read_back(later, tmp_path) == [text.replace("12", "2")] * 2

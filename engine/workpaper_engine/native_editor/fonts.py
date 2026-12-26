@@ -13,7 +13,7 @@ from pathlib import Path
 import re
 import struct
 import sys
-from typing import Any, Iterator
+from typing import Any, Iterator, Sequence
 import unicodedata
 import zlib
 
@@ -22,7 +22,7 @@ from pikepdf import Array, Dictionary, Name, Stream, String
 
 from .cff_fonts import CffFont, build_cid_subset, same_glyph
 from .content_parser import _build_simple_encoding, inspect_font_resource, inspect_page
-from .models import FontInfo, NativeEditRefusal
+from .models import FontInfo, NativeEditRefusal, TextRun
 
 MAX_FONT_BYTES = 8_000_000
 # An installed font can be far larger than one embedded in a PDF (Asian font collections).
@@ -568,7 +568,7 @@ class TrueTypeFace:
         """
         cmap = self.table_bytes(b"cmap")
         if not cmap or len(cmap) < 4:
-            return {}
+            return {}, {}, {}
         num_sub = struct.unpack_from(">H", cmap, 2)[0]
         if num_sub > MAX_CMAP_TABLES or 4 + 8 * num_sub > len(cmap):
             return {}, {}, {}
@@ -1386,8 +1386,11 @@ class _EmbeddedProgram:
             return
         flags = int(desc.get(Name("/Flags"), 0) or 0)
         encoding = font_dict.get(Name("/Encoding"))
-        self._symbolic = bool(flags & 4 and not flags & 32)
-        self._by_code = encoding is None or (self._symbolic and bool(_difference_names(encoding)))
+        self._symbolic, self._nonsymbolic = bool(flags & 4), bool(flags & 32)
+        self._no_encoding = encoding is None
+        self._differences = bool(_difference_names(encoding))
+        base = encoding.get(Name("/BaseEncoding")) if isinstance(encoding, Dictionary) else encoding
+        self._mac_encoding = base == Name("/MacRomanEncoding")
         if info.is_cid and info.encoding_name not in ("Identity-H", "Identity-V"):
             self._mapped = False
         tt_stream = desc.get(Name("/FontFile2"))
@@ -1425,21 +1428,35 @@ class _EmbeddedProgram:
         return self._mapped and (self.cff is not None or self.face is not None)
 
     def _simple_truetype_gid(self, code: int, ch: str) -> int | None:
-        """The glyph viewers agree on. When they would not, the character counts as missing."""
+        """The glyph viewers agree on. When they would not, the character counts as missing.
+
+        A viewer picks one table, by the font's flags and encoding. A code that table leaves out
+        draws an empty box, whatever the other tables hold.
+        """
         by_char, mac, symbol = self._cmaps
-        coded = symbol.get(code) or mac.get(code) or by_char.get(code)
-        if self._by_code or (self._symbolic and symbol):
-            return coded
         named = self._chars.get(code, "\ufffd")
-        ch = ch if named == "\ufffd" else named
+        named = _LIGATURES.get(named, named)
+        if len(named) == 1 and named != "\ufffd":
+            ch = named
+        by_name = by_char.get(ord(ch)) if len(ch) == 1 else None
+        if not self._nonsymbolic and (self._no_encoding or self._differences):
+            found = next((table for table in (symbol, mac, by_char) if table), {}).get(code)
+            # Some viewers go by the names in /Differences here.
+            return None if self._differences and by_name not in (None, found) else found
+        if self._no_encoding and self._symbolic:
+            return (by_char or mac).get(code)
         if by_char:
-            found = by_char.get(ord(ch))
-        elif mac:
+            if symbol and not self._nonsymbolic and symbol.get(code) != by_name:
+                return None
+            if self._symbolic and self._mac_encoding and not mac:
+                as_windows = bytes([code]).decode("cp1252", errors="ignore")
+                return by_name if as_windows and by_char.get(ord(as_windows)) == by_name else None
+            return by_name
+        if mac and (self._nonsymbolic or not symbol):
             mac_code = ch.encode("mac_roman", errors="ignore")
             found = mac.get(mac_code[0]) if mac_code else None
-        else:
-            found = coded
-        return None if self._symbolic and found != coded else found
+            return None if self._symbolic and found != mac.get(code) else found
+        return symbol.get(code)
 
     def gid(self, code: int, ch: str) -> int | None:
         """Glyph drawn for this code, or None when the font has none."""
@@ -1482,6 +1499,9 @@ class _EmbeddedProgram:
             return self.cff is not None
 
 
+_LIGATURES = {"ff": "\ufb00", "fi": "\ufb01", "fl": "\ufb02", "ffi": "\ufb03", "ffl": "\ufb04"}
+
+
 def _difference_names(encoding: Any) -> dict[int, str]:
     names: dict[int, str] = {}
     diffs = encoding.get(Name("/Differences")) if isinstance(encoding, Dictionary) else None
@@ -1507,13 +1527,18 @@ def _open_embedded(font_dict: Dictionary, info: FontInfo) -> _EmbeddedProgram | 
     return program if program is not None and program.readable else None
 
 
-def _shown_characters(pdf: pikepdf.Pdf, page_obj: Dictionary, font_resource: str) -> set[str]:
-    """Characters the page already draws in this font."""
-    for index, page in enumerate(pdf.pages):
-        if page.obj.objgen == page_obj.objgen:
-            runs = inspect_page(pdf, index).runs
-            return {ch for run in runs if run.font_resource == font_resource and not run.form_chain for ch in run.text}
-    return set()
+def _shown_codes(
+    pdf: pikepdf.Pdf, page_obj: Dictionary, font_resource: str, moved_runs: Sequence[TextRun]
+) -> set[tuple[int, str]]:
+    """(code, character) pairs the page already draws in this font. moved_runs are being rewritten."""
+    index = next((i for i, page in enumerate(pdf.pages) if page.obj.objgen == page_obj.objgen), None)
+    runs = [*moved_runs, *(inspect_page(pdf, index).runs if index is not None else ())]
+    return {
+        (glyph.code, glyph.char)
+        for run in runs
+        if run.font_resource == font_resource and not run.form_chain and not run.oc_hidden and run.render_mode != 3
+        for glyph in run.glyphs
+    }
 
 
 def _simple_outline(data: bytes) -> tuple[Any, ...]:
@@ -1978,6 +2003,7 @@ def resolve_font_plan(
     *,
     preserve_chars: str = "",
     approved_substitution: str | None = None,
+    moved_runs: Sequence[TextRun] = (),
 ) -> tuple[FontResolutionPlan, str | None]:
     """Resolve how required_text can be encoded on page_obj.
 
@@ -2001,21 +2027,23 @@ def resolve_font_plan(
     sub_face = program.face if program is not None else None
     if program is not None and not program.readable:
         program = None
-    shown: set[str] | None = None
+    shown: set[tuple[int, str]] | None = None
 
     def _has_real_glyph(code: int, ch: str) -> bool:
         nonlocal shown
         if program is None:
             if info.embedded_format not in ("truetype", *_CFF_FORMATS):
                 return True
-            # The font can't be read, so only what the page already shows is known to be in it.
-            if shown is None:
-                shown = _shown_characters(pdf, page_obj, req_key)
-            return ch in shown
-        try:
-            return program.draws(code, ch)
-        except (ValueError, IndexError, struct.error):
-            return False
+        else:
+            try:
+                if program.draws(code, ch):
+                    return True
+            except (ValueError, IndexError, struct.error):
+                pass
+        # Whatever the font file seems to say, what the page already shows can be shown again.
+        if shown is None:
+            shown = _shown_codes(pdf, page_obj, req_key, moved_runs)
+        return (code, ch) in shown
 
     if info.is_subset and not info.is_cid:
         # For Simple subset fonts, never assume un-embedded WinAnsi/MacRoman slots exist:
@@ -2217,7 +2245,8 @@ def resolve_font_plan(
             italic=info.is_italic,
         )
         # Embed first: an unsupported substitute refuses before any page resources are touched.
-        type0, char_to_gid, widths_1000 = embed_type0_truetype(pdf, sub_face_obj, needed)
+        # It gets a space too, which later edits need between two of its words.
+        type0, char_to_gid, widths_1000 = embed_type0_truetype(pdf, sub_face_obj, needed | {" "})
         font_table = _ensure_own_font_table(page_obj)
         new_res = _next_font_resource_name(font_table, "FSUB")
         # A substitute's own substitute still stands in for the first font.
@@ -2336,6 +2365,7 @@ def resolve_text_fonts(
     font_resource: str,
     text: str,
     approved_substitution: str | None = None,
+    moved_runs: Sequence[TextRun] = (),
 ) -> tuple[FontResolutionPlan, FontResolutionPlan | None, frozenset[str]]:
     """Return (main plan, substitute plan or None, characters the substitute draws).
 
@@ -2343,7 +2373,7 @@ def resolve_text_fonts(
     approval for this edit, a character neither has is refused rather than drawn in another font.
     """
     try:
-        return resolve_font_plan(pdf, page_obj, font_resource, text)[0], None, frozenset()
+        return resolve_font_plan(pdf, page_obj, font_resource, text, moved_runs=moved_runs)[0], None, frozenset()
     except NativeEditRefusal as exc:
         if not approved_substitution or not exc.details.get("canSubstitute"):
             raise
@@ -2351,9 +2381,11 @@ def resolve_text_fonts(
     chars = frozenset(details.get("substituteChars") or ())
     kept = "".join(ch for ch in text if ch not in chars)
     if details.get("substitutionScope") != "missing" or not kept.strip():
-        plan, _ = resolve_font_plan(pdf, page_obj, font_resource, text, approved_substitution=approved_substitution)
+        plan, _ = resolve_font_plan(
+            pdf, page_obj, font_resource, text, approved_substitution=approved_substitution, moved_runs=moved_runs
+        )
         return plan, None, frozenset()
-    main, _ = resolve_font_plan(pdf, page_obj, font_resource, kept)
+    main, _ = resolve_font_plan(pdf, page_obj, font_resource, kept, moved_runs=moved_runs)
     substitute, _ = resolve_font_plan(
         pdf, page_obj, font_resource, "".join(sorted(chars)), approved_substitution=approved_substitution
     )
