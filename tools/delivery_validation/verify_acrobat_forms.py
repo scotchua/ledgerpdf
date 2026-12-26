@@ -166,9 +166,16 @@ def form05_same_results_on_the_fixed_forms():
                 _fill(src, ours, edits, keep_precision=keep_precision)
             else:
                 ours = src
-            pair = [{k: f["value"] for k, f in _fields(path).items()} for path in (ours, theirs)]
+            listings = [_fields(path) for path in (ours, theirs)]
+            pair = [{k: f["value"] for k, f in listing.items()} for listing in listings]
             local, adobe = _numeric_boxes(ours), _numeric_boxes(theirs)
             assert local.keys() == adobe.keys() == _numeric_boxes(src).keys() == pair[0].keys() == pair[1].keys()
+            # Logical values can agree even if both listings hide a painted minus.
+            # Check each listing independently against its own appearance stream.
+            for listing, boxes in zip(listings, (local, adobe)):
+                for key, field in listing.items():
+                    displayed = field.get("display_value", field["value"])
+                    assert displayed == boxes[key][1], (name, key, displayed, boxes[key][1])
             if "carryover" in edits and edits["base_amt"] == "200.554":
                 assert local["ded_total"] == (Decimal("15200.558"), "$15,200.56"), local
             if name.startswith("04") and edits:
