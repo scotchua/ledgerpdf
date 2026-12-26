@@ -339,18 +339,6 @@ def test_paragraph_refuses_when_only_one_run_has_custom_spacing():
     assert "(Tc/Tw)" in paragraph.refusal_reason
 
 
-def test_paragraph_refuses_when_appended_text_would_inherit_a_second_transform():
-    src = _make_standard_pdf([b"1.25 0 0 1.25 0 0 cm BT /F1 11 Tf 1 0 0 1 72 540 Tm (Balance for 8,175.00) Tj ET"])
-    with pikepdf.open(BytesIO(src)) as pdf:
-        model = inspect_page(pdf, 0)
-    run, = model.runs
-    paragraph, = model.paragraphs
-    assert not run.editable and not paragraph.editable
-    assert "active page transform" in paragraph.refusal_reason
-    with pytest.raises(NativeEditRefusal, match="active page transform"):
-        replace_paragraph_bytes(src, 0, paragraph.id, "Balance for 8,125.00")
-
-
 @pytest.mark.parametrize("rotate", [0, 90, 180, 270])
 @pytest.mark.parametrize("transform", ["ordinary", "scaled-text-matrix", "composed"])
 def test_upright_paragraph_transform_preserves_untouched_glyphs(rotate, transform):

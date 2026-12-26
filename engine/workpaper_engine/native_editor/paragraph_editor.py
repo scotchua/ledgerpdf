@@ -735,6 +735,35 @@ def _is_safe_insert_state(
     return True
 
 
+def _state_ops_of_empty_block(ops: list[tuple[list[Any], Operator]]) -> list[tuple[list[Any], Operator]]:
+    """What a marked block without content must leave behind: colors, transforms and q/Q for later text."""
+    out: list[tuple[list[Any], Operator]] = []
+    in_text = False
+    for args, operator in ops:
+        name = str(operator)
+        if name in ("BT", "ET"):
+            in_text = name == "BT"
+        elif name in ("BDC", "BMC", "EMC") or (in_text and name not in _PERSISTENT_STATE_OPS):
+            continue
+        elif name == "Q" and out and str(out[-1][1]) == "q":
+            out.pop()
+        else:
+            out.append((args, operator))
+    return out
+
+
+def _tightened_by(para: Paragraph) -> float:
+    """How far kerning pulls in the widest line. New text is laid out without it and needs that room."""
+    widest = max(para.lines, key=lambda line: line.right_x)
+    glyphs = [glyph for run in widest.runs for glyph in run.glyphs]
+    while glyphs and glyphs[-1].char.isspace():
+        glyphs.pop()
+    if not glyphs:
+        return 0.0
+    drawn = glyphs[-1].origin_visual[0] + glyphs[-1].advance_visual - glyphs[0].origin_visual[0]
+    return min(max(0.0, sum(glyph.advance_visual for glyph in glyphs) - drawn), para.font_size_pt)
+
+
 def _extract_persistent_ops(
     ops: list[tuple[list[Any], Operator]],
     start: int,
@@ -939,6 +968,16 @@ def neutralize_runs_in_page_streams(
             pre_ops = pikepdf.parse_content_stream(streams[pre_idx])
             for args, operator in pre_ops:
                 _step_stream_state(exec_state, args, operator, page_resources)
+
+    # Browsers scale the whole page once and never undo it. New text is in page coordinates, so
+    # adding it after such a transform would scale it again.
+    leaves_transform = False
+    if append_ops:
+        end_state = _new_stream_exec_state()
+        for stream in streams[: max_stream_idx + 1]:
+            for args, operator in pikepdf.parse_content_stream(stream):
+                _step_stream_state(end_state, args, operator, page_resources)
+        leaves_transform = not _is_identity_ctm(end_state.ctm)
 
     for s_idx in sorted(by_stream.keys()):
         s_runs = by_stream[s_idx]
@@ -1272,13 +1311,17 @@ def neutralize_runs_in_page_streams(
 
             idx += 1
 
-        if append_ops and s_idx == max_stream_idx:
+        if append_ops and s_idx == max_stream_idx and not leaves_transform:
             new_ops.extend(append_ops)
             append_ops = None
 
         stream.write(pikepdf.unparse_content_stream(new_ops))
 
-    if append_ops:
+    if append_ops and leaves_transform:
+        from .textbox_editor import append_ops_to_page
+
+        append_ops_to_page(pdf, page_obj, append_ops)
+    elif append_ops:
         app_stream = pdf.make_stream(pikepdf.unparse_content_stream(append_ops))
         if isinstance(contents_obj, Array):
             contents_obj.append(app_stream)
@@ -1629,7 +1672,7 @@ def replace_paragraph_bytes(
 
         para_blocks = _tokenize_spans(styled_segments)
         left_margin = para.column_bbox.left
-        right_margin = max(para.column_bbox.right, para.bbox_visual.right)
+        right_margin = max(para.column_bbox.right, para.bbox_visual.right) + _tightened_by(para)
         # Preserve original first-line baseline Y
         first_baseline_y = para.lines[0].baseline_y
         wrapped_lines: list[_WrappedLine] = []
@@ -1646,6 +1689,68 @@ def replace_paragraph_bytes(
         eff_right_indent = 0.0 if (alignment_changed and eff_alignment in ("right", "center")) else para.right_indent_pt
         eff_left_indent = 0.0 if reset_indents_for_alignment else para.left_indent_pt
         eff_first_line_indent = 0.0 if reset_indents_for_alignment else para.first_line_indent_pt
+
+        target_runs = [r for ln in para.lines for r in ln.runs]
+        exclude_ids = {r.id for r in target_runs}
+        obstacles = collect_page_obstacles(
+            model, geom, page_obj, exclude_ids, target_rect=para.bbox_visual
+        )
+        enclosing_vectors = collect_enclosing_vectors(model, para.bbox_visual)
+
+        def collisions_with(rect: Rect) -> list[dict[str, Any]]:
+            return [
+                {"id": obs_id, "kind": obs_kind, "bbox": obs_rect.to_list()}
+                for obs_id, obs_kind, obs_rect in obstacles
+                if rect.intersects(obs_rect, margin=1.5)
+            ]
+
+        def borders_crossed_by(rect: Rect) -> list[dict[str, Any]]:
+            crossed = []
+            for enc_id, enc_kind, enc_rect in enclosing_vectors:
+                eff_enclosure = Rect(
+                    min(enc_rect.left, para.bbox_visual.left),
+                    min(enc_rect.top, para.bbox_visual.top),
+                    max(enc_rect.right, para.bbox_visual.right),
+                    max(enc_rect.bottom, para.bbox_visual.bottom),
+                )
+                if not _rect_encloses(eff_enclosure, rect, slack=0.0):
+                    crossed.append({"id": enc_id, "kind": enc_kind, "bbox": enc_rect.to_list()})
+            return crossed
+
+        def clipped(rect: Rect) -> bool:
+            if para.nonrect_clip:
+                return True
+            corners = [
+                _visual_pt_to_user(geom, user_unit, x, y)
+                for x, y in ((rect.left, rect.top), (rect.right, rect.top), (rect.right, rect.bottom), (rect.left, rect.bottom))
+            ]
+            xs, ys = zip(*corners)
+            box = (min(xs), min(ys), max(xs), max(ys))
+            return any(not _clip_contains_box(list(cr), box) for cr in para.clip_rects_user)
+
+        # A single line has no wrapping width of its own. Let it grow while the space beside it is empty.
+        if len(para.lines) == 1 and len(para_blocks) == 1:
+            needed = sum(_measure_token(tok, seg) for tok, seg in para_blocks[0])
+            line = para.bbox_visual
+            extra = needed - (right_margin - max(0.0, eff_right_indent) - left_margin - eff_left_indent) + 0.02
+            grow_left = {"right": extra, "center": extra / 2.0}.get(eff_alignment, 0.0)
+            grow_right = extra - grow_left
+            beside = max(1.0, para.font_size_pt * 0.5)
+            grown = Rect(
+                line.left - (grow_left + beside if grow_left else 0.0),
+                line.top,
+                line.right + (grow_right + beside if grow_right else 0.0),
+                line.bottom,
+            )
+            if (
+                extra > 0.02
+                and not alignment_changed
+                and grown.left >= min(18.0, line.left)
+                and grown.right <= max(model.display_width_pt - 18.0, line.right)
+                and not (collisions_with(grown) or borders_crossed_by(grown) or clipped(grown))
+            ):
+                left_margin -= grow_left
+                right_margin += grow_right
 
         for b_idx, block in enumerate(para_blocks):
             blk_first_indent = eff_first_line_indent if (b_idx == 0 or _paragraph_gap_multiplier > 1.0) else 0.0
@@ -1695,16 +1800,7 @@ def replace_paragraph_bytes(
             )
 
         # Obstacle collision check (strict non-overlap with nearby text, schedules, figures, images, vectors, annots)
-        target_runs = [r for ln in para.lines for r in ln.runs]
-        exclude_ids = {r.id for r in target_runs}
-        obstacles = collect_page_obstacles(
-            model, geom, page_obj, exclude_ids, target_rect=para.bbox_visual
-        )
-        collisions: list[dict[str, Any]] = []
-        for obs_id, obs_kind, obs_rect in obstacles:
-            if new_rect.intersects(obs_rect, margin=1.5):
-                collisions.append({"id": obs_id, "kind": obs_kind, "bbox": obs_rect.to_list()})
-
+        collisions = collisions_with(new_rect)
         if collisions:
             raise NativeEditRefusal(
                 "PARAGRAPH_COLLISION",
@@ -1721,18 +1817,7 @@ def replace_paragraph_bytes(
 
         # Enclosing container check: text starting inside a shaded card or table cell may reflow within it,
         # but must be refused before writing a copy if the proposed bounds cross the enclosing border.
-        enclosing_vectors = collect_enclosing_vectors(model, para.bbox_visual)
-        enclosure_violations: list[dict[str, Any]] = []
-        for enc_id, enc_kind, enc_rect in enclosing_vectors:
-            eff_enclosure = Rect(
-                min(enc_rect.left, para.bbox_visual.left),
-                min(enc_rect.top, para.bbox_visual.top),
-                max(enc_rect.right, para.bbox_visual.right),
-                max(enc_rect.bottom, para.bbox_visual.bottom),
-            )
-            if not _rect_encloses(eff_enclosure, new_rect, slack=0.0):
-                enclosure_violations.append({"id": enc_id, "kind": enc_kind, "bbox": enc_rect.to_list()})
-
+        enclosure_violations = borders_crossed_by(new_rect)
         if enclosure_violations:
             raise NativeEditRefusal(
                 "PARAGRAPH_COLLISION",
@@ -1766,24 +1851,11 @@ def replace_paragraph_bytes(
             )
 
         # EDR-7: Refuse expansion outside active clipping region (would render invisible text).
-        if para.nonrect_clip or para.clip_rects_user:
-            nr_pts = [
-                _visual_pt_to_user(geom, user_unit, new_rect.left, new_rect.top),
-                _visual_pt_to_user(geom, user_unit, new_rect.right, new_rect.top),
-                _visual_pt_to_user(geom, user_unit, new_rect.right, new_rect.bottom),
-                _visual_pt_to_user(geom, user_unit, new_rect.left, new_rect.bottom),
-            ]
-            nr_urect = (
-                min(p[0] for p in nr_pts),
-                min(p[1] for p in nr_pts),
-                max(p[0] for p in nr_pts),
-                max(p[1] for p in nr_pts),
+        if clipped(new_rect):
+            raise NativeEditRefusal(
+                "PARAGRAPH_CLIPPED",
+                "Reflowed paragraph extends outside its active clipping region and would be hidden.",
             )
-            if para.nonrect_clip or any(not _clip_contains_box(list(cr), nr_urect) for cr in para.clip_rects_user):
-                raise NativeEditRefusal(
-                    "PARAGRAPH_CLIPPED",
-                    "Reflowed paragraph extends outside its active clipping region and would be hidden.",
-                )
 
         # EDR-8: Refuse editing text that is covered/occluded before the edit (e.g. white box overlay).
         if verify_pixels:

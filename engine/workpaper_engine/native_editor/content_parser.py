@@ -1849,7 +1849,6 @@ def inspect_page(pdf: pikepdf.Pdf, page_index: int) -> PageModel:
             ops = pikepdf.parse_content_stream(stream)
         except Exception as exc:
             raise NativeEditRefusal("CORRUPT_CONTENT_STREAM", "Page content stream is corrupt or unreadable.") from exc
-        first_run = len(runs)
         gstate = parse_stream_ops(
             ops,
             s_idx,
@@ -1862,13 +1861,6 @@ def inspect_page(pdf: pikepdf.Pdf, page_index: int) -> PageModel:
             q_start_stack,
             clip_path,
         )
-        # Replacement operators are appended to the target stream in page user
-        # coordinates. An unreverted CTM would transform the new text again.
-        if gstate.ctm != [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]:
-            for run in runs[first_run:]:
-                if run.editable:
-                    run.editable = False
-                    run.refusal_reason = "The content stream leaves an active page transform after the text."
         if truncated:
             break
 
