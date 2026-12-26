@@ -29,7 +29,11 @@ const esbuild = require('esbuild')
 // synthetic PDFs and synthetic engine reports: honest vectorMode and wording,
 // verification of the staged bytes before anything is published, and
 // no-overwrite publication (existing files, links, and a destination that
-// appears while verification runs). The platform is pinned to linux so the
+// appears while verification runs), page-coverage guards (a page with an image
+// and a page number is not proof of no images; repeated, out-of-range or
+// non-integer page numbers never prove coverage), and the preflight source
+// digest check (a changed prepared PDF is refused before anything is written).
+// The platform is pinned to linux so the
 // system PDF filter (cupsfilter) never runs and the output bytes are exact.
 // No window, dialog, printer, shell or network is touched.
 const root = path.resolve(import.meta.dirname, '..')
@@ -188,6 +192,8 @@ async function main() {
   let exportPages = 1
   let verifyHook = null
   const verifiedPaths = []
+  // Where the most recent synthetic export put the prepared PDF (the preflight source).
+  let lastExportPath = null
   let checks = 6
   const platformDescriptor = Object.getOwnPropertyDescriptor(process, 'platform')
   Object.defineProperty(process, 'platform', { value: 'linux', configurable: true })
@@ -204,10 +210,12 @@ async function main() {
       if (failExport) return { ok: false, error: 'Simulated export failure.' }
       mkdirSync(path.dirname(cmd.binder.output), { recursive: true })
       writeFileSync(cmd.binder.output, EXPORT_BYTES)
+      lastExportPath = cmd.binder.output
       return { ok: true, result: { pages: exportPages } }
     }
     if (cmd.cmd === 'print_preflight') {
-      return { ok: true, result: fakePreflight }
+      // The real engine reports the digest of the exact file it read.
+      return { ok: true, result: { ...fakePreflight, source_sha256: sha256(readFileSync(cmd.path)) } }
     }
     if (cmd.cmd === 'verify_vector_spool') {
       verifiedPaths.push(cmd.path)
@@ -301,12 +309,14 @@ async function main() {
     return dir
   }
   const listing = (dir) => readdirSync(dir).sort()
-  const capture = async ({ event = ev, pages = 1, dpi = 300, out, hook = null, request = {} }) => {
+  const capture = async ({ event = ev, pages = 1, dpi = 300, out, hook = null, request = {}, afterPrepare = null }) => {
     exportPages = pages
     verifyHook = hook
     verifiedPaths.length = 0
     try {
       const prepared = await prepare(event, { sources: {} })
+      // Runs between preflight and the save, so it can change the prepared PDF the way a local process could.
+      if (afterPrepare) afterPrepare(lastExportPath)
       return await execute(event, {
         spoolId: prepared.spoolId,
         action: 'virtual_capture',
@@ -445,6 +455,212 @@ async function main() {
     const missing = path.join(workDir, 'no-such-folder', 'out.pdf')
     assertRefused(await capture({ out: missing }), 'missing destination folder')
     assert.equal(lstatOrNull(path.dirname(missing)), null)
+    checks += 1
+  }
+
+  // 9b. The engine only detects some text or paths on a page; it does not prove a page has no images.
+  //     A full-page image with a tiny page number is reported as vector on that page, so the wording must
+  //     say images may still be present. Page lists that repeat, fall out of range or are not whole numbers
+  //     can never prove coverage, even when the list length equals the page count.
+  {
+    const dir = newCase('image-with-page-number')
+    const out = path.join(dir, 'image-with-page-number.pdf')
+    const imagePage = {
+      pageNumber: 1,
+      imageCount: 1,
+      hasTextOps: true,
+      hasPathOps: false
+    }
+    const r = await capture({
+      out,
+      hook: (_file, report) => ({ ...report, vectorPages: [1], rasterWrappedPages: [], isVectorPreserved: true, pages: [imagePage] })
+    })
+    assertSaved(r, out, 'image with page number')
+    assert.equal(r.vectorMode, true, 'verified vector text or paths on every page keeps the contract')
+    assert.match(r.reason, /detected some vector text or paths on each of the 1 page/)
+    assert.match(r.reason, /images may still be present/)
+    assert.match(r.reason, /counted 1 image\(s\)/, 'the image count comes from the report')
+    assert.doesNotMatch(r.reason, /all vector|entirely vector|fully vector|only vector/i, 'no absolute vector claim')
+    assert.doesNotMatch(r.reason, /NOT verified/)
+    assert.match(r.reason, /300 DPI was requested/)
+    assert.deepEqual(listing(dir), ['image-with-page-number.pdf'])
+    checks += 1
+
+    const unusableCounts = [
+      { name: 'no-image-count', pages: undefined },
+      { name: 'bad-image-count', pages: [{ ...imagePage, imageCount: 1.5 }] }
+    ]
+    for (const u of unusableCounts) {
+      const dirU = newCase(u.name)
+      const outU = path.join(dirU, `${u.name}.pdf`)
+      const rU = await capture({
+        out: outU,
+        hook: (_f, report) => ({ ...report, ...(u.pages ? { pages: u.pages } : {}) })
+      })
+      assertSaved(rU, outU, u.name)
+      assert.equal(rU.vectorMode, true, u.name)
+      assert.match(rU.reason, /images may still be present/, u.name)
+      assert.match(rU.reason, /no image count/, `${u.name}: an unusable count is never turned into a figure`)
+      assert.doesNotMatch(rU.reason, /counted \d/, u.name)
+      checks += 1
+    }
+  }
+
+  {
+    const badCoverage = [
+      {
+        name: 'duplicate-page',
+        pages: 2,
+        report: (r) => ({ ...r, vectorPages: [1, 1], rasterWrappedPages: [], isVectorPreserved: true }),
+        reason: /NOT verified as all vector.*1 page\(s\) have no vector text or paths; the report listed a page number that is repeated, out of range or not a whole number.*1 of 2/
+      },
+      {
+        name: 'out-of-range-high',
+        pages: 2,
+        report: (r) => ({ ...r, vectorPages: [1, 3], rasterWrappedPages: [], isVectorPreserved: true }),
+        reason: /NOT verified as all vector.*1 page\(s\) have no vector text or paths; the report listed a page number that is repeated, out of range or not a whole number.*1 of 2/
+      },
+      {
+        name: 'out-of-range-zero',
+        pages: 2,
+        report: (r) => ({ ...r, vectorPages: [0, 1], rasterWrappedPages: [], isVectorPreserved: true }),
+        reason: /NOT verified as all vector.*1 page\(s\) have no vector text or paths; the report listed a page number that is repeated, out of range or not a whole number/
+      },
+      {
+        name: 'negative-page',
+        pages: 2,
+        report: (r) => ({ ...r, vectorPages: [-1, 2], rasterWrappedPages: [], isVectorPreserved: true }),
+        reason: /NOT verified as all vector.*1 page\(s\) have no vector text or paths; the report listed a page number that is repeated/
+      },
+      {
+        name: 'fractional-page',
+        pages: 2,
+        report: (r) => ({ ...r, vectorPages: [1, 1.5], rasterWrappedPages: [], isVectorPreserved: true }),
+        reason: /NOT verified as all vector.*1 page\(s\) have no vector text or paths; the report listed a page number that is repeated/
+      },
+      {
+        name: 'text-page',
+        pages: 2,
+        report: (r) => ({ ...r, vectorPages: [1, '2'], rasterWrappedPages: [], isVectorPreserved: true }),
+        reason: /NOT verified as all vector.*1 page\(s\) have no vector text or paths; the report listed a page number that is repeated/
+      },
+      {
+        name: 'nan-page',
+        pages: 2,
+        report: (r) => ({ ...r, vectorPages: [1, Number.NaN], rasterWrappedPages: [], isVectorPreserved: true }),
+        reason: /NOT verified as all vector.*1 page\(s\) have no vector text or paths; the report listed a page number that is repeated/
+      },
+      {
+        name: 'extra-valid-page',
+        pages: 2,
+        report: (r) => ({ ...r, vectorPages: [1, 2, 2], rasterWrappedPages: [], isVectorPreserved: true }),
+        reason: /NOT verified as all vector.*the report listed a page number that is repeated.*2 of 2/
+      },
+      {
+        name: 'invalid-scanned-entry',
+        pages: 2,
+        report: (r) => ({ ...r, vectorPages: [1, 2], rasterWrappedPages: [7], isVectorPreserved: true }),
+        reason: /NOT verified as all vector.*the report listed a page number that is repeated.*2 of 2/
+      },
+      {
+        name: 'repeated-scanned-entry',
+        pages: 2,
+        report: (r) => ({ ...r, vectorPages: [1], rasterWrappedPages: [2, 2], isVectorPreserved: true }),
+        reason: /NOT verified as all vector.*page\(s\) 2 are scanned images.*the report listed a page number that is repeated/
+      }
+    ]
+    for (const b of badCoverage) {
+      const dir = newCase(b.name)
+      const out = path.join(dir, `${b.name}.pdf`)
+      const r = await capture({ out, pages: b.pages, hook: (_file, report) => b.report(report) })
+      assertSaved(r, out, b.name)
+      assert.equal(r.vectorMode, false, `${b.name}: a malformed page list never proves coverage`)
+      assert.match(r.reason, b.reason, b.name)
+      assert.doesNotMatch(r.reason, /detected some vector text or paths on each/, b.name)
+      assert.match(r.reason, /300 DPI was requested/, b.name)
+      assert.deepEqual(listing(dir), [`${b.name}.pdf`], b.name)
+      checks += 1
+    }
+  }
+
+  // 9c. The prepared PDF must still be the exact preflight PDF. A changed, replaced, missing or linked
+  //     source is refused before anything is generated, verified or written. No recipient file appears,
+  //     the engine never sees the changed content, an existing neighbour is untouched, and every
+  //     temporary folder is removed. A swap after the digest check cannot change the saved bytes.
+  {
+    const srcStages = () => readdirSync(tmpdir()).filter((n) => n.startsWith('ledgerpdf-print-src-'))
+    assert.deepEqual(srcStages(), [], 'no private source stage exists before these cases')
+    const mutations = [
+      { name: 'source-appended', mutate: (file) => appendFileSync(file, '\n% appended after preflight') },
+      {
+        name: 'source-same-length',
+        mutate: (file) => {
+          const changed = Buffer.from(EXPORT_BYTES)
+          changed[changed.length - 2] ^= 0x01
+          assert.equal(changed.length, EXPORT_BYTES.length)
+          assert.ok(!changed.equals(EXPORT_BYTES))
+          writeFileSync(file, changed)
+        }
+      },
+      { name: 'source-replaced', mutate: (file) => writeFileSync(file, SENTINEL) },
+      { name: 'source-emptied', mutate: (file) => writeFileSync(file, Buffer.alloc(0)) },
+      { name: 'source-deleted', mutate: (file) => rmSync(file, { force: true }) }
+    ]
+    if (platformDescriptor.value !== 'win32') {
+      mutations.push({
+        name: 'source-linked',
+        // The link target holds the exact preflight bytes, so only refusing the link itself stops it.
+        mutate: (file) => {
+          const copy = `${file}.copy`
+          writeFileSync(copy, EXPORT_BYTES)
+          rmSync(file, { force: true })
+          symlinkSync(copy, file)
+        }
+      })
+    }
+    for (const m of mutations) {
+      const dir = newCase(m.name)
+      const neighbour = path.join(dir, 'neighbour.pdf')
+      writeFileSync(neighbour, SENTINEL)
+      const before = snapshotFile(neighbour)
+      const out = path.join(dir, `${m.name}.pdf`)
+      const r = await capture({ out, afterPrepare: m.mutate })
+      assertRefused(r, m.name)
+      assert.match(r.reason, /changed after preflight/, m.name)
+      assert.equal(lstatOrNull(out), null, `${m.name}: no recipient file`)
+      assert.equal(verifiedPaths.length, 0, `${m.name}: the engine never saw the changed content`)
+      assert.deepEqual(listing(dir), ['neighbour.pdf'], `${m.name}: no staging folder or partial file left`)
+      assertUnchanged(neighbour, before, m.name)
+      assert.deepEqual(srcStages(), [], `${m.name}: no private source stage left`)
+      checks += 1
+    }
+
+    // The source changing after the digest check (here while the staged copy is verified) cannot change
+    // what was saved: the saved bytes are the checked ones and they are verified on their own.
+    const dirSwap = newCase('swap-after-check')
+    const outSwap = path.join(dirSwap, 'swap-after-check.pdf')
+    let stagesDuringVerify = null
+    const rSwap = await capture({
+      out: outSwap,
+      hook: () => {
+        stagesDuringVerify = srcStages()
+        writeFileSync(lastExportPath, SENTINEL)
+      }
+    })
+    assertSaved(rSwap, outSwap, 'swap after check')
+    assert.deepEqual(stagesDuringVerify, [], 'the private source stage is gone before the staged copy is verified')
+    assert.equal(rSwap.spoolVerification.spool_sha256, sha256(EXPORT_BYTES))
+    assert.deepEqual(listing(dirSwap), ['swap-after-check.pdf'])
+    assert.deepEqual(srcStages(), [])
+    checks += 1
+
+    // An untouched source still saves normally and leaves nothing behind.
+    const dirOk = newCase('source-intact')
+    const outOk = path.join(dirOk, 'source-intact.pdf')
+    const rOk = await capture({ out: outOk })
+    assertSaved(rOk, outOk, 'intact source')
+    assert.equal(rOk.vectorMode, true)
+    assert.deepEqual(srcStages(), [])
     checks += 1
   }
 

@@ -1,4 +1,4 @@
-import { chmod, copyFile, lstat, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { chmod, lstat, mkdtemp, open, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { constants as fsConstants } from 'node:fs'
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -153,7 +153,10 @@ export async function cleanupPendingPrintSpools(): Promise<void> {
       if (spoolInUse(entry)) return false
       return disposeSpool(id)
     }),
-    ...[...registeredAdapters].map((adapter) => Promise.resolve(adapter.cleanupLeftovers?.()).catch(() => false))
+    ...[...registeredAdapters].map((adapter) => Promise.resolve(adapter.cleanupLeftovers?.()).catch(() => false)),
+    ...[...leftoverSourceStages.entries()].map(async ([directory, id]) => {
+      if (await removeSourceStage(directory, id)) leftoverSourceStages.delete(directory)
+    })
   ])
 }
 
@@ -189,11 +192,70 @@ function nextDevCapturePath(): string | null | undefined {
   return null
 }
 
+const SOURCE_CHANGED = 'The prepared print copy changed after preflight; nothing was saved.'
+const SOURCE_STAGE_PREFIX = 'ledgerpdf-print-src-'
+const MAX_SOURCE_BYTES = 128 * 1024 * 1024
+
+/** The exact preflight bytes, with the digest they were checked against. */
+export interface VerifiedPrintSource {
+  bytes: Buffer
+  sha256: string
+}
+
+/**
+ * Read the prepared PDF once, without following a link, and return its bytes
+ * only if their digest is the preflight source digest. Anything else (a changed,
+ * replaced, missing, linked or oversized file, or a digest that is not usable)
+ * is refused, so changed content is never carried forward.
+ */
+export async function readPreflightSource(sourcePdf: string, expectedSha256: unknown): Promise<VerifiedPrintSource> {
+  const expected = typeof expectedSha256 === 'string' ? expectedSha256.toLowerCase() : ''
+  if (!/^[0-9a-f]{64}$/.test(expected)) throw new Error(SOURCE_CHANGED)
+  let handle: Awaited<ReturnType<typeof open>> | null = null
+  try {
+    handle = await open(sourcePdf, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0))
+    const info = await handle.stat()
+    if (!info.isFile() || info.size > MAX_SOURCE_BYTES) throw new Error(SOURCE_CHANGED)
+    const bytes = await handle.readFile()
+    if (bytes.length !== info.size || sha256Hex(bytes) !== expected) throw new Error(SOURCE_CHANGED)
+    return { bytes, sha256: expected }
+  } catch {
+    throw new Error(SOURCE_CHANGED)
+  } finally {
+    await handle?.close().catch(() => undefined)
+  }
+}
+
+/** Private source stages an earlier capture could not remove, retried by cleanup. */
+const leftoverSourceStages = new Map<string, { dev: bigint; ino: bigint }>()
+
+/** Removes a private source stage only while it is still the exact folder that was made. */
+async function removeSourceStage(directory: string, id: { dev: bigint; ino: bigint }): Promise<boolean> {
+  try {
+    const before = await observeFolder(directory)
+    if (before.kind === 'absent') return true
+    if (before.kind === 'error') return false
+    if (!before.isDirectory || before.dev !== id.dev || before.ino !== id.ino) return false
+    await rm(directory, { recursive: true, force: true })
+    return (await observeFolder(directory)).kind === 'absent'
+  } catch {
+    return false
+  }
+}
+
 /**
  * Generate a PDF spool copy at `stagedPath` without sending any job to a
  * physical printer. On macOS this routes through CUPS `cupsfilter`
- * (`application/pdf`) when available; otherwise it copies the prepared PDF
+ * (`application/pdf`) when available; otherwise it writes the prepared PDF
  * bytes unchanged.
+ *
+ * `source` holds the exact bytes already checked against the preflight source
+ * digest (see `readPreflightSource`). They are written to a private source
+ * stage that only this call uses; the filter reads that copy and the fallback
+ * writes the checked bytes themselves, so a later change to the prepared file
+ * cannot alter what is consumed. The private copy is re-hashed after the filter
+ * runs, and a mismatch is refused. The stage is removed on every path and
+ * `state.sourceStageRemoved` reports whether that removal was confirmed.
  *
  * `stagedPath` must be a NEW path inside a private staging folder, never a
  * user-visible destination: creation is exclusive (it fails if anything is
@@ -202,42 +264,65 @@ function nextDevCapturePath(): string | null | undefined {
  * verifies the staged bytes and publishes them (see `captureAndPublish`).
  */
 export async function captureVectorPrintSpool(
-  sourcePdf: string,
+  source: VerifiedPrintSource,
   stagedPath: string,
   dpi: number,
-  pages: number
+  pages: number,
+  state: { sourceStageRemoved: boolean } = { sourceStageRemoved: true }
 ): Promise<VirtualSpoolCaptureResult> {
   if (!ALLOWED_VIRTUAL_DPIS.has(dpi)) {
     throw new Error(`Unsupported virtual print resolution: ${dpi} DPI.`)
   }
-  const copyExclusive = (): Promise<void> => copyFile(sourcePdf, stagedPath, fsConstants.COPYFILE_EXCL)
-  let mode: VirtualSpoolCaptureResult['mode'] = 'vector_pdf_passthrough'
-  if (process.platform === 'darwin') {
-    let filtered: Buffer | null = null
+  const sourceStage = await mkdtemp(path.join(os.tmpdir(), SOURCE_STAGE_PREFIX))
+  state.sourceStageRemoved = false
+  try {
+    await chmod(sourceStage, 0o700).catch(() => undefined)
+    const made = await observeFolder(sourceStage)
+    if (made.kind !== 'present' || !made.isDirectory) throw new Error('The copy for printing could not be made safely.')
+    const stageId = { dev: made.dev, ino: made.ino }
     try {
-      const { stdout } = await execFileAsync(
-        '/usr/sbin/cupsfilter',
-        ['-m', 'application/pdf', '-o', `Resolution=${dpi}dpi`, sourcePdf],
-        { encoding: 'buffer', maxBuffer: 128 * 1024 * 1024, timeout: 30_000 }
-      )
-      if (stdout && stdout.length > 8 && stdout.subarray(0, 5).toString('ascii') === '%PDF-') filtered = stdout
-    } catch {
-      filtered = null
+      const privateSource = path.join(sourceStage, 'source.pdf')
+      await writeFile(privateSource, source.bytes, { flag: 'wx', mode: 0o400 })
+      let mode: VirtualSpoolCaptureResult['mode'] = 'vector_pdf_passthrough'
+      let filtered: Buffer | null = null
+      if (process.platform === 'darwin') {
+        try {
+          const { stdout } = await execFileAsync(
+            '/usr/sbin/cupsfilter',
+            ['-m', 'application/pdf', '-o', `Resolution=${dpi}dpi`, privateSource],
+            { encoding: 'buffer', maxBuffer: 128 * 1024 * 1024, timeout: 30_000 }
+          )
+          if (stdout && stdout.length > 8 && stdout.subarray(0, 5).toString('ascii') === '%PDF-') filtered = stdout
+        } catch {
+          filtered = null
+        }
+        // Whatever the filter read must still be the checked bytes, or its output is not used.
+        const privateNow = await readFile(privateSource).catch(() => null)
+        if (!privateNow || sha256Hex(privateNow) !== source.sha256) throw new Error(SOURCE_CHANGED)
+      }
+      // The generation fallback (unchanged bytes) applies only when the filter
+      // produced nothing usable. It runs before anything is written to stagedPath.
+      if (filtered) {
+        await writeFile(stagedPath, filtered, { flag: 'wx' })
+        mode = 'cupsfilter_pdf'
+      } else {
+        await writeFile(stagedPath, source.bytes, { flag: 'wx' })
+      }
+      const info = await lstat(stagedPath)
+      if (!info.isFile()) throw new Error('The staged print copy is not a regular file.')
+      return { spoolPath: stagedPath, dpi, mode, pages, bytes: info.size }
+    } finally {
+      state.sourceStageRemoved = await removeSourceStage(sourceStage, stageId)
+      if (!state.sourceStageRemoved) leftoverSourceStages.set(sourceStage, stageId)
     }
-    // The generation fallback (unchanged copy) applies only when the filter
-    // produced nothing usable. It runs before anything is written to stagedPath.
-    if (filtered) {
-      await writeFile(stagedPath, filtered, { flag: 'wx' })
-      mode = 'cupsfilter_pdf'
-    } else {
-      await copyExclusive()
+  } catch (err) {
+    // The folder could not even be identified, so nothing here may remove it blindly.
+    if (!state.sourceStageRemoved && !leftoverSourceStages.has(sourceStage)) {
+      const seen = await observeFolder(sourceStage)
+      if (seen.kind === 'absent') state.sourceStageRemoved = true
     }
-  } else {
-    await copyExclusive()
+    throw err
   }
-  const info = await lstat(stagedPath)
-  if (!info.isFile()) throw new Error('The staged print copy is not a regular file.')
-  return { spoolPath: stagedPath, dpi, mode, pages, bytes: info.size }
 }
 
 const OVERWRITE_REFUSAL = 'Refusing to overwrite an existing file. Choose a new PDF name; nothing was saved.'
@@ -245,10 +330,52 @@ const OVERWRITE_REFUSAL = 'Refusing to overwrite an existing file. Choose a new 
 /** What the engine said about the staged bytes, reduced to the facts the result may claim. */
 interface StagedAssessment {
   verification: VectorSpoolVerification
-  /** True only for a report that says every page keeps vector text or paths and none is a scanned image. */
-  allVector: boolean
+  /**
+   * True only when the report lists every page from 1 to the page count exactly
+   * once as having vector text or paths, and no page as only an image. This is
+   * what the engine observed (some text or paths on each page). It does not show
+   * that a page has no images.
+   */
+  vectorOnEveryPage: boolean
+  /** Valid, distinct, in-range scanned-image page numbers from the report. */
   rasterPages: number[]
+  /** Valid, distinct, in-range page numbers the report counted as having vector text or paths. */
   vectorPageCount: number
+  /** Pages the report places in neither list (after dropping invalid entries). */
+  uncoveredPageCount: number
+  /** False when a page list held a duplicate, out-of-range or non-integer entry. */
+  pageListsValid: boolean
+  /** Images the report counted, or null when it gave no usable count. */
+  imageCount: number | null
+}
+
+/** Distinct integer page numbers within 1..expectedPages; `clean` is false if any entry was dropped. */
+function validPageNumbers(list: unknown[], expectedPages: number): { pages: Set<number>; clean: boolean } {
+  const pages = new Set<number>()
+  let clean = true
+  for (const entry of list) {
+    if (typeof entry !== 'number' || !Number.isInteger(entry) || entry < 1 || entry > expectedPages || pages.has(entry)) {
+      clean = false
+      continue
+    }
+    pages.add(entry)
+  }
+  return { pages, clean }
+}
+
+/** Image count from the report (per page, or a single total), only when every figure is a usable count. */
+function reportedImageCount(v: VectorSpoolVerification): number | null {
+  const usable = (n: unknown): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 0
+  if (Array.isArray(v.pages) && v.pages.length > 0) {
+    let total = 0
+    for (const page of v.pages as unknown[]) {
+      const count = (page as { imageCount?: unknown } | null)?.imageCount
+      if (!usable(count)) return usable(v.imageCount) ? v.imageCount : null
+      total += count
+    }
+    return total
+  }
+  return usable(v.imageCount) ? v.imageCount : null
 }
 
 function assessStagedVerification(report: unknown, stagedSha256: string, expectedPages: number): StagedAssessment {
@@ -267,13 +394,25 @@ function assessStagedVerification(report: unknown, stagedSha256: string, expecte
   if (!raster || !vectorPages || typeof v.isVectorPreserved !== 'boolean') {
     throw new Error('The verification report is incomplete, so nothing was saved.')
   }
-  const rasterPages = raster.filter((p): p is number => typeof p === 'number')
+  const vectorSet = validPageNumbers(vectorPages, expectedPages)
+  const rasterSet = validPageNumbers(raster, expectedPages)
+  const rasterPages = [...rasterSet.pages].sort((a, b) => a - b)
+  const covered = new Set([...vectorSet.pages, ...rasterSet.pages])
+  const pageListsValid = vectorSet.clean && rasterSet.clean
   return {
     verification: v,
-    // The flag alone is not trusted: no scanned pages, and every page counted as vector.
-    allVector: v.isVectorPreserved === true && rasterPages.length === 0 && vectorPages.length === expectedPages,
+    // The flag alone is not trusted. Every page 1..N must appear in the vector list exactly once,
+    // with no page-number entry that is repeated, out of range or not an integer, and no scanned page.
+    vectorOnEveryPage:
+      v.isVectorPreserved === true &&
+      pageListsValid &&
+      raster.length === 0 &&
+      vectorSet.pages.size === expectedPages,
     rasterPages,
-    vectorPageCount: vectorPages.length
+    vectorPageCount: vectorSet.pages.size,
+    uncoveredPageCount: expectedPages - covered.size,
+    pageListsValid,
+    imageCount: reportedImageCount(v)
   }
 }
 
@@ -288,17 +427,23 @@ function describeCapture(
       ? 'processed by the system PDF filter'
       : 'an unchanged copy of the prepared PDF'
   const dpiNote = `${captured.dpi} DPI was requested; the resolution of the saved file was not measured and no resampling was verified.`
-  if (assessed.allVector) {
-    return `Saved a PDF copy (${how}) with zero physical print jobs. Verification found vector text or paths on all ${pages} page(s) and no scanned-image pages. ${dpiNote}`
+  if (assessed.vectorOnEveryPage) {
+    const imageNote =
+      assessed.imageCount === null
+        ? 'the check gave no image count'
+        : `the report counted ${assessed.imageCount} image(s)`
+    return `Saved a PDF copy (${how}) with zero physical print jobs. Verification detected some vector text or paths on each of the ${pages} page(s) and found no page that is only an image; images may still be present on those pages (${imageNote}), so this does not show the pages are free of images. ${dpiNote}`
   }
   const parts: string[] = []
   if (assessed.rasterPages.length) {
     parts.push(`page(s) ${assessed.rasterPages.join(', ')} are scanned images`)
   }
-  const other = pages - assessed.vectorPageCount - assessed.rasterPages.length
-  if (other > 0) parts.push(`${other} page(s) have no vector text or paths`)
+  if (assessed.uncoveredPageCount > 0) parts.push(`${assessed.uncoveredPageCount} page(s) have no vector text or paths`)
+  if (!assessed.pageListsValid) {
+    parts.push('the report listed a page number that is repeated, out of range or not a whole number')
+  }
   const detail = parts.length ? parts.join('; ') : 'the check did not confirm vector content on every page'
-  return `Saved a PDF copy (${how}) with zero physical print jobs, but it is NOT verified as all vector: ${detail}. ${assessed.vectorPageCount} of ${pages} page(s) carry vector text or paths. ${dpiNote}`
+  return `Saved a PDF copy (${how}) with zero physical print jobs, but it is NOT verified as all vector: ${detail}. ${assessed.vectorPageCount} of ${pages} page(s) carry vector text or paths; images may still be present. ${dpiNote}`
 }
 
 /** True when the path is inside the spool folder, which is removed when the action ends. */
@@ -320,6 +465,12 @@ async function isInsideFolder(file: string, folder: string): Promise<boolean> {
  * an existing file or link (including one that appears during verification) is
  * never replaced. The staging folder is removed whatever happens. A refused
  * publish is final: the unchanged-copy fallback applies only to generation.
+ *
+ * Before any of that, the prepared PDF is read once and its digest must equal
+ * the preflight source digest; generation then consumes those exact bytes from
+ * a private source stage, never the prepared file again. A changed source is
+ * refused before a destination staging folder exists. The staged result is still
+ * hashed and verified on its own, because filter output can differ from the source.
  */
 async function captureAndPublish(
   runEngine: Dependencies['runEngine'],
@@ -334,10 +485,13 @@ async function captureAndPublish(
   if (await isInsideFolder(target, entry.folder)) {
     throw new Error('Choose a destination outside the temporary print folder; nothing was saved.')
   }
+  // Nothing exists beside the destination yet, so a changed source leaves no trace there.
+  const source = await readPreflightSource(entry.pdf, entry.preflight.source_sha256)
   const stage = createEditCopyStage(target)
   state.stageRemoved = false
+  const sourceState = { sourceStageRemoved: true }
   try {
-    const generated = await captureVectorPrintSpool(entry.pdf, stage.file, dpi, entry.pages)
+    const generated = await captureVectorPrintSpool(source, stage.file, dpi, entry.pages, sourceState)
     const stagedSha256 = sha256FileSync(stage.file)
     const check = await runEngine({ cmd: 'verify_vector_spool', path: stage.file })
     if (!check.ok) throw new Error(check.error ?? 'Vector spool verification failed.')
@@ -353,7 +507,7 @@ async function captureAndPublish(
     return { captured: { ...generated, spoolPath: target }, assessed }
   } finally {
     try {
-      state.stageRemoved = cleanupEditCopyStage(stage)
+      state.stageRemoved = cleanupEditCopyStage(stage) && sourceState.sourceStageRemoved
     } catch {
       state.stageRemoved = false
     }
@@ -373,8 +527,11 @@ async function captureAndPublish(
  *                               and only then links them into a NEW destination name. An
  *                               existing file or link is never replaced. Deletes the temp
  *                               dir; `outcome: 'virtual_captured'`, with `vectorMode` true
- *                               only when the report says every page keeps vector content
- *                               (mixed or scanned copies are saved and described as such).
+ *                               only when the report lists every page once as having vector
+ *                               text or paths and none as only an image (images may still be
+ *                               present; mixed or scanned copies are saved and described as such).
+ *                               The prepared PDF must first still match the preflight source
+ *                               digest, and generation uses those exact checked bytes.
  *        - `system_viewer` / `system_print`
  *                            -> refused in background/headless mode (no dialog, no app).
  *                               In interactive mode the exact spool is re-hashed and
@@ -597,8 +754,9 @@ export function registerPrintIpc({
           ...base,
           outcome: 'virtual_captured',
           viewerHandoff: false,
-          // True only when the engine report says every page keeps vector content.
-          vectorMode: assessed.allVector,
+          // True only when the report lists every page once as having vector text or paths and none as only an image.
+          // Images may still be present on those pages.
+          vectorMode: assessed.vectorOnEveryPage,
           virtualCapture: captured,
           spoolVerification: assessed.verification,
           cleanedUp: false,
