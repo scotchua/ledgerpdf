@@ -21,11 +21,13 @@ import {
 } from '../shared/native-editor-handoff'
 import { getPidStartTime } from '../shared/production-handoff'
 import { resolveApprovedOutputPath, resolveApprovedReadFile, sha256File } from '../shared/production-paths'
+import { nativeEditorFontQuestion } from '../shared/native-editor'
 import type {
   NativeEditorAccessibilityReport,
   NativeEditorApplyResult,
   NativeEditorInspectResult,
   NativeEditorOperation,
+  NativeEditorPreviewReply,
   NativeEditorPreviewResult
 } from '../shared/native-editor'
 import {
@@ -403,7 +405,7 @@ export function registerNativeEditorIpc(deps: NativeEditorDeps): void {
       return res.result as Record<string, unknown>
     }
     const msg = res.error || 'The native PDF editing operation could not be completed.'
-    throw new Error(msg)
+    throw Object.assign(new Error(msg), { details: res.details })
   }
 
   ipcMain.handle('nativeEditor:choosePdf', async (event): Promise<{ sourceId: string; name: string } | null> => {
@@ -606,7 +608,7 @@ export function registerNativeEditorIpc(deps: NativeEditorDeps): void {
     expectedSha256: string,
     operations: NativeEditorOperation[],
     scale = 1.5
-  ): Promise<NativeEditorPreviewResult> => {
+  ): Promise<NativeEditorPreviewReply> => {
     deps.assertTrusted(event)
     const session = requireSession(event, sourceId)
     const safePage = pageIndexSchema.parse(pageIndex)
@@ -619,14 +621,21 @@ export function registerNativeEditorIpc(deps: NativeEditorDeps): void {
     const seq = ++session.previewSeq
     const { validatedOps, engineOps } = await resolveOperationsForEngine(session, operations)
     const opsSnapshot = JSON.stringify(validatedOps)
-    const result = (await callEngine({
-      cmd: 'native_edit_preview',
-      path: session.canonical,
-      pageIndex: safePage,
-      expectedSha256: safeSha,
-      operations: engineOps,
-      scale: safeScale
-    })) as unknown as NativeEditorPreviewResult
+    let result: NativeEditorPreviewResult
+    try {
+      result = (await callEngine({
+        cmd: 'native_edit_preview',
+        path: session.canonical,
+        pageIndex: safePage,
+        expectedSha256: safeSha,
+        operations: engineOps,
+        scale: safeScale
+      })) as unknown as NativeEditorPreviewResult
+    } catch (error) {
+      const fontQuestion = nativeEditorFontQuestion((error as { details?: unknown }).details, operations)
+      if (fontQuestion && session.previewSeq === seq) return { fontQuestion }
+      throw error
+    }
 
     if (session.previewSeq !== seq) {
       throw new Error('Preview cancelled.')
@@ -848,6 +857,12 @@ export function registerNativeEditorIpc(deps: NativeEditorDeps): void {
     return { engineOps, inputHashes }
   }
 
+  function handoffOperationLine(op: Record<string, unknown>): string {
+    const font = typeof op.approvedSubstitution === 'string' ? op.approvedSubstitution.slice(0, 40) : ''
+    const note = font ? `${font} replaces characters the PDF's font lacks. ` : ''
+    return note + summarizeHandoffOperation(op).slice(0, 160)
+  }
+
   function summarizeHandoffOperation(op: Record<string, unknown>): string {
     const kind = String(op.kind ?? 'edit')
     const excerpt = (val: unknown): string => {
@@ -896,7 +911,7 @@ export function registerNativeEditorIpc(deps: NativeEditorDeps): void {
         sourceName: path.basename(item.sourcePath || ''),
         outputName: path.basename(item.outputPath || ''),
         operationSummaries: (Array.isArray(item.operations) ? item.operations : []).map((op) =>
-          summarizeHandoffOperation((op && typeof op === 'object' ? op : {}) as Record<string, unknown>).slice(0, 160)
+          handoffOperationLine((op && typeof op === 'object' ? op : {}) as Record<string, unknown>)
         )
       }
       if (item.status !== 'pending') {

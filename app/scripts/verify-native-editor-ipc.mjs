@@ -260,6 +260,22 @@ pdf.save(${JSON.stringify(linkedPdf)})`
   assert.equal(Object.hasOwn(applied.at(-1), 'acknowledgeEvidenceImpact'), false)
   assert.deepEqual(await readFile(linkedPdf), linkedBefore)
 
+  // A character the PDF's font lacks comes back as a question, and nothing is drawn until it is answered.
+  const arrowOps = [{ kind: 'replace_paragraph', paragraphId: linkedOps[0].paragraphId, text: 'Audit → done.' }]
+  const askFont = (operations) =>
+    handlers.get('nativeEditor:preview')(event, linked.sourceId, 0, linkedInsp.sha256, operations)
+  const asked = await askFont(arrowOps)
+  assert.deepEqual(asked, {
+    fontQuestion: {
+      operationIndex: 0,
+      parts: [{ fontName: 'Helvetica', characters: ['→'], wholeText: false }],
+      candidates: asked.fontQuestion.candidates
+    }
+  })
+  assert.ok(asked.fontQuestion.candidates.includes('Liberation Sans'))
+  const allowed = await askFont([{ ...arrowOps[0], approvedSubstitution: 'Liberation Sans' }])
+  assert.deepEqual(allowed.results[0].fontSubstitutions, [{ substitutionFont: 'LiberationSans', characters: '→' }])
+
   // ED-9 Handoff queue lifecycle: fresh desktop preview -> tampered digest refusal -> human ack & approve
   const handoffOut = path.join(root, 'handoff-approved.pdf')
   const handoffItem = {

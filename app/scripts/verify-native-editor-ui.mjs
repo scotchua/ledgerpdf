@@ -43,11 +43,50 @@ try {
     })
   ])
 
-  const { NativeEditorUndoStack, visualPtToScreenPx, screenPxToVisualPt } = require(sharedBundle)
+  const {
+    NativeEditorUndoStack, visualPtToScreenPx, screenPxToVisualPt, nativeEditorFontQuestion, nativeEditorFontQuestionText
+  } = require(sharedBundle)
   assert.equal(visualPtToScreenPx(100, 1.5), 150)
   assert.equal(screenPxToVisualPt(150, 1.5), 100)
   assert.throws(() => screenPxToVisualPt(100, 0), RangeError)
   assert.throws(() => screenPxToVisualPt(100, Number.NaN), RangeError)
+
+  // A font question names the characters and the font, and only for an edit a font can settle.
+  const replaceOp = { kind: 'replace_paragraph', paragraphId: 'p', text: 'Total 129' }
+  const refusalDetails = {
+    canSubstitute: true,
+    operationIndex: 0,
+    substituteCandidates: ['Liberation Sans', 'Bitstream Vera Sans'],
+    substitutions: [{ fontBase: 'ABCDEF+Avenir-Book', characters: ['9'], scope: 'missing' }]
+  }
+  const question = nativeEditorFontQuestion(refusalDetails, [replaceOp])
+  assert.deepEqual(question, {
+    operationIndex: 0,
+    parts: [{ fontName: 'Avenir-Book', characters: ['9'], wholeText: false }],
+    candidates: ['Liberation Sans', 'Bitstream Vera Sans']
+  })
+  assert.equal(
+    nativeEditorFontQuestionText(question),
+    "LedgerPDF can't add “9” in Avenir-Book, the font this text uses. " +
+      'Use Liberation Sans or Bitstream Vera Sans there instead? It may look slightly different.'
+  )
+  const wholeText = nativeEditorFontQuestion(
+    { ...refusalDetails, substitutions: [{ fontBase: 'Locked', characters: ['9'], scope: 'all' }] }, [replaceOp]
+  )
+  const many = Array.from('абвгдежзийклмноп')
+  const long = nativeEditorFontQuestion(
+    { ...refusalDetails, substitutions: [{ fontBase: 'Locked', characters: many, scope: 'missing' }] }, [replaceOp]
+  )
+  for (const ch of many) assert.ok(nativeEditorFontQuestionText(long).includes(`“${ch}”`), 'every character is named')
+  assert.match(nativeEditorFontQuestionText(wholeText), /all of that text would change font/)
+  for (const [details, ops] of [
+    [undefined, [replaceOp]],
+    [{ ...refusalDetails, canSubstitute: false }, [replaceOp]],
+    [{ ...refusalDetails, substituteCandidates: [] }, [replaceOp]],
+    [{ ...refusalDetails, operationIndex: 4 }, [replaceOp]],
+    [refusalDetails, [{ ...replaceOp, approvedSubstitution: 'Liberation Sans' }]],
+    [refusalDetails, [{ kind: 'delete_textbox', objectId: 'x' }]]
+  ]) assert.equal(nativeEditorFontQuestion(details, ops), null)
 
   const stack = new NativeEditorUndoStack()
   assert.equal(stack.canUndo, false)
@@ -57,6 +96,9 @@ try {
   snapshot.pop()
   assert.equal(stack.items.length, 2, 'items getter must return a defensive copy')
   assert.equal(stack.canUndo, true)
+  stack.replaceAt(1, { kind: 'b', approved: true })
+  stack.replaceAt(9, { kind: 'z' })
+  assert.deepEqual(stack.items, [{ kind: 'a' }, { kind: 'b', approved: true }])
   assert.equal(stack.undo().kind, 'b')
   assert.equal(stack.canRedo, true)
   assert.equal(stack.redo().kind, 'b')
@@ -136,9 +178,7 @@ try {
     paragraphDraft: 'Edited paragraph text',
     onChangeParagraphDraft: () => {},
     allowExpand: false,
-    onToggleAllowExpand: () => {},
-    approvedSub: '',
-    onChangeApprovedSub: () => {}
+    onToggleAllowExpand: () => {}
   }))
   const readOnlyInspector = inspectorHtml(false)
   const readOnlyTextArea = readOnlyInspector.match(/<textarea[^>]+>/)?.[0] ?? ''
@@ -149,7 +189,7 @@ try {
   assert.ok(readOnlyInspector.includes(`id="${warningId}" class="ne-warning-box" role="alert">${refusal}`))
   assert.match(readOnlyInspector, /textarea[^>]*>Original paragraph text<\/textarea>/)
   assert.match(readOnlyInspector, /<input[^>]*disabled=""/)
-  assert.match(readOnlyInspector, /<select[^>]*disabled=""/)
+  assert.ok(!readOnlyInspector.includes('ne-sub-font'), 'no font may be approved before an edit needs one')
   assert.match(readOnlyInspector, /<button[^>]*disabled=""[^>]*>Queue Reflow Edit/)
   assert.match(readOnlyInspector, /<button[^>]*disabled=""[^>]*>Split Paragraph/)
 

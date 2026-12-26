@@ -72,6 +72,16 @@ const rgbTupleSchema = z.tuple([
   z.number().finite().min(0).max(1)
 ])
 
+const approvedSubstitutionSchema = z
+  .string()
+  .max(256)
+  .optional()
+  .describe(
+    "Font for characters the PDF's own font cannot supply (Liberation Sans or Bitstream Vera Sans). " +
+      'Leave it out first. If the preview refuses with FONT_GLYPH_UNAVAILABLE or a FONT_LICENSE code, ask the ' +
+      'person, naming the characters and the font. Send it only after they say yes to that edit.'
+  )
+
 const paragraphOpSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('replace_paragraph'),
@@ -79,7 +89,7 @@ const paragraphOpSchema = z.discriminatedUnion('kind', [
     text: z.string().max(100_000),
     alignment: z.enum(['left', 'right', 'center', 'justify']).optional(),
     leadingPt: z.number().finite().positive().max(200).optional(),
-    approvedSubstitution: z.string().max(256).optional(),
+    approvedSubstitution: approvedSubstitutionSchema,
     allowExpandIntoClearSpace: z.boolean().optional()
   }),
   z.strictObject({
@@ -87,7 +97,7 @@ const paragraphOpSchema = z.discriminatedUnion('kind', [
     paragraphId: z.string().min(1).max(256),
     charOffset: z.number().int().min(0).max(100_000),
     text: z.string().max(100_000),
-    approvedSubstitution: z.string().max(256).optional(),
+    approvedSubstitution: approvedSubstitutionSchema,
     allowExpandIntoClearSpace: z.boolean().optional()
   }),
   z
@@ -96,7 +106,7 @@ const paragraphOpSchema = z.discriminatedUnion('kind', [
       paragraphId: z.string().min(1).max(256),
       startOffset: z.number().int().min(0).max(100_000),
       endOffset: z.number().int().min(0).max(100_000),
-      approvedSubstitution: z.string().max(256).optional(),
+      approvedSubstitution: approvedSubstitutionSchema,
       allowExpandIntoClearSpace: z.boolean().optional()
     })
     .refine((v) => v.startOffset <= v.endOffset, 'startOffset must be <= endOffset'),
@@ -104,13 +114,13 @@ const paragraphOpSchema = z.discriminatedUnion('kind', [
     kind: z.literal('split_paragraph'),
     paragraphId: z.string().min(1).max(256),
     charOffset: z.number().int().min(0).max(100_000),
-    approvedSubstitution: z.string().max(256).optional()
+    approvedSubstitution: approvedSubstitutionSchema
   }),
   z.strictObject({
     kind: z.literal('join_paragraphs'),
     firstParagraphId: z.string().min(1).max(256),
     secondParagraphId: z.string().min(1).max(256),
-    approvedSubstitution: z.string().max(256).optional()
+    approvedSubstitution: approvedSubstitutionSchema
   })
 ])
 
