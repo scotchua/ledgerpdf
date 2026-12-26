@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
 from io import BytesIO
+from itertools import groupby
 import math
 import re
 from typing import Any
@@ -23,7 +24,7 @@ from .content_parser import (
     inspect_page,
     resolve_page_geometry,
 )
-from .fonts import FontResolutionPlan, resolve_font_plan
+from .fonts import FontResolutionPlan, resolve_text_fonts, substitute_origins
 from .layout import (
     InlineStyleSpan,
     _rect_encloses,
@@ -1350,14 +1351,20 @@ def _validate_style_span(span: InlineStyleSpan) -> InlineStyleSpan:
     return span
 
 
-def _diff_new_text_onto_spans(para: Paragraph, new_text: str) -> list[InlineStyleSpan] | None:
-    """When a paragraph has mixed inline styles, preserve untouched styled spans across plain new_text edits."""
+def _diff_new_text_onto_spans(
+    para: Paragraph, new_text: str, origins: dict[str, str]
+) -> list[InlineStyleSpan] | None:
+    """When a paragraph has mixed inline styles, preserve untouched styled spans across plain new_text edits.
+
+    Untouched characters keep an approved substitute font. New characters go back to the font it stood
+    in for (origins), so each edit asks again.
+    """
     orig_spans = extract_paragraph_spans(para)
     distinct = {
         (sp.font_resource, round(sp.font_size_pt, 2), sp.color_rgb, sp.color_ops, round(sp.alpha, 3))
         for sp in orig_spans
     }
-    if len(distinct) <= 1:
+    if len(distinct) <= 1 and not any(sp.font_resource in origins for sp in orig_spans):
         return None
     orig_full = "".join(sp.text for sp in orig_spans)
     if not orig_full:
@@ -1408,7 +1415,8 @@ def _diff_new_text_onto_spans(para: Paragraph, new_text: str) -> list[InlineStyl
                 _push(orig_full[k], char_styles[k])
         elif tag in ("replace", "insert"):
             style_ref = char_styles[min(i1, len(char_styles) - 1)]
-            _push(new_text[j1:j2], style_ref)
+            origin = origins.get(style_ref.font_resource) if new_text[j1:j2].strip() else None
+            _push(new_text[j1:j2], replace(style_ref, font_resource=origin) if origin else style_ref)
     return out
 
 
@@ -1517,10 +1525,37 @@ def _require_saved_styles(lines: list[_WrappedLine], check_model: PageModel, use
             cursor = matched_end
 
 
+def _combined_font_refusal(refusals: list[NativeEditRefusal]) -> NativeEditRefusal:
+    """One refusal naming every font that needs a substitute, so one approval never hides another."""
+    first = refusals[0]
+    details = dict(first.details)
+    details["substitutions"] = [
+        {
+            "fontBase": r.details.get("fontBase"),
+            "characters": list(r.details.get("substituteChars") or []),
+            "scope": r.details.get("substitutionScope"),
+        }
+        for r in refusals
+    ]
+    candidates = [
+        name
+        for name in first.details.get("substituteCandidates") or []
+        if all(name in (r.details.get("substituteCandidates") or []) for r in refusals)
+    ]
+    details["substituteCandidates"] = candidates
+    details["canSubstitute"] = bool(candidates)
+    message = first.message
+    if len(refusals) > 1:
+        names = ", ".join(str(r.details.get("fontBase")) for r in refusals[1:])
+        message += f" The same edit also needs a substitute for: {names}."
+    return NativeEditRefusal(first.code, message, details)
+
+
 def _apply_spans_or_text(
     para: Paragraph,
     new_text: str | None,
     spans_spec: list[dict[str, Any]] | None,
+    origins: dict[str, str],
 ) -> list[InlineStyleSpan]:
     if spans_spec:
         out: list[InlineStyleSpan] = []
@@ -1546,7 +1581,7 @@ def _apply_spans_or_text(
             )
         return out
     assert new_text is not None
-    diffed = _diff_new_text_onto_spans(para, new_text)
+    diffed = _diff_new_text_onto_spans(para, new_text, origins)
     if diffed is not None:
         return [_validate_style_span(sp) for sp in diffed]
     return [
@@ -1592,7 +1627,7 @@ def replace_paragraph_bytes(
 
         page_obj = pdf.pages[page_index].obj
         geom, _media, user_unit = resolve_page_geometry(page_obj)
-        style_spans = _apply_spans_or_text(para, new_text, spans)
+        style_spans = _apply_spans_or_text(para, new_text, spans, substitute_origins(page_obj))
         eff_alignment = alignment or para.alignment
         eff_leading = float(leading_pt) if leading_pt is not None else para.leading_pt
         if not math.isfinite(eff_leading) or eff_leading <= 0:
@@ -1606,26 +1641,34 @@ def replace_paragraph_bytes(
         chars_by_font: dict[str, str] = {}
         for sp in style_spans:
             chars_by_font[sp.font_resource] = chars_by_font.get(sp.font_resource, "") + sp.text
+        substitutes: dict[str, tuple[FontResolutionPlan, frozenset[str]]] = {}
+        refusals: list[NativeEditRefusal] = []
         for fres, ftext in chars_by_font.items():
-            plan, _added = resolve_font_plan(
-                pdf,
-                page_obj,
-                fres,
-                ftext,
-                approved_substitution=approved_substitution,
-            )
+            try:
+                plan, substitute, sub_chars = resolve_text_fonts(pdf, page_obj, fres, ftext, approved_substitution)
+            except NativeEditRefusal as exc:
+                if not exc.details.get("canSubstitute"):
+                    raise
+                refusals.append(exc)
+                continue
             plans_cache[fres] = plan
+            if substitute is not None:
+                substitutes[fres] = (substitute, sub_chars)
+        if refusals:
+            raise _combined_font_refusal(refusals)
         for sp in style_spans:
-            styled_segments.append(
-                _StyledSegment(
-                    text=sp.text,
-                    plan=plans_cache[sp.font_resource],
-                    font_size_pt=sp.font_size_pt,
-                    color_rgb=sp.color_rgb,
-                    alpha=sp.alpha,
-                    color_ops=sp.color_ops,
+            substitute, sub_chars = substitutes.get(sp.font_resource, (None, frozenset()))
+            for in_substitute, chars in groupby(sp.text, key=sub_chars.__contains__):
+                styled_segments.append(
+                    _StyledSegment(
+                        text="".join(chars),
+                        plan=substitute if in_substitute and substitute else plans_cache[sp.font_resource],
+                        font_size_pt=sp.font_size_pt,
+                        color_rgb=sp.color_rgb,
+                        alpha=sp.alpha,
+                        color_ops=sp.color_ops,
+                    )
                 )
-            )
 
         para_blocks = _tokenize_spans(styled_segments)
         left_margin = para.column_bbox.left
@@ -1890,11 +1933,20 @@ def replace_paragraph_bytes(
         "alignment": eff_alignment,
         "leadingPt": eff_leading,
         "fontPlans": {k: v.to_dict() for k, v in plans_cache.items()},
+        "fontSubstitutions": [
+            {"substitutionFont": plan.substitution_font, "characters": "".join(sorted(chars))}
+            for plan, chars in [
+                *substitutes.values(),
+                *((p, frozenset(chars_by_font[k]) - {"\n"}) for k, p in plans_cache.items() if p.substitution_font),
+            ]
+        ],
         "pixelReport": pixel_report,
     }
 
 
-def _offset_to_span_edits(para: Paragraph, start: int, end: int, replacement: str) -> list[dict[str, Any]]:
+def _offset_to_span_edits(
+    para: Paragraph, start: int, end: int, replacement: str, origins: dict[str, str]
+) -> list[dict[str, Any]]:
     """Apply a character-range insert/delete onto extracted inline style spans cleanly."""
     spans = extract_paragraph_spans(para)
     full_text = "".join(s.text for s in spans)
@@ -1924,22 +1976,24 @@ def _offset_to_span_edits(para: Paragraph, start: int, end: int, replacement: st
             mid = replacement if (not inserted and pos <= start <= sp_end) else ""
             if mid:
                 inserted = True
-            combined = prefix + mid + suffix
-            if combined:
-                out.append({
-                    "text": combined,
-                    "fontResource": sp.font_resource,
-                    "fontSizePt": sp.font_size_pt,
-                    "colorRgb": list(sp.color_rgb),
-                    "_colorOps": sp.color_ops,
-                    "alpha": sp.alpha,
-                })
+            origin = origins.get(sp.font_resource) if mid.strip() else None
+            pieces = [(prefix, None), (mid, origin), (suffix, None)] if origin else [(prefix + mid + suffix, None)]
+            for piece, font in pieces:
+                if piece:
+                    out.append({
+                        "text": piece,
+                        "fontResource": font or sp.font_resource,
+                        "fontSizePt": sp.font_size_pt,
+                        "colorRgb": list(sp.color_rgb),
+                        "_colorOps": sp.color_ops,
+                        "alpha": sp.alpha,
+                    })
         pos = sp_end
     if not inserted and replacement:
         ref = spans[-1]
         out.append({
             "text": replacement,
-            "fontResource": ref.font_resource,
+            "fontResource": origins.get(ref.font_resource, ref.font_resource),
             "fontSizePt": ref.font_size_pt,
             "colorRgb": list(ref.color_rgb),
             "_colorOps": ref.color_ops,
@@ -1959,7 +2013,8 @@ def insert_in_paragraph_bytes(
     with pikepdf.open(BytesIO(src_bytes)) as pdf:
         model = inspect_page(pdf, page_index)
         para = _find_paragraph(model, paragraph_id)
-    spans = _offset_to_span_edits(para, char_offset, char_offset, insert_text)
+        origins = substitute_origins(pdf.pages[page_index].obj)
+    spans = _offset_to_span_edits(para, char_offset, char_offset, insert_text, origins)
     return replace_paragraph_bytes(src_bytes, page_index, paragraph_id, spans=spans, **kwargs)
 
 
@@ -1974,7 +2029,8 @@ def delete_in_paragraph_bytes(
     with pikepdf.open(BytesIO(src_bytes)) as pdf:
         model = inspect_page(pdf, page_index)
         para = _find_paragraph(model, paragraph_id)
-    spans = _offset_to_span_edits(para, start_offset, end_offset, "")
+        origins = substitute_origins(pdf.pages[page_index].obj)
+    spans = _offset_to_span_edits(para, start_offset, end_offset, "", origins)
     return replace_paragraph_bytes(src_bytes, page_index, paragraph_id, spans=spans, **kwargs)
 
 
@@ -1989,7 +2045,8 @@ def split_paragraph_bytes(
     with pikepdf.open(BytesIO(src_bytes)) as pdf:
         model = inspect_page(pdf, page_index)
         para = _find_paragraph(model, paragraph_id)
-    spans = _offset_to_span_edits(para, char_offset, char_offset, "\n")
+        origins = substitute_origins(pdf.pages[page_index].obj)
+    spans = _offset_to_span_edits(para, char_offset, char_offset, "\n", origins)
     # Splitting adds one blank paragraph gap, so allow expanding downward if clear space exists
     kwargs.setdefault("allow_expand_into_clear_space", True)
     kwargs.setdefault("_paragraph_gap_multiplier", 1.85)

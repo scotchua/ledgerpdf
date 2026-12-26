@@ -24,6 +24,12 @@ Versioning once a stable compatibility promise is published.
   refused if another page changed, the new text does not read back, or it cannot
   be seen. An edit that touches a figure linked to a tape needs your approval,
   including when an agent asks. See `docs/native-editor/KNOWN-LIMITATIONS.md`.
+- **Type any character in Edit PDF.** When your edit needs a letter or digit the
+  PDF's own copy of its font leaves out, LedgerPDF adds it from the same font on
+  your computer, including Mac font collections and OpenType fonts. If you don't
+  have that font, it names the characters and asks before using a similar one,
+  for that edit only and only for those characters. The menu that approved a
+  font ahead of time is gone.
 - **Split PDF.** Split one PDF into separate files by top-level bookmark or by a
   fixed number of pages. A preview lists each file, its pages and anything that
   will be removed, and every file is checked page for page against the source

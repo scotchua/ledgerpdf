@@ -1,10 +1,12 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   NativeEditorUndoStack,
+  nativeEditorFontQuestionText,
   screenPxToVisualPt,
   visualPtToScreenPx,
   type NativeEditorAccessibilityReport,
   type NativeEditorApplyResult,
+  type NativeEditorFontQuestion,
   type NativeEditorInspectResult,
   type NativeEditorOperation,
   type NativeEditorParagraph,
@@ -102,7 +104,6 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
   const [paragraphDraft, setParagraphDraft] = useState('')
   const [inlineEditId, setInlineEditId] = useState<string | null>(null)
   const [allowExpand, setAllowExpand] = useState(false)
-  const [approvedSub, setApprovedSub] = useState('')
   const [fontFamily, setFontFamily] = useState<'Liberation Sans' | 'Bitstream Vera Sans'>('Liberation Sans')
   const [fontSizePt, setFontSizePt] = useState(11)
   const [bold, setBold] = useState(false)
@@ -136,6 +137,7 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
   const [saveBusy, setSaveBusy] = useState(false)
   const busy = inspectBusy || previewBusy || saveBusy
   const [discardAction, setDiscardAction] = useState<DiscardAction | null>(null)
+  const [fontQuestion, setFontQuestion] = useState<(NativeEditorFontQuestion & { opsSnapshot: string }) | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [statusNotice, setStatusNotice] = useState<string | null>(null)
   const [overflowWarning, setOverflowWarning] = useState<string | null>(null)
@@ -153,6 +155,7 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
   const dialogRef = useRef<HTMLDivElement>(null)
   const chooseButtonRef = useRef<HTMLButtonElement>(null)
   const keepEditsButtonRef = useRef<HTMLButtonElement>(null)
+  const keepFontButtonRef = useRef<HTMLButtonElement>(null)
   const sourceRef = useRef<EditorSource | null>(null)
   const pendingSourceRef = useRef<EditorSource | null>(null)
   const discardInvokerRef = useRef<HTMLElement | null>(null)
@@ -201,6 +204,10 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
   useLayoutEffect(() => {
     if (discardAction) keepEditsButtonRef.current?.focus({ preventScroll: true })
   }, [discardAction])
+
+  useLayoutEffect(() => {
+    if (fontQuestion) keepFontButtonRef.current?.focus({ preventScroll: true })
+  }, [fontQuestion])
 
   const operations = useMemo(() => {
     void opsVersion
@@ -255,6 +262,7 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
     setPreview(null)
     setPreviewOpsSnapshot(null)
     setEvidenceAcknowledged(false)
+    setFontQuestion(null)
   }, [])
 
   const showPage = useCallback((loaded: LoadedPage) => {
@@ -267,7 +275,6 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
     setInlineEditId(null)
     setNewTextboxDraft(null)
     setParagraphDraft('')
-    setApprovedSub('')
     setAllowExpand(false)
     clearPreview()
     setSavedResult(null)
@@ -515,11 +522,10 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
         paragraphId: targetPara.id,
         text: nextText,
         ...(alignmentWasSetRef.current(targetPara.id) || nextAlign !== targetPara.alignment ? { alignment: nextAlign } : {}),
-        ...(approvedSub ? { approvedSubstitution: approvedSub } : {}),
         allowExpandIntoClearSpace: allowExpand
       })
     },
-    [busy, selectedParagraph, page, paragraphDraft, alignment, approvedSub, allowExpand, queueOp]
+    [busy, selectedParagraph, page, paragraphDraft, alignment, allowExpand, queueOp]
   )
 
   const commitInlineEdit = useCallback(
@@ -585,7 +591,6 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
     selectedIdsRef.current = next
     setSelectedIds(next)
     if (next[0] !== prev[0]) {
-      setApprovedSub('')
       setAllowExpand(false)
     }
     if (next.length !== 1) {
@@ -607,7 +612,9 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
   }, [page, commitInlineEdit])
 
   const handlePreview = async (): Promise<void> => {
-    if (!source || !inspectData || operations.length === 0 || busy) return
+    // Read the list itself: approving a font changes it and previews again before a redraw.
+    const queued = undoStackRef.current.items
+    if (!source || !inspectData || queued.length === 0 || busy) return
     if (newTextboxDraft) {
       // Its Add and Cancel buttons are only drawn in the edit view.
       setViewMode('edit')
@@ -615,8 +622,9 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
       return
     }
     const reqId = ++previewReqIdRef.current
-    const opsSnapshot = JSON.stringify(operations)
-    const opsCopy = operations.map((op) => ({ ...op }))
+    const opsSnapshot = JSON.stringify(queued)
+    const opsCopy = queued.map((op) => ({ ...op }))
+    setFontQuestion(null)
     setEvidenceAcknowledged(false)
     setPreviewBusy(true)
     setError(null)
@@ -632,6 +640,10 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
         1.5
       )
       if (reqId !== previewReqIdRef.current) return
+      if ('fontQuestion' in res) {
+        setFontQuestion({ ...res.fontQuestion, opsSnapshot })
+        return
+      }
       setPreview(res)
       setPreviewOpsSnapshot(opsSnapshot)
       setViewMode('after')
@@ -646,6 +658,28 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
       }
     }
   }
+
+  /** The yes covers this one edit. The next edit that needs a font asks again. */
+  const approveFont = (family: string): void => {
+    if (!fontQuestion || busy) return
+    const { operationIndex, opsSnapshot } = fontQuestion
+    const queued = undoStackRef.current.items
+    setFontQuestion(null)
+    if (JSON.stringify(queued) !== opsSnapshot) return
+    undoStackRef.current.replaceAt(operationIndex, {
+      ...queued[operationIndex],
+      approvedSubstitution: family
+    } as NativeEditorOperation)
+    setOpsVersion((v) => v + 1)
+    void handlePreview()
+  }
+
+  const declineFont = useCallback((): void => {
+    setFontQuestion(null)
+    setViewMode('edit')
+    setStatusNotice('The font was not changed. Your edit is still in the list: retype it without those characters, or undo it.')
+    chooseButtonRef.current?.focus({ preventScroll: true })
+  }, [])
 
   const handleCancelPreview = useCallback(async (): Promise<void> => {
     if (saveBusy) return
@@ -833,6 +867,8 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
       onEscape: () => {
         if (discardAction) {
           cancelDiscard()
+        } else if (fontQuestion) {
+          declineFont()
         } else if (inlineEditId || inlineSessionRef.current) {
           const inlineHadFocus = document.activeElement?.matches('.ne-inline-textarea')
           cancelInlineEdit()
@@ -879,7 +915,7 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
     }
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [discardAction, cancelDiscard, inlineEditId, cancelInlineEdit, selectedIds, page, busy, requestClose, handleUndo, handleRedo, duplicateSelectedObjects, deleteSelectedObjects])
+  }, [discardAction, cancelDiscard, fontQuestion, declineFont, inlineEditId, cancelInlineEdit, selectedIds, page, busy, requestClose, handleUndo, handleRedo, duplicateSelectedObjects, deleteSelectedObjects])
 
   const fitZoom = useCallback(() => {
     if (!page || !canvasWrapRef.current) return
@@ -1129,6 +1165,26 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
             </span>
             <button type="button" className="ne-tool-btn" data-ne-navigation onClick={confirmDiscard}>Discard edits</button>
             <button ref={keepEditsButtonRef} type="button" className="ne-tool-btn" data-ne-navigation onClick={cancelDiscard}>Dismiss</button>
+          </div>
+        )}
+
+        {fontQuestion && !discardAction && (
+          <div
+            className="ne-banner ne-banner-info"
+            role="alertdialog"
+            aria-label="Use a different font?"
+            aria-describedby="ne-font-question"
+            data-ne-font-question
+          >
+            <span id="ne-font-question">{nativeEditorFontQuestionText(fontQuestion)}</span>
+            {fontQuestion.candidates.map((family) => (
+              <button key={family} type="button" className="ne-tool-btn" data-ne-navigation onClick={() => approveFont(family)}>
+                Use {family}
+              </button>
+            ))}
+            <button ref={keepFontButtonRef} type="button" className="ne-tool-btn" data-ne-navigation onClick={declineFont}>
+              Don&apos;t change the font
+            </button>
           </div>
         )}
 
@@ -1631,8 +1687,6 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
             }}
             allowExpand={allowExpand}
             onToggleAllowExpand={setAllowExpand}
-            approvedSub={approvedSub}
-            onChangeApprovedSub={setApprovedSub}
             onCommitParagraphEdit={(pid) => commitParagraphEdit(pid)}
             onValidationError={setError}
             onSplitParagraph={(off) =>
@@ -1640,8 +1694,7 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
               queueOp({
                 kind: 'split_paragraph',
                 paragraphId: selectedParagraph.id,
-                charOffset: off,
-                ...(approvedSub ? { approvedSubstitution: approvedSub } : {})
+                charOffset: off
               })
             }
             onUpdateTextBoxDraft={(oid, patch) => queueOp({ kind: 'update_textbox', objectId: oid, patch })}

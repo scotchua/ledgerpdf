@@ -18,7 +18,7 @@ import type { EditFontStrategy, EditCopyTargets, EditCopyEdit, EditCopyPreview, 
   EditCopyOriginalRequest, EditCopyOriginalSelection, EditCopyRecordedOrigin, ImageCopyEdit, ImageCopyPreview,
   ImageCopyReplacement, ImageCopyTargets } from '../shared/edit-copy'
 import type { NativeEditorAccessibilityReport, NativeEditorApplyResult, NativeEditorInspectResult,
-  NativeEditorOperation, NativeEditorPreviewResult } from '../shared/native-editor'
+  NativeEditorOperation, NativeEditorPreviewReply } from '../shared/native-editor'
 import type { FormBatchPlan, FormBatchPreview, FormCalcPreviewResult, FormCopyChange, FormCopyFields,
   FormCopyPreview, FormCopySaved, FormCopySelection } from '../shared/form-copy'
 import type { FormAuthorDraftFillRequest, FormAuthorDraftFillResult, FormAuthorInspection, FormAuthorPlan,
@@ -749,7 +749,7 @@ const api = {
     ipcRenderer.invoke('nativeEditor:inspectFonts', sourceId, pageIndex, expectedSha256),
   nativeEditorInspectAccessibility: (sourceId: string, expectedSha256?: string): Promise<NativeEditorAccessibilityReport> =>
     ipcRenderer.invoke('nativeEditor:inspectAccessibility', sourceId, expectedSha256),
-  nativeEditorPreview: (sourceId: string, pageIndex: number, expectedSha256: string, operations: NativeEditorOperation[], scale?: number): Promise<NativeEditorPreviewResult> =>
+  nativeEditorPreview: (sourceId: string, pageIndex: number, expectedSha256: string, operations: NativeEditorOperation[], scale?: number): Promise<NativeEditorPreviewReply> =>
     ipcRenderer.invoke('nativeEditor:preview', sourceId, pageIndex, expectedSha256, operations, scale),
   nativeEditorCancelPreview: (sourceId: string): Promise<{ cancelled: boolean }> =>
     ipcRenderer.invoke('nativeEditor:cancelPreview', sourceId),

@@ -316,6 +316,52 @@ export interface NativeEditorPreviewResult {
   retainedHistoryNotice: string
 }
 
+/** An edit needs characters its PDF font cannot supply. Nothing changes until the person picks a font. */
+export interface NativeEditorFontQuestion {
+  /** Position of the edit in the list that was previewed. */
+  operationIndex: number
+  parts: Array<{ fontName: string; characters: string[]; wholeText: boolean }>
+  candidates: string[]
+}
+
+export type NativeEditorPreviewReply = NativeEditorPreviewResult | { fontQuestion: NativeEditorFontQuestion }
+
+const FONT_CHOICE_KINDS = new Set(['replace_paragraph', 'split_paragraph', 'join_paragraphs'])
+
+/** Reads an engine refusal as a font question, or null when choosing a font would not settle it. */
+export function nativeEditorFontQuestion(
+  details: unknown,
+  operations: readonly NativeEditorOperation[]
+): NativeEditorFontQuestion | null {
+  if (!details || typeof details !== 'object') return null
+  const { canSubstitute, operationIndex, substituteCandidates, substitutions } = details as Record<string, unknown>
+  if (canSubstitute !== true || !Number.isInteger(operationIndex)) return null
+  const op = operations[operationIndex as number]
+  if (!op || !FONT_CHOICE_KINDS.has(op.kind) || ('approvedSubstitution' in op && op.approvedSubstitution)) return null
+  const strings = (value: unknown): string[] =>
+    Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string') : []
+  const candidates = strings(substituteCandidates)
+  const parts = (Array.isArray(substitutions) ? substitutions : []).map((raw) => {
+    const part = (raw ?? {}) as Record<string, unknown>
+    return {
+      fontName: String(part.fontBase ?? '').replace(/^[A-Z]{6}\+/, '') || 'an unnamed font',
+      characters: strings(part.characters),
+      wholeText: part.scope !== 'missing'
+    }
+  })
+  return candidates.length && parts.length ? { operationIndex: operationIndex as number, parts, candidates } : null
+}
+
+export function nativeEditorFontQuestionText({ parts, candidates }: NativeEditorFontQuestion): string {
+  const reasons = parts.map(({ fontName, characters, wholeText }) => {
+    if (wholeText) return `LedgerPDF can't add to ${fontName}, the font this text uses, so all of that text would change font.`
+    const shown = characters.slice(0, 12).map((ch) => `“${ch}”`).join(', ')
+    const more = characters.length > 12 ? ` and ${characters.length - 12} more` : ''
+    return `LedgerPDF can't add ${shown}${more} in ${fontName}, the font this text uses.`
+  })
+  return `${reasons.join(' ')} Use ${candidates.join(' or ')} there instead? It may look slightly different.`
+}
+
 export interface NativeEditorApplyResult {
   sha256: string
   output: string
@@ -373,6 +419,11 @@ export class NativeEditorUndoStack<T> {
   push(item: T): void {
     this.undoItems.push(item)
     this.redoItems = []
+  }
+
+  /** Change one queued item in place. Undo and redo still treat it as the same step. */
+  replaceAt(index: number, item: T): void {
+    if (index >= 0 && index < this.undoItems.length) this.undoItems[index] = item
   }
 
   undo(): T | undefined {

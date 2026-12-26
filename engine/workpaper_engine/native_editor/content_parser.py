@@ -541,6 +541,7 @@ def inspect_font_resource(res_name: str, font_dict: Dictionary) -> FontInfo:
     tounicode_map: dict[int, str] = {}
     code_lengths: tuple[int, ...] = (2,) if is_cid else (1,)
     has_tounicode = False
+    named_codes = False
     tu = font_dict.get(Name("/ToUnicode"))
     if isinstance(tu, Stream):
         try:
@@ -592,6 +593,10 @@ def inspect_font_resource(res_name: str, font_dict: Dictionary) -> FontInfo:
             if ad is not None and not isinstance(descriptor, Dictionary):
                 ascent, descent = ad
         unicode_map = dict(enc_table)
+        # Without /ToUnicode, a standard encoding still says which character every used code is.
+        named_codes = encoding_name in ("WinAnsiEncoding", "MacRomanEncoding", "StandardEncoding") and all(
+            unicode_map.get(code, "\ufffd") != "\ufffd" for code, width in widths.items() if width
+        )
         for k, v in tounicode_map.items():
             if 0 <= k <= 0xFF:
                 unicode_map[k] = v
@@ -604,7 +609,7 @@ def inspect_font_resource(res_name: str, font_dict: Dictionary) -> FontInfo:
         capability = "exact-preservation" if (has_tounicode or not is_cid) else "inspect-only"
     elif embedded_format in ("cff", "type1c", "cidfonttype0c", "opentype"):
         license_status = "unknown"
-        capability = "exact-preservation" if has_tounicode else "inspect-only"
+        capability = "exact-preservation" if has_tounicode or named_codes else "inspect-only"
     else:
         license_status = "unknown"
         capability = "inspect-only"

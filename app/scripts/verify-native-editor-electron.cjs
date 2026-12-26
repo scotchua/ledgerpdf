@@ -449,10 +449,47 @@ async function run(win, hooks) {
     'continued copy reloaded with edited text'
   )
 
+  // 7a. A character the PDF's font lacks is asked about on every edit, never replaced silently
+  const typeParagraph = async (text) => {
+    await evaluate(`document.querySelector('.ne-obj-para').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))`)
+    await until('!!document.querySelector(".ne-inline-textarea")', 'inline textarea for the font question')
+    await evaluate(`(() => {
+      const ta = document.querySelector('.ne-inline-textarea');
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+      setter.call(ta, ${JSON.stringify(text)});
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`)
+    await until(`document.querySelector('#ne-para-textarea')?.value === ${JSON.stringify(text)}`, 'draft synced')
+    await clickButtonByText('Queue Reflow Edit')
+  }
+  const fontQuestion = `document.querySelector('[data-ne-font-question]')`
+  const expectFontQuestion = async () => {
+    await clickButtonByText('Preview Changes')
+    await until(`${fontQuestion}?.textContent.includes("LedgerPDF can't add “→” in Helvetica")`, 'font question')
+    await until(`document.activeElement.textContent.trim() === "Don't change the font"`, 'the safe answer has focus')
+  }
+  await typeParagraph('Electron → done.')
+  await expectFontQuestion()
+  assert.equal(await evaluate(`document.body.innerText.includes('Preview verified and ready to save.')`), false)
+  await pressKey('Escape')
+  await until(`!${fontQuestion} && document.body.innerText.includes('The font was not changed.')`, 'Escape means no')
+  assert.equal(await evaluate(`document.body.innerText.includes('1 pending operation(s) queued')`), true)
+  await expectFontQuestion()
+  await clickEditorButton('Use Liberation Sans', '[data-ne-font-question]')
+  await until(`document.body.innerText.includes('Preview verified and ready to save.')`, 'preview after the yes')
+  assert.equal(hooks.recordedPreviewOps.at(-1)[0].approvedSubstitution, 'Liberation Sans')
+  await clickSelector('.ne-shell button[title^="Undo ("]')
+  await evaluate(`Array.from(document.querySelectorAll('button')).find((x) => x.textContent.trim() === 'Edit').click()`)
+  await typeParagraph('Electron → again.')
+  await expectFontQuestion()
+  assert.equal(hooks.recordedPreviewOps.at(-1).at(-1).approvedSubstitution, undefined, 'a yes covers one edit')
+
   // 7. Inspector alignment-only edit (same wording) & genuine no-op guard
   process.env.WPT_TEST_NATIVE_EDIT_OPEN_PDF = process.env.WPT_TEST_ALIGN_OPEN_PDF
   process.env.WPT_TEST_NATIVE_EDIT_SAVE_AS = process.env.WPT_TEST_ALIGN_SAVE_AS
   await clickButtonByText('Open Another PDF')
+  await until(`document.body.innerText.includes('Discard them to open align_source.pdf?')`, 'unsaved edit warns')
+  await clickEditorButton('Discard edits')
   await until(
     `document.querySelector('.ne-file-badge')?.textContent?.includes('align_source.pdf') && document.querySelectorAll('.ne-obj-para').length === 2`,
     'align_source.pdf loaded with two paragraphs'
