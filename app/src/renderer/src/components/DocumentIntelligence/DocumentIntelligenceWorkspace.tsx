@@ -11,6 +11,7 @@
  */
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { useDiscardGuard } from '../DiscardPrompt';
 import {
   WORKSPACE_TABS,
   type DocumentIntelligenceClient,
@@ -178,6 +179,8 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
   const lastFocusedRef = useRef<HTMLElement | null>(null);
   const choiceSeqRef = useRef<number>(0);
   const initialBinderPageRef = useRef<BinderPageOriginal | null>(binderPage);
+  // A canceled picker leaves the binder page to open after all.
+  const [openAgain, setOpenAgain] = useState(0);
   const clientRef = useRef<DocumentIntelligenceClient>(client);
   clientRef.current = client;
 
@@ -221,6 +224,8 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
   const [tableEditor, setTableEditor] = useState<{ key: string; state: TableEditorState } | null>(null);
   const [keptTable, setKeptTable] = useState<TrackedTableConfig | null>(null);
   const extractionSeqRef = useRef<number>(0);
+  /** The corrected table as last written to a file; the same object means nothing is unsaved. */
+  const exportedTableRef = useRef<TrackedTableConfig | null>(null);
   const filePathRef = useRef<string>(filePath);
   filePathRef.current = filePath;
   const binderPageRef = useRef<string | null>(activeBinderPageId);
@@ -305,7 +310,7 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
     return () => {
       choiceSeqRef.current += 1;
     };
-  }, [switchDocument]);
+  }, [switchDocument, openAgain]);
 
   // A table extracted while another binder page was active is never reused.
   useEffect(() => {
@@ -313,6 +318,11 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
       clearLoadedTable('The binder page changed, so the extracted table was cleared. Extract tables again for this page.');
     }
   }, [activeBinderPageId, tableBaseline, clearLoadedTable]);
+
+  const tableLost = tableBaseline && tableEditor?.key === tableBaseline.key &&
+    tableEditor.state.undoStack.length > 0 && tableEditor.state.config !== exportedTableRef.current
+    ? 'Your corrections to the table are not exported yet.' : null;
+  const discard = useDiscardGuard(busy, !!tableLost);
 
   const notifyTransfer = (text: string, error: boolean) => {
     setTransferNotice({ text, error });
@@ -684,7 +694,7 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
               <button
                 style={btnStyle}
                 disabled={busy || !filePath}
-                onClick={() => {
+                onClick={() => discard.guard(tableLost && `${tableLost} Reading the table again replaces them.`, 'Continue without exporting', () => {
                   // Bind the result to the file and binder page it was requested for.
                   const requestedPath = filePath;
                   const requestedBinderPage = activeBinderPageId;
@@ -716,7 +726,7 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
                         : { text: 'No table was found in this document, so there is nothing to send to a native tape.', error: false },
                     );
                   });
-                }}
+                })}
               >
                 Extract Tables
               </button>
@@ -874,10 +884,12 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
                 overwrite: Boolean(conversionOut.overwrite),
                 confirm_token: conversionOut.confirmToken,
               };
+          const exportedTable = exportingTable && tableEditor ? tableEditor.state.config : null;
           void runTool(
             exportTool,
             confirmArgs,
             (res) => {
+              if (exportedTable) exportedTableRef.current = exportedTable;
               setConversionOut(res);
               const written = res?.outputPath || res?.output_path || conversionOut.plannedOutput || effectiveOutputPath;
               setLastExportedPath(String(written || ''));
@@ -1359,11 +1371,15 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
               type="button"
               style={btnStyle}
               disabled={busy}
-              onClick={async () => {
+              onClick={() => discard.guard(tableLost && `${tableLost} Another PDF replaces them.`, 'Continue without exporting', async () => {
                 const seq = ++choiceSeqRef.current;
                 try {
                   const picked = await client.chooseFile?.();
-                  if (seq !== choiceSeqRef.current || !picked?.path) return;
+                  if (seq !== choiceSeqRef.current) return;
+                  if (!picked?.path) {
+                    if (!filePathRef.current) setOpenAgain((n) => n + 1);
+                    return;
+                  }
                   setSourceNotice('');
                   switchDocument(picked.path, 0);
                   setStatusMessage(`Selected ${picked.name}`);
@@ -1373,7 +1389,7 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
                   setSourceNotice(plain);
                   setStatusMessage(plain);
                 }
-              }}
+              })}
             >
               {filePath ? 'Choose a different PDF…' : 'Choose Document…'}
             </button>
@@ -1382,7 +1398,10 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
             <select
               aria-label="Active synthetic document"
               value={filePath}
-              onChange={(e) => switchDocument(e.target.value)}
+              onChange={(e) => {
+                const next = e.target.value;
+                discard.guard(tableLost && `${tableLost} Another PDF replaces them.`, 'Continue without exporting', () => switchDocument(next));
+              }}
               style={{ padding: 5, borderRadius: 4, border: `1px solid ${colors.border}`, background: colors.bg, color: colors.text }}
             >
               {availableDemoFiles.map((df) => (
@@ -1404,7 +1423,7 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
             <button
               type="button"
               aria-label="Close Document Intelligence"
-              onClick={onClose}
+              onClick={() => discard.guard(tableLost && `${tableLost} Close and lose them?`, 'Close without exporting', onClose)}
               style={{ padding: '5px 10px', borderRadius: 4, border: `1px solid ${colors.border}`, background: colors.bg, color: colors.text, cursor: 'pointer', fontWeight: 600 }}
             >
               Close
@@ -1412,6 +1431,8 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
           )}
         </div>
       </header>
+
+      {discard.prompt}
 
       {sourceNotice && (
         <div

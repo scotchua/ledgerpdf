@@ -190,6 +190,10 @@ function mount(Component, props) {
   }
 }
 
+// The question before unsaved corrections are dropped returns focus to the button that raised it.
+globalThis.HTMLElement = class {}
+globalThis.document = { activeElement: null }
+
 const pending = new Set()
 const settledCalls = async () => {
   await new Promise((resolve) => setImmediate(resolve))
@@ -289,7 +293,10 @@ json.dump({s.title: [[c.value for c in row] for row in s.iter_rows()] for s in b
   assert(!existsSync(nextSave))
 
   // Extracting again drops the correction and the choice to export it.
-  await extract()
+  await view.tab('Table Extraction')
+  await view.press('Extract Tables')
+  assert.match(view.text(), /Your corrections to the table are not exported yet/)
+  await view.press('Continue without exporting')
   assert.equal(view.corrector().props.initialMatrix[1][1], '$12,400.00')
   assert.equal(view.corrector().props.initialState, undefined)
   await view.tab('Conversion Hub')
@@ -297,11 +304,21 @@ json.dump({s.title: [[c.value for c in row] for row in s.iter_rows()] for s in b
   const chosen = () => view.all((n) => n.props?.type === 'radio').map((n) => n.props.checked)
   assert.deepEqual(chosen(), [true, false], 'a new extraction goes back to exporting the whole document')
 
+  // Corrections already written to a file are not unsaved, so nothing asks.
+  await view.tab('Table Extraction')
+  await correct([[1, 1, '3.00']])
+  await saveTable(path.join(saved, 'third.xlsx'))
+  await view.tab('Table Extraction')
+  await view.press('Extract Tables')
+  assert.doesNotMatch(view.text(), /not exported yet/)
+  assert.equal(view.corrector().props.initialState, undefined)
+
   // Changing the document drops it too, so one file's figures can never be saved as another's.
   await view.tab('Table Extraction')
   await correct([[1, 1, '1.00']])
   nextFile = second
   await view.press('Choose a different PDF')
+  await view.press('Continue without exporting')
   assert.match(view.text(), /No table yet/)
   await view.tab('Conversion Hub')
   assert.deepEqual(chosen(), [], 'no table is offered for export after the document changed')

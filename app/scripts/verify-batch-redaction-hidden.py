@@ -1,5 +1,6 @@
 """Hidden desktop/touch acceptance for reviewed multi-area redaction copies."""
 
+import time
 from base64 import b64decode
 from hashlib import sha256
 from io import BytesIO
@@ -275,6 +276,26 @@ def flow(page, source, binder, output, touch):
         touch_session.detach()
 
 
+def close_unsaved(page, panel):
+    """Escape asks before dropping a marked area; a second Escape keeps it."""
+    ask = panel.get_by_role('alertdialog', name='Unsaved work')
+    page.keyboard.press('Escape')
+    ask.wait_for(timeout=10000)
+    assert '1 marked area is not saved in a redacted copy yet.' in ask.inner_text()
+    # Keys only, with nothing read from the page in between: reading it counts as a
+    # click to the browser, and hides a dialog that closes itself on a later Escape.
+    for _ in range(5):
+        page.keyboard.press('Escape')
+        time.sleep(.15)
+    assert page.locator('.redaction-dialog').evaluate('node => node.open'), 'Escape closed the window by itself'
+    assert ask.count() == 0 and panel.is_visible(), 'Escape did not put the question away'
+    page.keyboard.press('Escape')
+    ask.wait_for(timeout=10000)
+    assert '1 marked area is not saved' in ask.inner_text(), 'the marked area was lost'
+    ask.get_by_role('button', name='Close without saving').click()
+    panel.wait_for(state='hidden')
+
+
 def stale_and_cancel(page, source, output):
     panel = open_panel(page, False)
     picture = image(panel.locator('.redaction-surface img'))
@@ -288,8 +309,7 @@ def stale_and_cancel(page, source, output):
     error = panel.locator('p[role="status"]').filter(has_text='changed')
     error.wait_for(timeout=30000)
     assert not output.exists()
-    page.keyboard.press('Escape')
-    panel.wait_for(state='hidden')
+    close_unsaved(page, panel)
 
 
 def close_pending_preview(page, output):
@@ -297,12 +317,15 @@ def close_pending_preview(page, output):
     picture = image(panel.locator('.redaction-surface img'))
     fill_rect(panel, rect_for(color_boxes(picture, 'blue')[0], picture))
     add_area(panel)
-    # Both clicks happen in one renderer task. The IPC promise cannot settle
+    # Every click happens in one renderer task. The IPC promise cannot settle
     # before Close invalidates the component's generation and source grant.
-    page.evaluate('''() => {
+    page.evaluate('''async () => {
       const panel = document.querySelector('.redaction-workspace');
       panel.querySelector('[aria-label="Preview redacted physical page 1"]').click();
       panel.querySelector('.extract-pages-header button').click();
+      // Microtasks only: the question is drawn, and no IPC answer can arrive in between.
+      for (let i = 0; i < 20 && !panel.querySelector('.discard-prompt'); i++) await Promise.resolve();
+      panel.querySelector('.discard-prompt button:last-of-type').click();
     }''')
     panel.wait_for(state='hidden', timeout=30000)
     assert not output.exists()

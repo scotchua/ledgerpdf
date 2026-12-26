@@ -6122,3 +6122,15 @@ textarea:focus-visible,
   outline: 2px solid var(--primary);
   outline-offset: 2px;
 }
+
+.discard-prompt {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--border);
+  background: #fff4d6;
+  color: #3a2c00;
+}
+.discard-prompt span { flex: 1 1 16rem; }

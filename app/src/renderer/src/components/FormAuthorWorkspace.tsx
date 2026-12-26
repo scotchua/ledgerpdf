@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { useDiscardGuard } from './DiscardPrompt'
 import { createPortal } from 'react-dom'
 import type {
   FormAuthorDraftFillResult,
@@ -335,6 +336,8 @@ export function FormAuthorWorkspace({ adapter, binderPage = null, onClose }: For
   const adapterRef = useRef(adapter)
   adapterRef.current = adapter
   const initialBinderPageRef = useRef(binderPage)
+  // A canceled picker leaves the binder page to open after all.
+  const [openAgain, setOpenAgain] = useState(0)
   const dialog = useRef<HTMLElement>(null)
   const chooser = useRef<HTMLButtonElement>(null)
   const addText = useRef<HTMLButtonElement>(null)
@@ -490,8 +493,16 @@ export function FormAuthorWorkspace({ adapter, binderPage = null, onClose }: For
     setNotice('')
   }
 
+  const lost = saved || !drafts.length ? null
+    : `${drafts.length} ${drafts.length === 1 ? 'field is' : 'fields are'} not saved in a PDF yet.`
+  const guard = useDiscardGuard(saving || previewing || draftTesting, !!lost)
+
   const close = (): void => {
     if (saveInFlight.current) return
+    if (guard.asking) { guard.keep(); return }
+    guard.guard(lost && `${lost} Close and lose ${drafts.length === 1 ? 'it' : 'them'}?`, 'Close without saving', leave)
+  }
+  const leave = (): void => {
     ++opGen.current
     ++inspectGen.current
     onClose()
@@ -663,7 +674,7 @@ export function FormAuthorWorkspace({ adapter, binderPage = null, onClose }: For
       }
     })()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  }, [openAgain])
 
   const choose = async (): Promise<void> => {
     if (saving || draftTesting || previewing) return
@@ -678,7 +689,11 @@ export function FormAuthorWorkspace({ adapter, binderPage = null, onClose }: For
         if (picked) { try { void Promise.resolve(adapterRef.current.closeSource?.(picked.sourceId)).catch(() => {}) } catch { /* ignore */ } }
         return
       }
-      if (!picked) { setNotice('No PDF was chosen. Nothing changed.'); return }
+      if (!picked) {
+        setNotice('No PDF was chosen. Nothing changed.')
+        if (!sourceRef.current) setOpenAgain(n => n + 1)
+        return
+      }
       const prior = sourceRef.current
       if (prior) { try { void Promise.resolve(adapterRef.current.closeSource?.(prior.sourceId)).catch(() => {}) } catch { /* ignore */ } }
       discard()
@@ -1220,12 +1235,14 @@ export function FormAuthorWorkspace({ adapter, binderPage = null, onClose }: For
           <p>Choose a saved PDF and design accessible, calculated fields. Saving creates a separate copy.</p></div>
         <button type="button" aria-label="Close fillable PDF workspace" id="form-author-close" onClick={close} disabled={saving}>Close</button>
       </header>
+      {guard.prompt}
       {saved ? <div className="form-author-saved" role="status" data-testid="form-author-saved">
         <h3>Fillable PDF saved</h3><p>{saved}</p>
         <button ref={doneButton} type="button" id="form-author-done" onClick={close}>Done</button>
       </div> : <>
         <div className="form-author-source">
-          <button ref={chooser} type="button" id="form-author-choose" onClick={() => void choose()} disabled={saving || previewing || draftTesting}>
+          <button ref={chooser} type="button" id="form-author-choose" onClick={() => guard.guard(
+            lost && `${lost} Another PDF replaces ${drafts.length === 1 ? 'it' : 'them'}.`, 'Continue without saving', () => void choose())} disabled={saving || previewing || draftTesting}>
             {choosing ? 'Choosing…' : source ? 'Choose another PDF…' : 'Choose a saved PDF…'}</button>
           <span data-testid="form-author-source-name">{source?.name ?? 'Select a saved PDF to add fillable fields to.'}</span>
         </div>
