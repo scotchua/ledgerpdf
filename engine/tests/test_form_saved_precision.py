@@ -5,7 +5,9 @@ is made by rewriting /V and the printed text of a checked-in or freshly authored
 saves them; nothing here starts Acrobat.
 """
 
+from decimal import Decimal, localcontext
 from hashlib import sha256
+import json
 from pathlib import Path
 import re
 
@@ -408,12 +410,227 @@ def test_acrobat_raw_chain_needs_the_exact_script_and_a_closed_chain():
         {"name": "next", "kind": "text", "value": "3.00", "format": CUR2, "allow_override": False,
          "calculation": {"op": "sum", "fields": ["tot", "c"], "blank_mode": "zero"}},
     ]
-    assert acrobat_raw_chain_fields(fields, {"tot": action_a, "next": action_n}) == {"a", "b", "c", "tot", "next"}
-    assert acrobat_raw_chain_fields(fields, {"tot": action_a}) == frozenset()          # downstream script missing
-    assert acrobat_raw_chain_fields(fields, {"tot": action_a, "next": "AFSimple_Calculate(\"SUM\", new Array(\"c\"));"}) == frozenset()
-    assert acrobat_raw_chain_fields(fields, {}) == frozenset()
+    assert acrobat_raw_chain_fields(fields, {"tot": action_a, "next": action_n}, ["tot", "next"]) == {"a", "b", "c", "tot", "next"}
+    assert acrobat_raw_chain_fields(fields, {"tot": action_a}, ["tot", "next"]) == frozenset()          # downstream script missing
+    assert acrobat_raw_chain_fields(fields, {"tot": action_a, "next": "AFSimple_Calculate(\"SUM\", new Array(\"c\"));"},
+                                    ["tot", "next"]) == frozenset()
+    assert acrobat_raw_chain_fields(fields, {}, []) == frozenset()
     # An input that also feeds a calculation LedgerPDF alone computes is never kept unrounded.
     fields.append({"name": "gap", "kind": "text", "value": "0.00", "format": CUR2, "allow_override": False,
                    "calculation": {"op": "difference", "minuend": "a", "subtrahends": ["c"], "blank_mode": "zero"}})
     # a and c also feed "gap", so only b stays unrounded; the totals themselves are still a closed chain.
-    assert acrobat_raw_chain_fields(fields, {"tot": action_a, "next": action_n}) == {"b", "tot", "next"}
+    assert acrobat_raw_chain_fields(fields, {"tot": action_a, "next": action_n}, ["tot", "next"]) == {"b", "tot", "next"}
+
+
+def _precision_command(src, values=None, **options):
+    fields = _listing(src)
+    return {"path": str(src), "source_sha256": _sha(src), "include_images": False,
+            "changes": [{"page_index": 0, "field_id": fields[k]["id"], "value": v}
+                        for k, v in (values or {}).items()], **options}
+
+
+def _save_and_read_precision(command, out, expected):
+    source = Path(command["path"])
+    source_before = source.read_bytes()
+    calc = form_calc_preview(command)
+    preview = form_batch_preview(command)
+    applied = form_batch_apply({**command, "preview_id": preview["preview_id"], "output_path": str(out)})
+    stored = _stored(out)
+    reopened = _values(out)
+    drawn = _drawn(out)
+    for name, (exact, display) in expected.items():
+        for response in (calc, preview, applied):
+            assert {row["name"]: row["after"] for row in response["recalculated"]}[name] == display
+        assert stored[name] == exact
+        assert reopened[name] == display
+        assert _SHOWN_RUN.search(drawn[name]).group(1).decode("ascii") == display
+    assert source.read_bytes() == source_before
+    assert _sha(out) == applied["output_sha256"]
+    return preview
+
+
+def _refuse_precision(command, out, message):
+    source = Path(command["path"])
+    source_before = source.read_bytes()
+    for invoke in (form_calc_preview, form_batch_preview, form_batch_apply):
+        with pytest.raises(FormCopyRefusal, match=message):
+            invoke({**command, "output_path": str(out)})
+        assert not out.exists()
+    assert source.read_bytes() == source_before
+
+
+def _rewrite_precision_fixture(src, out, *, order=None, change_script=None, overridable=False):
+    with pikepdf.open(src) as pdf:
+        acro = pdf.Root.AcroForm
+        fields = {str(f.T): f for f in acro.Fields}
+        if order == []:
+            del acro[Name("/CO")]
+        elif order is not None:
+            acro[Name("/CO")] = pikepdf.Array([fields[name] for name in order])
+        if change_script:
+            fields["tot"].AA.C[Name("/JS")] = String(change_script)
+        if overridable:
+            meta = json.loads(str(acro.LedgerCalc))
+            meta["fields"]["tot"]["allow_override"] = True
+            acro[Name("/LedgerCalc")] = String(json.dumps(meta))
+        pdf.save(out)
+    return out
+
+
+@pytest.mark.parametrize(("old", "expected"), [
+    ("-0", ("-0.004", "-$0.00")),
+    ("-0", ("0", "$0.00")),
+    ("-0.004", ("0", "$0.00")),
+], ids=["signed-zero-to-negative", "signed-zero-to-zero", "negative-to-zero"])
+def test_known_saved_signed_zero_uses_its_validated_appearance(tmp_path, old, expected):
+    form = _author(tmp_path, [
+        {"name": "a", "default_value": "1.00"}, {"name": "b", "default_value": "20.00"},
+        _locked("tot", {"op": "sum", "fields": ["a", "b"]}),
+    ])
+    saved = _external_save(form, tmp_path / "signed.pdf", {
+        "a": (expected[0], "-$0.00" if expected[0].startswith("-") else "$0.00"),
+        "tot": (old, "-$0.00"),
+    })
+    out = tmp_path / "out.pdf"
+    preview = _save_and_read_precision(_precision_command(saved, {"b": "0.00"}), out, {"tot": expected})
+    assert preview["recalculated"][0]["before"] == "-$0.00"
+    if expected[1] == "-$0.00":
+        assert _drawn(out)["tot"] == _drawn(saved)["tot"]
+
+
+@pytest.mark.parametrize("order", [[], ["tot"], ["nxt", "tot"], ["tot", "tot", "nxt"]],
+                         ids=["absent", "missing-dependent", "reversed", "duplicate"])
+def test_saved_actions_need_unique_membership_in_dependency_order(tmp_path, order):
+    form = _chain(tmp_path)
+    hidden = _external_save(form, tmp_path / "hidden.pdf", {"a": ("10.004", "$10.00")})
+    saved = _rewrite_precision_fixture(hidden, tmp_path / "wrong-order.pdf", order=order)
+    _refuse_precision(_precision_command(saved, {"b": "20.01"}), tmp_path / "out.pdf", "decimal places")
+
+
+def test_mismatching_saved_action_cannot_access_hidden_unlisted_operand(tmp_path):
+    form = _author(tmp_path, [
+        {"name": "a", "default_value": "10.00"}, {"name": "b", "default_value": "20.00"},
+        {"name": "c", "default_value": "30.00"}, _locked("tot", {"op": "sum", "fields": ["a", "b"]}),
+    ])
+    hidden = _external_save(form, tmp_path / "hidden.pdf", {"c": ("30.006", "$30.01")})
+    script = 'AFSimple_Calculate("SUM", new Array("a", "c"));'
+    saved = _rewrite_precision_fixture(hidden, tmp_path / "different-dependency.pdf", change_script=script)
+    _refuse_precision(_precision_command(saved, {"a": "11.00"}),
+                      tmp_path / "out.pdf", "Field 'c' holds more decimal places")
+
+
+def test_override_and_reset_use_the_actions_that_will_be_saved(tmp_path):
+    form = _author(tmp_path, [
+        {"name": "a", "default_value": "10.00"}, {"name": "b", "default_value": "20.00"},
+        {"name": "note", "default_value": "1.00"}, _locked("tot", {"op": "sum", "fields": ["a", "b"]}),
+    ])
+    hidden = _external_save(form, tmp_path / "hidden.pdf", {
+        "a": ("10.004", "$10.00"), "b": ("20.001", "$20.00"), "tot": ("30.005", "$30.01"),
+    })
+    source = _rewrite_precision_fixture(hidden, tmp_path / "overridable.pdf", overridable=True)
+    overridden = tmp_path / "overridden.pdf"
+    _save_and_read_precision(_precision_command(source, overrides={"tot": "40.00"}), overridden,
+                             {"tot": ("40", "$40.00")})
+    with pikepdf.open(overridden) as pdf:
+        assert [str(f.T) for f in pdf.Root.AcroForm.CO] == ["tot"]
+        assert "/C" not in pdf.Root.AcroForm.CO[0].AA
+    kept = tmp_path / "kept.pdf"
+    _save_and_read_precision(_precision_command(overridden, {"note": "2.00"}), kept,
+                             {"tot": ("40", "$40.00")})
+    incomplete_order = _rewrite_precision_fixture(kept, tmp_path / "missing-order.pdf", order=[])
+    _refuse_precision(_precision_command(incomplete_order, reset_overrides=["tot"]),
+                      tmp_path / "rejected-reset.pdf", "decimal places")
+    reset = tmp_path / "reset.pdf"
+    _save_and_read_precision(_precision_command(kept, reset_overrides=["tot"]), reset,
+                             {"tot": ("30.005", "$30.01")})
+    with pikepdf.open(reset) as pdf:
+        assert str(pdf.Root.AcroForm.CO[0].AA.C.JS) == 'AFSimple_Calculate("SUM", new Array("a", "b"));'
+    _save_and_read_precision(_precision_command(reset, {"note": "3.00"}), tmp_path / "next.pdf",
+                             {"tot": ("30.005", "$30.01")})
+
+
+@pytest.mark.parametrize("stale", [("pending", "pending"), ("6000000000000", "$6,000,000,000,000.00")],
+                         ids=["text", "oversized"])
+def test_stale_intermediate_does_not_disable_exact_recalculation(tmp_path, stale):
+    hidden = _external_save(_chain(tmp_path), tmp_path / "stale.pdf", {
+        "a": ("10.004", "$10.00"), "b": ("20.001", "$20.00"), "tot": stale,
+    })
+    _save_and_read_precision(_precision_command(hidden, {"c": "2.00"}), tmp_path / "out.pdf",
+                             {"tot": ("30.005", "$30.01"), "nxt": ("32.005", "$32.01")})
+
+
+@pytest.mark.parametrize("places", [27, 34, 40])
+@pytest.mark.parametrize("sign", [-1, 1], ids=["negative", "positive"])
+@pytest.mark.parametrize("side", [-1, 0, 1], ids=["below-tie", "tie", "above-tie"])
+def test_full_saved_precision_at_the_half_cent(tmp_path, places, sign, side):
+    with localcontext() as ctx:
+        ctx.prec = 100
+        a = sign * (Decimal(".005") + side * Decimal(1).scaleb(-places))
+        nxt = a + sign * Decimal(".01")
+    minus = "-" if sign < 0 else ""
+    display = f"{minus}$0.0{int(side >= 0)}"
+    saved = _external_save(_chain(tmp_path), tmp_path / "fine.pdf", {
+        "a": (format(a, "f"), display), "c": (f"{minus}0.01", f"{minus}$0.01"),
+    })
+    _save_and_read_precision(_precision_command(saved, {"b": "0.00"}), tmp_path / "out.pdf",
+                             {"tot": (format(a, "f").rstrip("0"), display),
+                              "nxt": (format(nxt, "f").rstrip("0"), f"{minus}$0.0{1 + int(side >= 0)}")})
+
+
+def test_keeps_tiny_offsets_in_distinct_addends_at_a_half_cent(tmp_path):
+    with localcontext() as ctx:
+        ctx.prec = 100
+        epsilon = Decimal("1e-34")
+        expected = Decimal("0.005") - epsilon
+    source = _external_save(_chain(tmp_path), tmp_path / "offset.pdf", {
+        "a": ("0.005", "$0.01"), "b": (format(-epsilon, "f"), "-$0.00"),
+    })
+    _save_and_read_precision(_precision_command(source, {"c": "0.00"}), tmp_path / "out.pdf",
+                             {"tot": (format(expected, "f"), "$0.00"),
+                              "nxt": (format(expected, "f"), "$0.00")})
+
+
+def test_recomputed_operand_must_still_pass_the_external_magnitude_bound(tmp_path):
+    saved = _external_save(_chain(tmp_path), tmp_path / "tiny.pdf", {
+        "a": ("10.004", "$10.00"), "c": ("100000000000", "$100,000,000,000.00"),
+    })
+    # b itself stays in bounds for tot. The newly computed tot (not its small saved value)
+    # combines with c and exceeds the scaled magnitude bound for nxt.
+    _refuse_precision(_precision_command(saved, {"b": "5600000000000.00"}), tmp_path / "refused.pdf",
+                      "Field 'nxt': Sum magnitude exceeds Acrobat safe binary64 range")
+    _save_and_read_precision(_precision_command(saved, {"b": "5500000000000.00"}), tmp_path / "allowed.pdf",
+                             {"tot": ("5500000000010.004", "$5,500,000,000,010.00"),
+                              "nxt": ("5600000000010.004", "$5,600,000,000,010.00")})
+
+
+def test_same_display_untrusted_total_saves_the_value_used_by_its_external_dependent(tmp_path):
+    saved = _external_save(_chain(tmp_path), tmp_path / "stale.pdf", {"tot": ("30.004", "$30.00")},
+                           drop_calc_action=("tot",))
+    out = tmp_path / "out.pdf"
+    _save_and_read_precision(_precision_command(saved, {"c": "2.00"}), out,
+                             {"tot": ("30", "$30.00"), "nxt": ("32", "$32.00")})
+    assert _drawn(out)["tot"] == _drawn(saved)["tot"]
+
+
+@pytest.mark.parametrize("op", ["product", "MIN", "MAX"])
+def test_supported_non_sum_actions_keep_exact_calculation_operands(tmp_path, op):
+    inputs = {"kind": "currency", "decimals": 1}
+    spec = ({"op": "product", "fields": ["a", "b"]} if op == "product"
+            else {"op": "formula", "expression": f"{op}(a, b)"})
+    form = _author(tmp_path, [{"name": "a", "default_value": "0.2", "format": inputs},
+                              {"name": "b", "default_value": "0.3", "format": inputs},
+                              {"name": "note", "default_value": "1.00"}, _locked("tot", spec)])
+    with localcontext() as ctx:
+        ctx.prec = 100
+        a = Decimal("0.2") + Decimal("1e-33")
+        b = Decimal("0.3")
+        exact, shown = {"product": (a * b, "$0.06"), "MIN": (a, "$0.20"), "MAX": (b, "$0.30")}[op]
+    saved = _external_save(form, tmp_path / "exact.pdf", {"a": (format(a, "f"), "$0.2")})
+    _save_and_read_precision(_precision_command(saved, {"note": "2.00"}), tmp_path / "out.pdf",
+                             {"tot": (format(exact, "f"), shown)})
+    if op == "product":
+        too_many_digits = _external_save(saved, tmp_path / "too-many-digits.pdf", {
+            "b": ("0.300000000001", "$0.3"),
+        })
+        _refuse_precision(_precision_command(too_many_digits, {"note": "2.00"}), tmp_path / "refused.pdf",
+                          "Field 'tot' exceeds the supported saved decimal precision")
