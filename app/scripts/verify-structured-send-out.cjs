@@ -14,6 +14,10 @@
  * of every cell, per page. The source bytes must be unchanged and the copy a
  * separate file.
  *
+ * A second run makes a valid table page invalid and immediately submits,
+ * then changes a valid heading to another printed heading and checks the
+ * actual exported H2. Both sends run at the first rendered change.
+ *
  * This is a structural readback only. It does not run veraPDF and claims no
  * PDF/UA compliance; `verify-desktop-accessible-export` and the other existing
  * gates stay the independent checks for that.
@@ -55,6 +59,8 @@ xs = (72, 240, 390)
 for name, rows in pages:
     c.setFont("StructuredFixture", 14)
     c.drawString(72, 740, name)
+    if name == "South":
+        c.drawString(72, 770, "Revised South Heading")
     c.setFont("StructuredFixture", 11)
     c.drawString(72, 700, "Comparison")
     for x, text in zip(xs, ("Account", "Current", "Prior")):
@@ -174,7 +180,7 @@ function collect(nodes, test, found = []) {
   return found
 }
 
-function verifySavedCopy(pyBin, engineDir, pdf) {
+function verifySavedCopy(pyBin, engineDir, pdf, southHeading) {
   const back = JSON.parse(python(pyBin, READBACK_PY, [pdf, engineDir]))
   assert.equal(back.pages, 2, 'the copy keeps both pages')
   assert.equal(back.hasStructTree, true, 'the copy has a structure tree')
@@ -184,7 +190,7 @@ function verifySavedCopy(pyBin, engineDir, pdf) {
   const headings = collect(back.tree, (role) => /^\/H[1-6]?$/.test(role))
   assert.deepEqual(
     headings.map((node) => [node.role, node.page, node.text]),
-    [['/H1', 1, 'North'], ['/H2', 2, 'South']],
+    [['/H1', 1, 'North'], ['/H2', 2, southHeading]],
     'headings, levels and pages'
   )
 
@@ -224,15 +230,16 @@ if (!process.versions.electron) {
 
   try {
     const srcPdf = path.join(work, 'source-untagged.pdf')
-    const outPdf = path.join(work, 'send-out-copy.pdf')
     python(pyBin, FIXTURE_PY, [srcPdf, fontPath])
     const before = JSON.parse(python(pyBin, READBACK_PY, [srcPdf, engineDir]))
     assert.equal(before.pages, 2)
     assert.equal(before.hasStructTree, false, 'the fixture must start untagged')
     const sourceHash = sha256(srcPdf)
 
-    function launch(repeat) {
-      const result = spawnSync(electron, [__filename, ...(repeat ? ['--repeat-only'] : [])], {
+    function launch(mode) {
+      const repeat = mode === 'repeat-only'
+      const outPdf = path.join(work, mode + '.pdf')
+      const result = spawnSync(electron, [__filename, '--' + mode], {
         cwd: appDir,
         stdio: 'inherit',
         timeout: 180000,
@@ -241,7 +248,7 @@ if (!process.versions.electron) {
           ...process.env,
           WPT_DEV_SHOW_WINDOW: '0',
           WPT_DEV_OPEN: srcPdf,
-          WPT_DEV_USERDATA: path.join(work, repeat ? 'repeat' : 'userdata'),
+          WPT_DEV_USERDATA: path.join(work, mode),
           ELECTRON_RENDERER_URL: rendererUrl,
           ...(repeat
             ? { WPT_DEV_MARKS: '1', WPT_DEV_PREFLIGHT: '1', WPT_DEV_BINDER_SAVE_SEQUENCE: '[null]' }
@@ -250,16 +257,18 @@ if (!process.versions.electron) {
       })
       if (result.error) throw result.error
       assert.equal(result.status, 0, 'verify-structured-send-out Electron run failed')
+      assert.equal(sha256(srcPdf), sourceHash, 'the source PDF must be unchanged')
+      assert.equal(fs.existsSync(outPdf), !repeat, mode + ' output')
+      if (!repeat) {
+        assert.notEqual(path.resolve(outPdf), path.resolve(srcPdf), 'the copy must be a separate file')
+        verifySavedCopy(pyBin, engineDir, outPdf, mode === 'transitions' ? 'Revised South Heading' : 'South')
+      }
     }
-    launch(true)
-    assert.equal(sha256(srcPdf), sourceHash)
-    assert.equal(fs.existsSync(outPdf), false)
+    launch('repeat-only')
     if (process.argv.includes('--repeat-only')) return
-    launch(false)
-    assert.equal(fs.existsSync(outPdf), true, 'Expected send-out copy was not written')
-    assert.notEqual(path.resolve(outPdf), path.resolve(srcPdf), 'the copy must be a separate file')
-    assert.equal(sha256(srcPdf), sourceHash, 'the source PDF must be unchanged')
-    verifySavedCopy(pyBin, engineDir, outPdf)
+    launch('corrected')
+    launch('transitions')
+    console.log('PASS valid to valid: exported page 2 H2 is Revised South Heading')
     console.log('verify-structured-send-out: PASS (app preflight path; saved tags and marked text read back; no PDF/UA compliance claim)')
   } finally {
     fs.rmSync(work, { recursive: true, force: true, maxRetries: 5 })
@@ -268,7 +277,9 @@ if (!process.versions.electron) {
   assert(process.env.WPT_DEV_USERDATA && process.env.WPT_DEV_SHOW_WINDOW === '0')
   if (process.argv.includes('--repeat-only')) {
     assert.equal(process.env.WPT_DEV_BINDER_SAVE_SEQUENCE, '[null]')
-    // Count the real requests, leaving the scripted cancel handler in place.
+  }
+  if (process.argv.includes('--repeat-only') || process.argv.includes('--transitions')) {
+    // Count real requests without replacing the scripted save or cancel behavior.
     const handle = electron.ipcMain.handle.bind(electron.ipcMain)
     electron.ipcMain.handle = (channel, listener) => {
       if (channel !== 'dialog:saveBinderAs') return handle(channel, listener)
@@ -425,24 +436,65 @@ async function run(win) {
   assert.equal(await evaluate(dialogOpen), true, 'a blocked send keeps the preflight open')
   assert.equal(fs.existsSync(outPdf), false, 'a blocked send must not write the copy')
 
-  // Correct the page and send. A Send anyway path needs one more click to arm.
-  // Submit as soon as the invalid-page summary clears. Waiting for another
-  // renderer round trip can hide stale parent state on the first valid send.
-  await evaluate(`(() => {
-    const dialog = document.querySelector('[role="dialog"][aria-label="Send-out readiness"]')
-    const observer = new MutationObserver(() => {
-      if (dialog.querySelector('.preflight-structure-summary')) return
-      observer.disconnect()
-      const send = Array.from(dialog.querySelectorAll('.preflight-actions button'))
-        .find(b => b.textContent.trim() === 'Continue to save' || b.textContent.includes('Send anyway'))
-      window.qaCorrectedSend = Boolean(send && !send.disabled)
-      send?.click()
-    })
-    observer.observe(dialog, { childList: true, subtree: true })
-  })()`)
-  await fill('Tables', 1, 'Page number', '2')
-  await until(`!document.querySelector('.preflight-structure-summary')`, 'summary cleared after the correction')
-  assert.equal(await evaluate('window.qaCorrectedSend'), true, 'the first valid send must be available')
+  if (process.argv.includes('--transitions')) {
+    const correctPage = async () => {
+      await fill('Tables', 1, 'Page number', '2')
+      await until(`!document.querySelector('.preflight-structure-summary')`, 'valid table page')
+      if (await clickFooter(`b.textContent.trim() === 'Send anyway…'`)) {
+        await until(`!!document.querySelector('.preflight-anyway.armed')`, 'confirmation armed')
+      }
+    }
+    // Watch the committed attribute, not the value set by the input driver.
+    // Clicking in the observer leaves no extra renderer round trip to sync state.
+    async function sendOnChange(group, label, value, attribute, expected) {
+      await evaluate(`(() => {
+        const field = Array.from(${entries(group)}[1].querySelectorAll('label'))
+          .find(l => l.textContent.trim().startsWith(${JSON.stringify(label)})).querySelector('input')
+        window.qaClicked = false
+        const observer = new MutationObserver(() => {
+          if (field.getAttribute('${attribute}') !== ${JSON.stringify(expected)}) return
+          observer.disconnect()
+          const send = Array.from(document.querySelectorAll('.preflight-actions button'))
+            .find(b => b.textContent.trim() === 'Continue to save' || b.textContent.includes('choose file'))
+          if (!send || send.disabled) return
+          window.qaClicked = true
+          send.click()
+        })
+        observer.observe(field, { attributes: true, attributeFilter: ['${attribute}'] })
+      })()`)
+      await fill(group, 1, label, value)
+      await until('window.qaClicked', 'immediate send after ' + label)
+    }
+    await correctPage()
+    await sendOnChange('Tables', 'Page number', '3', 'aria-invalid', 'true')
+    await until(`document.activeElement.matches('.preflight-structure-summary')`, 'blocked send focuses summary')
+    assert.equal(await evaluate(dialogOpen), true)
+    assert.equal(chooserCalls, 0, 'invalid table must not request a save path')
+    assert.equal(fs.existsSync(outPdf), false, 'invalid table must not produce a copy')
+    console.log('PASS valid to invalid: immediate send refused, summary focused, no copy')
+
+    await correctPage()
+    await sendOnChange('Headings', 'Exact heading text', 'Revised South Heading', 'value', 'Revised South Heading')
+  } else {
+    // Correct the page and send. A Send anyway path needs one more click to arm.
+    // Submit as soon as the invalid-page summary clears. Waiting for another
+    // renderer round trip can hide stale parent state on the first valid send.
+    await evaluate(`(() => {
+      const dialog = document.querySelector('[role="dialog"][aria-label="Send-out readiness"]')
+      const observer = new MutationObserver(() => {
+        if (dialog.querySelector('.preflight-structure-summary')) return
+        observer.disconnect()
+        const send = Array.from(dialog.querySelectorAll('.preflight-actions button'))
+          .find(b => b.textContent.trim() === 'Continue to save' || b.textContent.includes('Send anyway'))
+        window.qaCorrectedSend = Boolean(send && !send.disabled)
+        send?.click()
+      })
+      observer.observe(dialog, { childList: true, subtree: true })
+    })()`)
+    await fill('Tables', 1, 'Page number', '2')
+    await until(`!document.querySelector('.preflight-structure-summary')`, 'summary cleared after the correction')
+    assert.equal(await evaluate('window.qaCorrectedSend'), true, 'the first valid send must be available')
+  }
   let armedClicked = false
   for (let i = 0; i < 600; i++) {
     if (!(await evaluate(dialogOpen))) break
@@ -454,7 +506,10 @@ async function run(win) {
   await until(`!(${dialogOpen})`, 'Send-out preflight closed after export')
 
   for (let i = 0; i < 600; i++) {
-    if (fs.existsSync(outPdf) && fs.statSync(outPdf).size > 0) return
+    if (fs.existsSync(outPdf) && fs.statSync(outPdf).size > 0) {
+      if (process.argv.includes('--transitions')) assert.equal(chooserCalls, 1, 'only the valid heading may save')
+      return
+    }
     await delay(50)
   }
   const status = await evaluate(`document.body.innerText.slice(0, 700)`).catch(() => '')
