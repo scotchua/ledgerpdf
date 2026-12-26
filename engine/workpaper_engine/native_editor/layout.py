@@ -304,6 +304,18 @@ def extract_paragraph_spans(para: Paragraph) -> list[InlineStyleSpan]:
     return spans
 
 
+def _wraps_with_wide_spacing(line: TextLine, below: TextLine, column_right: float) -> bool:
+    """Whether line broke because the next word did not fit, though the line below is far down, as in double spacing."""
+    size = line.font_size_pt
+    if abs(below.font_size_pt - size) > 1.2 or not size * 1.65 < below.baseline_y - line.baseline_y < size * 3.0:
+        return False
+    text = below.text.strip()
+    if not text:
+        return False
+    next_word = below.bbox_visual.width * (len(text.split()[0]) + 1) / len(text)
+    return line.right_x + next_word > column_right
+
+
 def build_page_layout(
     page_index: int,
     runs: list[TextRun],
@@ -339,12 +351,12 @@ def build_page_layout(
             for i in range(1, len(col_lines))
             if 2.0 < (col_lines[i].baseline_y - col_lines[i - 1].baseline_y) <= col_lines[i - 1].font_size_pt * 1.65
         ]
-        # The gap under a heading is not line spacing. Counting it would join separate paragraphs.
-        tight_leadings = [
-            col_lines[i].baseline_y - col_lines[i - 1].baseline_y
-            for i in near_lines
-            if abs(col_lines[i].font_size_pt - col_lines[i - 1].font_size_pt) <= 1.2
-        ] or [col_lines[i].baseline_y - col_lines[i - 1].baseline_y for i in near_lines]
+        # The gap under a heading is not line spacing. Counting it would join separate paragraphs,
+        # unless the text itself is that widely spaced.
+        body_lines = [i for i in near_lines if abs(col_lines[i].font_size_pt - col_lines[i - 1].font_size_pt) <= 1.2]
+        if body_lines and not any(_wraps_with_wide_spacing(a, b, col_bbox.right) for a, b in zip(col_lines, col_lines[1:])):
+            near_lines = body_lines
+        tight_leadings = [col_lines[i].baseline_y - col_lines[i - 1].baseline_y for i in near_lines]
         if tight_leadings:
             median_lead = statistics.median(tight_leadings)
         elif positive_leadings:

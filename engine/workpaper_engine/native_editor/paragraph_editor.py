@@ -26,7 +26,6 @@ from .content_parser import (
 from .fonts import FontResolutionPlan, resolve_font_plan
 from .layout import (
     InlineStyleSpan,
-    _is_numeric_tabular_line,
     _rect_encloses,
     collect_enclosing_vectors,
     collect_page_obstacles,
@@ -162,6 +161,7 @@ def _ensure_alpha_extgstate(page_obj: Dictionary, alpha: float) -> str:
     return gs_name
 
 
+_AMOUNT_WITH_CENTS_RE = re.compile(r"[(\-\u2212]?\s*[$\u20ac\u00a3\u00a5]?\s*[(\-\u2212]?[\d,]*\.\d\d\s*\)?")
 _NUMERIC_TOKEN_RE = re.compile(r"^[(\[\-\+\u2212\$€£¥]*\d[\d,\.]*[%\)\]]*$")
 
 
@@ -757,7 +757,7 @@ def _covered_later(model: PageModel, target_runs: list[TextRun], area: Rect) -> 
     return any(
         (item.stream_index, item.form_chain[0][0] if item.form_chain else item.op_start) > last
         and item.bbox_visual.intersects(area)
-        for item in (*model.images, *(vector for vector in model.vectors if vector.paint_op not in ("S", "s")))
+        for item in (*model.images, *model.vectors)
     )
 
 
@@ -791,17 +791,21 @@ def _tightened_by(para: Paragraph) -> float:
 
 
 def _figure_in_right_edge_column(para: Paragraph, model: PageModel) -> bool:
-    """A lone amount lined up on the right with other amounts. Equal widths hide which side they line up on."""
-    if len(para.lines) != 1 or not _is_numeric_tabular_line(para.text):
+    """A lone amount with cents, lined up on the right with others.
+
+    Equal widths line up on both sides. Account numbers and dates then stay on the left, and so does
+    a column whose heading or any other entry starts at the same place but ends elsewhere.
+    """
+    if len(para.lines) != 1 or not _AMOUNT_WITH_CENTS_RE.fullmatch(para.text.strip()):
         return False
     box = para.bbox_visual
-    others = [
-        line.bbox_visual
-        for line in model.lines
-        if line.id != para.lines[0].id and _is_numeric_tabular_line(line.text)
-    ]
-    return any(abs(other.right - box.right) <= 1.0 for other in others) and not any(
-        abs(other.left - box.left) <= 1.0 and abs(other.right - box.right) > 1.0 for other in others
+    others = [line for line in model.lines if line.id != para.lines[0].id]
+    return any(
+        abs(other.bbox_visual.right - box.right) <= 1.0 and _AMOUNT_WITH_CENTS_RE.fullmatch(other.text.strip())
+        for other in others
+    ) and not any(
+        abs(other.bbox_visual.left - box.left) <= 1.0 and abs(other.bbox_visual.right - box.right) > 1.0
+        for other in others
     )
 
 
@@ -1838,20 +1842,25 @@ def replace_paragraph_bytes(
                 cur_y = laid[-1].baseline_y + eff_leading * _paragraph_gap_multiplier
             return laid
 
+        def rect_of(lines: list[_WrappedLine]) -> Rect:
+            return Rect(
+                min(wl.left_x for wl in lines),
+                min(wl.baseline_y - wl.ascent_pt for wl in lines),
+                max(wl.left_x + max(wl.width_pt, 1.0) for wl in lines),
+                max(wl.baseline_y + wl.descent_pt for wl in lines),
+            )
+
         wrapped_lines = lay_out(0.0)
-        if len(wrapped_lines) > len(para.lines) and (room := _tightened_by(para)):
+        if len(wrapped_lines) > len(para.lines) and not model.unlisted_drawing and (room := _tightened_by(para)):
             tighter = lay_out(room)
-            if len(tighter) <= len(para.lines):
+            area = rect_of(tighter)
+            if len(tighter) <= len(para.lines) and not (collisions_with(area) or borders_crossed_by(area) or clipped(area)):
                 wrapped_lines = tighter
 
         # Compute exact bounding box of wrapped output
         if not wrapped_lines or not any(wl.segments and any(s.text.strip() for s in wl.segments) for wl in wrapped_lines):
             raise NativeEditRefusal("EMPTY_PARAGRAPH_EDIT", "Paragraph text cannot be completely empty.")
-        new_left = min(wl.left_x for wl in wrapped_lines)
-        new_right = max(wl.left_x + max(wl.width_pt, 1.0) for wl in wrapped_lines)
-        new_top = min(wl.baseline_y - wl.ascent_pt for wl in wrapped_lines)
-        new_bottom = max(wl.baseline_y + wl.descent_pt for wl in wrapped_lines)
-        new_rect = Rect(new_left, new_top, new_right, new_bottom)
+        new_rect = rect_of(wrapped_lines)
 
         # Page boundary check
         margin = 2.0

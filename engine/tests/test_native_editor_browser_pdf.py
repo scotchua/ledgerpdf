@@ -162,6 +162,29 @@ def test_an_amount_lined_up_on_the_right_grows_to_the_left() -> None:
     assert all(abs(box[2] - 400) < 0.5 for box in boxes.values())
 
 
+@pytest.mark.parametrize(
+    "entries, old, new",
+    [
+        (["Account", "1010", "1020", "1200"], "1020", "10200"),
+        (["1010", "1020", "1200"], "1020", "102"),
+        (["01/15/2025", "01/16/2025"], "01/16/2025", "1/6/2025"),
+        (["Amount", "900.00", "605.00"], "605.00", "1,605.00"),
+    ],
+)
+def test_entries_that_start_at_the_same_place_keep_it(entries: list[str], old: str, new: str) -> None:
+    source = _make(PAGE + b"".join(_text(72, 100 + 30 * i, entry) for i, entry in enumerate(entries)))
+    assert abs(_line_boxes(_replace(source, old, new))[new][0] - 72) < 0.5
+
+
+def test_a_tight_line_does_not_run_under_an_inline_image() -> None:
+    text = "Payments received from the tenant total 1,250.00"
+    image_left = (72 + _width(text) - 0.24 * 0.75 * len(text) + 2) / 0.24
+    image = f"q 300 0 0 125 {image_left:.2f} 330 cm BI /W 1 /H 1 /BPC 8 /CS /G ID \xc8 EI Q\n".encode("latin-1")
+    source = _make(PAGE + _text(72, 100, text, kern=0.75) + image)
+    with pytest.raises(NativeEditRefusal):
+        _replace(source, "1,250", "1,520")
+
+
 def test_a_full_line_wraps_at_the_page_margin() -> None:
     full = "Prepared for the owner of the business and its accountant, and for nobody else at all"
     source = _make(PAGE + _text(72, 100, full))
@@ -171,14 +194,19 @@ def test_a_full_line_wraps_at_the_page_margin() -> None:
     assert all(box[2] <= 540 for box in _line_boxes(edited).values())
 
 
-def test_double_spaced_lines_under_a_heading_stay_one_paragraph() -> None:
+@pytest.mark.parametrize("second_heading", [False, True])
+def test_double_spaced_lines_under_a_heading_stay_one_paragraph(second_heading: bool) -> None:
     body = ["The owner paid the balance on April 15 and asked for a", "receipt, which the office sent the same day together with", "a copy of the signed return."]
     source = _make(
         PAGE
         + _text(72, 100, "Sample Harbor", size=16)
         + b"".join(_text(72, 124 + 27.6 * i, line) for i, line in enumerate(body))
+        # A heading in the size of the text, with the usual gap under it.
+        + (_text(72, 230, "Rent and deposits") if second_heading else b"")
+        + b"".join(_text(72, 248 + 27.6 * i, line) for i, line in enumerate(body) if second_heading)
     )
-    assert sorted(len(text.split("\n")) for text in _lines(source)) == [1, 3]
+    counts = sorted(len(text.split("\n")) for text in _lines(source))
+    assert counts == ([1, 1, 3, 3] if second_heading else [1, 3])
 
 
 FADED = b"/Faded gs 1 g 250 350 900 80 re f\n"
