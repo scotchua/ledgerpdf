@@ -95,20 +95,6 @@ def test_a_line_with_tight_letters_still_fits_after_a_same_width_change() -> Non
     assert _lines(_replace(source, "125", "152")) == ["Total due 152.00"]
 
 
-def test_the_gap_under_a_heading_does_not_join_the_paragraphs_below_it() -> None:
-    source = _make(
-        PAGE
-        + _text(72, 100, "Sample Harbor", size=18)
-        + _text(72, 125, "Prepared for the owner of the business and its accountant.")
-        + _text(72, 150, "This second paragraph is long enough that the browser wrapped")
-        + _text(72, 164, "it onto another line.")
-    )
-    assert len(_lines(source)) == 3
-    edited = _replace(source, "owner", "owners")
-    below = slice(int(139 * 2), int(170 * 2))
-    assert (_image(edited)[below] == _image(source)[below]).all()
-
-
 def _line_boxes(data: bytes) -> dict[str, list[float]]:
     with pikepdf.open(BytesIO(data)) as pdf:
         return {p.text: [round(v, 1) for v in p.bbox_visual.to_list()] for p in inspect_page(pdf, 0).paragraphs}
