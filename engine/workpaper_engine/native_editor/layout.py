@@ -326,13 +326,19 @@ def _word_gaps(line: TextLine) -> list[float]:
 
 
 def stretched_lines(para: Paragraph) -> list[int]:
-    """The lines whose word gaps are wider than in the last line, which justified text never stretches."""
-    gaps = [_word_gaps(line) for line in para.lines]
-    natural = gaps[-1] or [g.advance_visual for line in para.lines for run in line.runs for g in run.glyphs if g.char == " "]
-    if not natural:
-        return []
-    limit = statistics.median(natural) + para.font_size_pt * 0.01
-    return [i for i, line_gaps in enumerate(gaps[:-1]) if line_gaps and statistics.median(line_gaps) > limit]
+    """The lines a browser stretched to justify them: every word gap is about as wide, and wider than a space."""
+    found = []
+    for i, line in enumerate(para.lines[:-1]):
+        gaps = _word_gaps(line)
+        spaces = [g.advance_visual for run in line.runs for g in run.glyphs if g.char == " "]
+        if not spaces and len(para.lines) > 2:
+            spaces = _word_gaps(para.lines[-1])
+        # One wide gap may be a column, and a slightly wider one may come from the font or its size.
+        if len(gaps) < 2 or not spaces or max(gaps) - min(gaps) > line.font_size_pt * 0.15:
+            continue
+        if statistics.median(gaps) > statistics.median(spaces) + line.font_size_pt * 0.01:
+            found.append(i)
+    return found
 
 
 def _text_right(line: TextLine) -> float:

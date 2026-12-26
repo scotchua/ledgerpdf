@@ -248,7 +248,7 @@ def _justified(y: float, text: str, indent: float = 0) -> bytes:
         used = sum(stringWidth(word, "Helvetica", 12) for word in words)
         gap = (372 - x - used) / (len(words) - 1) if i < len(lines) - 1 else stringWidth(" ", "Helvetica", 12)
         for word in words:
-            out += _text(x, y + 14 * i, word)
+            out += _text(x, y + 14 * i, word + " ")
             x += stringWidth(word, "Helvetica", 12) + gap
     return out
 
@@ -270,7 +270,8 @@ def test_justified_text_keeps_both_edges(count: int, indent: float, wide_heading
         after = next(p for p in inspect_page(pdf, 0).paragraphs if "Repairs" in p.text)
     assert len(after.lines) == count
     for old, new in zip(found.lines[:-1], after.lines[:-1]):
-        assert abs(old.left_x - new.left_x) < 1 and abs(old.right_x - new.right_x) < 1
+        # The letters end at 372, before the space that the browser leaves at the end of the line.
+        assert abs(old.left_x - new.left_x) < 1 and abs(new.right_x - 372) < 1
 
 
 def test_two_justified_texts_read_as_one_are_not_editable() -> None:
@@ -279,6 +280,22 @@ def test_two_justified_texts_read_as_one_are_not_editable() -> None:
     with pikepdf.open(BytesIO(source)) as pdf:
         found = inspect_page(pdf, 0).paragraphs[0]
     assert len(found.lines) == 4 and not found.editable
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        _text(72, 125, "Sample Harbor Holdings LLC", size=13),
+        # The space before a figure, as wide as a column gap.
+        _text(72, 125, "Rent ") + _text(150, 125, "1,250.00 received from the tenant"),
+    ],
+)
+def test_a_larger_line_or_a_wide_gap_is_not_justified_text(first: bytes) -> None:
+    source = _make(PAGE + first + _text(72, 140, "100 Dock Street"))
+    with pikepdf.open(BytesIO(source)) as pdf:
+        for found in inspect_page(pdf, 0).paragraphs:
+            assert found.alignment != "justify"
+            assert len(found.lines) == 1 or "\n" in found.flow_text
 
 
 @pytest.mark.parametrize("align", ["left", "center", "right"])
