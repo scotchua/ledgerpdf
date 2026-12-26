@@ -1,4 +1,5 @@
-import { chmod, copyFile, lstat, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { chmod, copyFile, lstat, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { constants as fsConstants } from 'node:fs'
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { promisify } from 'node:util'
@@ -12,6 +13,12 @@ import {
   type ElectronPrintHost,
   type InteractivePrintAdapter
 } from './print-system'
+import {
+  cleanupEditCopyStage,
+  createEditCopyStage,
+  publishEditCopyStage,
+  sha256FileSync
+} from '../mcp/edit-copy-file'
 import type {
   PrintBinderResult,
   PrintExecuteResult,
@@ -183,42 +190,174 @@ function nextDevCapturePath(): string | null | undefined {
 }
 
 /**
- * Capture a vector print spool PDF at the requested resolution without sending
- * any job to a physical printer. On macOS this routes through CUPS `cupsfilter`
- * (`application/pdf`) when available so the output matches the OS vector print
- * pipeline; otherwise it preserves the exact vector PDF bytes directly.
+ * Generate a PDF spool copy at `stagedPath` without sending any job to a
+ * physical printer. On macOS this routes through CUPS `cupsfilter`
+ * (`application/pdf`) when available; otherwise it copies the prepared PDF
+ * bytes unchanged.
+ *
+ * `stagedPath` must be a NEW path inside a private staging folder, never a
+ * user-visible destination: creation is exclusive (it fails if anything is
+ * already there), so this function cannot replace an existing file. The result
+ * is not verified here and `dpi` is only the requested setting. The caller
+ * verifies the staged bytes and publishes them (see `captureAndPublish`).
  */
 export async function captureVectorPrintSpool(
   sourcePdf: string,
-  outputPath: string,
+  stagedPath: string,
   dpi: number,
   pages: number
 ): Promise<VirtualSpoolCaptureResult> {
   if (!ALLOWED_VIRTUAL_DPIS.has(dpi)) {
     throw new Error(`Unsupported virtual print resolution: ${dpi} DPI.`)
   }
+  const copyExclusive = (): Promise<void> => copyFile(sourcePdf, stagedPath, fsConstants.COPYFILE_EXCL)
   let mode: VirtualSpoolCaptureResult['mode'] = 'vector_pdf_passthrough'
   if (process.platform === 'darwin') {
+    let filtered: Buffer | null = null
     try {
       const { stdout } = await execFileAsync(
         '/usr/sbin/cupsfilter',
         ['-m', 'application/pdf', '-o', `Resolution=${dpi}dpi`, sourcePdf],
         { encoding: 'buffer', maxBuffer: 128 * 1024 * 1024, timeout: 30_000 }
       )
-      if (stdout && stdout.length > 8 && stdout.subarray(0, 5).toString('ascii') === '%PDF-') {
-        await writeFile(outputPath, stdout)
-        mode = 'cupsfilter_pdf'
-      } else {
-        await copyFile(sourcePdf, outputPath)
-      }
+      if (stdout && stdout.length > 8 && stdout.subarray(0, 5).toString('ascii') === '%PDF-') filtered = stdout
     } catch {
-      await copyFile(sourcePdf, outputPath)
+      filtered = null
+    }
+    // The generation fallback (unchanged copy) applies only when the filter
+    // produced nothing usable. It runs before anything is written to stagedPath.
+    if (filtered) {
+      await writeFile(stagedPath, filtered, { flag: 'wx' })
+      mode = 'cupsfilter_pdf'
+    } else {
+      await copyExclusive()
     }
   } else {
-    await copyFile(sourcePdf, outputPath)
+    await copyExclusive()
   }
-  const info = await stat(outputPath)
-  return { spoolPath: outputPath, dpi, mode, pages, bytes: info.size }
+  const info = await lstat(stagedPath)
+  if (!info.isFile()) throw new Error('The staged print copy is not a regular file.')
+  return { spoolPath: stagedPath, dpi, mode, pages, bytes: info.size }
+}
+
+const OVERWRITE_REFUSAL = 'Refusing to overwrite an existing file. Choose a new PDF name; nothing was saved.'
+
+/** What the engine said about the staged bytes, reduced to the facts the result may claim. */
+interface StagedAssessment {
+  verification: VectorSpoolVerification
+  /** True only for a report that says every page keeps vector text or paths and none is a scanned image. */
+  allVector: boolean
+  rasterPages: number[]
+  vectorPageCount: number
+}
+
+function assessStagedVerification(report: unknown, stagedSha256: string, expectedPages: number): StagedAssessment {
+  if (typeof report !== 'object' || report === null) {
+    throw new Error('The saved copy could not be verified, so nothing was saved.')
+  }
+  const v = report as VectorSpoolVerification
+  if (typeof v.spool_sha256 !== 'string' || v.spool_sha256.toLowerCase() !== stagedSha256) {
+    throw new Error('The verification report does not match the bytes that were prepared, so nothing was saved.')
+  }
+  if (v.pageCount !== expectedPages) {
+    throw new Error('The prepared copy does not have the expected page count, so nothing was saved.')
+  }
+  const raster = Array.isArray(v.rasterWrappedPages) ? v.rasterWrappedPages : null
+  const vectorPages = Array.isArray(v.vectorPages) ? v.vectorPages : null
+  if (!raster || !vectorPages || typeof v.isVectorPreserved !== 'boolean') {
+    throw new Error('The verification report is incomplete, so nothing was saved.')
+  }
+  const rasterPages = raster.filter((p): p is number => typeof p === 'number')
+  return {
+    verification: v,
+    // The flag alone is not trusted: no scanned pages, and every page counted as vector.
+    allVector: v.isVectorPreserved === true && rasterPages.length === 0 && vectorPages.length === expectedPages,
+    rasterPages,
+    vectorPageCount: vectorPages.length
+  }
+}
+
+/** Plain language for what the verification found. Never claims more than the report says. */
+function describeCapture(
+  captured: VirtualSpoolCaptureResult,
+  assessed: StagedAssessment,
+  pages: number
+): string {
+  const how =
+    captured.mode === 'cupsfilter_pdf'
+      ? 'processed by the system PDF filter'
+      : 'an unchanged copy of the prepared PDF'
+  const dpiNote = `${captured.dpi} DPI was requested; the resolution of the saved file was not measured and no resampling was verified.`
+  if (assessed.allVector) {
+    return `Saved a PDF copy (${how}) with zero physical print jobs. Verification found vector text or paths on all ${pages} page(s) and no scanned-image pages. ${dpiNote}`
+  }
+  const parts: string[] = []
+  if (assessed.rasterPages.length) {
+    parts.push(`page(s) ${assessed.rasterPages.join(', ')} are scanned images`)
+  }
+  const other = pages - assessed.vectorPageCount - assessed.rasterPages.length
+  if (other > 0) parts.push(`${other} page(s) have no vector text or paths`)
+  const detail = parts.length ? parts.join('; ') : 'the check did not confirm vector content on every page'
+  return `Saved a PDF copy (${how}) with zero physical print jobs, but it is NOT verified as all vector: ${detail}. ${assessed.vectorPageCount} of ${pages} page(s) carry vector text or paths. ${dpiNote}`
+}
+
+/** True when the path is inside the spool folder, which is removed when the action ends. */
+async function isInsideFolder(file: string, folder: string): Promise<boolean> {
+  try {
+    const parent = await realpath(path.dirname(file))
+    const root = await realpath(folder)
+    const rel = path.relative(root, parent)
+    return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Generate in a private staging folder beside the destination, verify the
+ * actual staged bytes, then publish to a NEW name only. Nothing reaches the
+ * destination unless the digest and page count match the engine's report, and
+ * an existing file or link (including one that appears during verification) is
+ * never replaced. The staging folder is removed whatever happens. A refused
+ * publish is final: the unchanged-copy fallback applies only to generation.
+ */
+async function captureAndPublish(
+  runEngine: Dependencies['runEngine'],
+  entry: PendingSpool,
+  target: string,
+  dpi: number,
+  /** Set to the real result of removing the staging folder, on success and on every failure. */
+  state: { stageRemoved: boolean }
+): Promise<{ captured: VirtualSpoolCaptureResult; assessed: StagedAssessment }> {
+  // Early refusal for the common case; the exclusive link below is the real guard.
+  if ((await observeFolder(target)).kind !== 'absent') throw new Error(OVERWRITE_REFUSAL)
+  if (await isInsideFolder(target, entry.folder)) {
+    throw new Error('Choose a destination outside the temporary print folder; nothing was saved.')
+  }
+  const stage = createEditCopyStage(target)
+  state.stageRemoved = false
+  try {
+    const generated = await captureVectorPrintSpool(entry.pdf, stage.file, dpi, entry.pages)
+    const stagedSha256 = sha256FileSync(stage.file)
+    const check = await runEngine({ cmd: 'verify_vector_spool', path: stage.file })
+    if (!check.ok) throw new Error(check.error ?? 'Vector spool verification failed.')
+    const assessed = assessStagedVerification(check.result, stagedSha256, entry.pages)
+    // Re-hashes the staged bytes against the verified digest and links them into
+    // an absent final name in the same turn (EEXIST means something is there now).
+    try {
+      publishEditCopyStage(stage, target, stagedSha256, () => undefined)
+    } catch (err) {
+      if (/overwrite an existing/i.test((err as Error).message)) throw new Error(OVERWRITE_REFUSAL)
+      throw err
+    }
+    return { captured: { ...generated, spoolPath: target }, assessed }
+  } finally {
+    try {
+      state.stageRemoved = cleanupEditCopyStage(stage)
+    } catch {
+      state.stageRemoved = false
+    }
+  }
 }
 
 /**
@@ -228,8 +367,14 @@ export async function captureVectorPrintSpool(
  *      BEFORE any viewer handoff or virtual spool write.
  *   2. `print:execute` acts on the user's explicit choice:
  *        - `cancel`          -> deletes temp dir immediately; `outcome: 'cancelled'`
- *        - `virtual_capture` -> writes CUPS/vector PDF at 300/600 DPI, verifies it,
- *                               deletes temp dir; `outcome: 'virtual_captured'`
+ *        - `virtual_capture` -> generates a PDF in a private staging folder (the DPI is
+ *                               a request, not a measured resolution), verifies the staged
+ *                               bytes (digest and page count against the engine report),
+ *                               and only then links them into a NEW destination name. An
+ *                               existing file or link is never replaced. Deletes the temp
+ *                               dir; `outcome: 'virtual_captured'`, with `vectorMode` true
+ *                               only when the report says every page keeps vector content
+ *                               (mixed or scanned copies are saved and described as such).
  *        - `system_viewer` / `system_print`
  *                            -> refused in background/headless mode (no dialog, no app).
  *                               In interactive mode the exact spool is re-hashed and
@@ -380,7 +525,7 @@ export function registerPrintIpc({
         ...base,
         outcome: 'cancelled',
         viewerHandoff: false,
-        vectorMode: true,
+        vectorMode: false,
         cleanedUp,
         reason: 'Print cancelled before any viewer handoff or spool file was written.'
       }
@@ -402,7 +547,7 @@ export function registerPrintIpc({
             ...base,
             outcome: 'cancelled',
             viewerHandoff: false,
-            vectorMode: true,
+            vectorMode: false,
             cleanedUp,
             reason: 'Virtual spool save cancelled.'
           }
@@ -419,7 +564,7 @@ export function registerPrintIpc({
             ...base,
             outcome: 'failed',
             viewerHandoff: false,
-            vectorMode: true,
+            vectorMode: false,
             cleanedUp,
             reason: 'No save dialog is available to choose a virtual spool destination.'
           }
@@ -435,7 +580,7 @@ export function registerPrintIpc({
             ...base,
             outcome: 'cancelled',
             viewerHandoff: false,
-            vectorMode: true,
+            vectorMode: false,
             cleanedUp,
             reason: 'Virtual spool save cancelled.'
           }
@@ -444,34 +589,36 @@ export function registerPrintIpc({
       }
 
       let captureResult: PrintExecuteResult
+      // No staging folder exists until captureAndPublish makes one.
+      const stageState = { stageRemoved: true }
       try {
-        const captured = await captureVectorPrintSpool(entry.pdf, target, dpi, entry.pages)
-        const spoolCheck = await runEngine({ cmd: 'verify_vector_spool', path: captured.spoolPath })
-        if (!spoolCheck.ok) {
-          throw new Error(spoolCheck.error ?? 'Vector spool verification failed.')
-        }
+        const { captured, assessed } = await captureAndPublish(runEngine, entry, target, dpi, stageState)
         captureResult = {
           ...base,
           outcome: 'virtual_captured',
           viewerHandoff: false,
-          vectorMode: true,
+          // True only when the engine report says every page keeps vector content.
+          vectorMode: assessed.allVector,
           virtualCapture: captured,
-          spoolVerification: spoolCheck.result as VectorSpoolVerification,
+          spoolVerification: assessed.verification,
           cleanedUp: false,
-          reason: `Captured ${dpi} DPI vector spool (${captured.mode}) with zero physical print jobs.`
+          reason: describeCapture(captured, assessed, entry.pages)
         }
       } catch (err) {
+        // Publication is the last step, so any error here means no output was saved.
+        const why = (err as Error).message.trim()
         captureResult = {
           ...base,
           outcome: 'failed',
           viewerHandoff: false,
-          vectorMode: true,
+          vectorMode: false,
           cleanedUp: false,
-          reason: (err as Error).message
+          reason: /nothing was saved/i.test(why) ? why : `${why}${/[.!?]$/.test(why) ? '' : '.'} Nothing was saved.`
         }
       }
-      // cleanedUp reports the real removal, never an assumption.
-      return { ...captureResult, cleanedUp: await disposeSpool(spoolId) }
+      // cleanedUp reports the real removals (spool folder and staging folder), never an assumption.
+      const spoolRemoved = await disposeSpool(spoolId)
+      return { ...captureResult, cleanedUp: spoolRemoved && stageState.stageRemoved }
     }
 
     // action === 'system_viewer' | 'system_print' -> hand the exact verified spool PDF to the OS print dialog.

@@ -94,7 +94,8 @@ export function PrintPreflightWorkspace({
         <div className="preflight-body" tabIndex={0} aria-label="Page-level preflight details">
           <div className="preflight-fact">
             Review this report before confirming. LedgerPDF does not silently submit a print job:
-            you may cancel, save a virtual vector PDF spool (300 or 600 DPI) preserving vector text and paths,
+            you may cancel, save a verified PDF copy to a new file name (300 or 600 DPI is a request, not a
+            measured resolution; a copy with scanned pages is saved but is not described as all vector),
             or open the system print dialog (macOS and Windows). The app sends the verified PDF unchanged to
             Chromium's built-in PDF viewer, which opens that dialog. What the operating system and printer
             driver receive, and whether the device output stays vector, depends on the system and the printer.
@@ -127,8 +128,9 @@ export function PrintPreflightWorkspace({
               {result.reason && <p>{result.reason}</p>}
               {result.virtualCapture && (
                 <p>
-                  Spool: <code>{result.virtualCapture.spoolPath}</code> ({result.virtualCapture.dpi} DPI,{' '}
-                  {result.virtualCapture.mode}, {result.virtualCapture.bytes} bytes)
+                  Saved copy: <code>{result.virtualCapture.spoolPath}</code> ({result.virtualCapture.dpi} DPI
+                  requested, not measured, {result.virtualCapture.mode}, {result.virtualCapture.bytes} bytes,{' '}
+                  {result.vectorMode ? 'verified all vector' : 'not verified as all vector'})
                 </p>
               )}
             </section>

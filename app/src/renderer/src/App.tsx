@@ -3933,13 +3933,16 @@ export default function App(): React.JSX.Element {
       if (action === 'cancel') {
         setPrintPreflight(null)
         setPrintPreflightResult(null)
-        setStatus('Print cancelled before opening the print dialog or writing a virtual vector spool file.')
+        setStatus('Print cancelled before opening the print dialog or saving a PDF copy.')
         return
       }
       setPrintPreflightResult(res)
       if (res.outcome === 'virtual_captured' && res.virtualCapture) {
+        // The DPI is only what was requested, never a measured resolution. Say vector only when verified.
         setStatus(
-          `Saved ${res.virtualCapture.dpi} DPI virtual vector PDF spool (${res.virtualCapture.mode}) to ${res.virtualCapture.spoolPath}. No physical print job was submitted.`
+          res.vectorMode
+            ? `Saved a PDF copy verified as all vector (${res.virtualCapture.dpi} DPI requested, not measured) to ${res.virtualCapture.spoolPath}. No physical print job was submitted.`
+            : `${res.reason ?? `Saved a PDF copy that is not verified as all vector (${res.virtualCapture.dpi} DPI requested, not measured).`} Saved to ${res.virtualCapture.spoolPath}.`
         )
       } else if (res.outcome === 'printed') {
         setStatus(
