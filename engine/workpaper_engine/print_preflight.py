@@ -46,6 +46,7 @@ MAX_CLASSIFY_PAGES = 500
 MAX_FORM_DEPTH = 8
 MAX_PAGE_OBJECTS = 20_000
 MAX_TOTAL_OBJECTS = 200_000
+MAX_PAGE_ANNOTATIONS = 5_000
 MAX_PAGE_PIXELS = 1_100_000
 MAX_TOTAL_RENDER_PIXELS = 600_000_000
 MAX_CLASSIFY_SECONDS = 120.0
@@ -69,8 +70,10 @@ CLASSIFICATION_LIMITATIONS = [
     "images switched off. Vector art too thin or too faint to change that render is reported as unknown.",
     "Vector paint that matches the paper color is not counted as vector. An image that paints only the "
     "paper color is still reported as an image.",
-    "Annotations and form-field appearances are not classified. A page whose only visible content is an "
-    "annotation is reported as unknown.",
+    "Annotations and form-field appearances are not classified, and the renders above leave them out. A page "
+    "with a printable annotation or form field that could paint (it prints, is not hidden, and is not a link "
+    "without a visible border) is reported as unknown with the reason, never as vector, scanned or hybrid. "
+    "Hidden annotations, annotations without the Print flag, popups and ordinary invisible links are ignored.",
     "Image resolution and the resolution of any output device are not measured.",
     "A page beyond the page, object, nesting, pixel or time limits is reported as unknown.",
 ]
@@ -604,6 +607,102 @@ def _collect_candidates(raw_page: Any, budget: _Budget) -> tuple[list[Any], list
     return vector, images
 
 
+# Annotation flag bits (ISO 32000-1, table 165).
+_FLAG_INVISIBLE = 1
+_FLAG_HIDDEN = 2
+_FLAG_PRINT = 4
+# Subtypes the Invisible flag does not apply to. The flag only hides annotations of a
+# type the viewer does not know, and PDFium and Poppler both paint a known type
+# (a Stamp, say) whatever its Invisible bit says, so only unknown types are skipped by it.
+_STANDARD_ANNOTATION_TYPES = frozenset({
+    "Text", "Link", "FreeText", "Line", "Square", "Circle", "Polygon", "PolyLine", "Highlight",
+    "Underline", "Squiggly", "StrikeOut", "Stamp", "Caret", "Ink", "Popup", "FileAttachment",
+    "Sound", "Movie", "Widget", "Screen", "PrinterMark", "TrapNet", "Watermark", "3D", "Redact",
+    "RichMedia",
+})
+
+
+def _is_null(value: Any) -> bool:
+    if value is None:
+        return True
+    object_type = getattr(pikepdf, "ObjectType", None)
+    return object_type is not None and getattr(value, "_type_code", None) == object_type.null
+
+
+def _link_border_may_paint(annot: Any) -> bool:
+    """A link paints only through an appearance stream or a border with a width above zero."""
+    if "/AP" in annot:
+        return True
+    width: Any = 1  # the default border is one point wide
+    border_style = annot.get("/BS")
+    if isinstance(border_style, Dictionary) and "/W" in border_style:
+        width = border_style["/W"]
+    else:
+        border = annot.get("/Border")
+        if isinstance(border, Array) and len(border) >= 3:
+            width = border[2]
+    if isinstance(width, bool):
+        return True
+    try:
+        value = float(width)
+    except (TypeError, ValueError, ArithmeticError):
+        return True
+    return not math.isfinite(value) or value > 0
+
+
+def _printable_annotation_reason(page_obj: Any) -> str | None:
+    """Why the page has a printable annotation whose paint cannot be classified, or None.
+
+    The renders in `_classify_page` leave annotations out, and an annotation or
+    form-field appearance cannot be switched off like a page object, so a printable
+    one can cover vector content, add an image, or add its own vector art without
+    the check seeing it. Annotations that cannot print are skipped: hidden ones,
+    ones without the Print flag, popups, links without an appearance or a border,
+    and Invisible ones of an unknown type. Everything else is treated as able to
+    paint, even when a viewer would draw nothing (viewers disagree about form
+    painting, so that is never read as an absent appearance). Nothing here runs a
+    script or changes the file. Anything unreadable raises _Incomplete.
+    """
+    annots = page_obj.get("/Annots")
+    if _is_null(annots):
+        return None
+    if not isinstance(annots, Array):
+        raise _Incomplete("The page's annotation list could not be read, so printable annotations could not be ruled out.")
+    if len(annots) > MAX_PAGE_ANNOTATIONS:
+        raise _Incomplete("The page has too many annotations to check.")
+    kinds: set[str] = set()
+    count = 0
+    for annot in annots:
+        if _is_null(annot):
+            continue
+        if not isinstance(annot, Dictionary):
+            raise _Incomplete("An annotation could not be read, so printable annotations could not be ruled out.")
+        flags = annot.get("/F", 0)
+        if _is_null(flags):
+            flags = 0
+        if type(flags) is not int or flags < 0:
+            raise _Incomplete("An annotation's flags could not be read, so printable annotations could not be ruled out.")
+        if flags & _FLAG_HIDDEN or not flags & _FLAG_PRINT:
+            continue
+        subtype = annot.get("/Subtype")
+        name = str(subtype).lstrip("/") if isinstance(subtype, Name) else ""
+        standard = name in _STANDARD_ANNOTATION_TYPES
+        if name == "Popup":
+            continue
+        if flags & _FLAG_INVISIBLE and not standard:
+            continue
+        if name == "Link" and not _link_border_may_paint(annot):
+            continue
+        count += 1
+        kinds.add(name if standard else "unrecognized type")
+    if not count:
+        return None
+    return (
+        f"The page has {count} printable annotation or form field(s) ({', '.join(sorted(kinds))}) whose appearance "
+        "can change what prints and cannot be separated into vector or image content, so no vector claim is made."
+    )
+
+
 def _render_rgb(page: Any, scale: float, pixels: int, budget: _Budget, background: tuple[int, int, int, int]) -> Any:
     budget.spend_pixels(pixels)
     bitmap = page.render(scale=scale, may_draw_forms=False, draw_annots=False, fill_color=background)
@@ -742,6 +841,10 @@ def classify_pages(data: bytes, page_count: int) -> list[dict[str, Any]]:
     - hybrid: both
     - unknown: neither confirmed (blank, hidden, covered, transparent), or the
       analysis could not be completed within its limits (`analysisComplete` false)
+    A page with a printable annotation or form field that could paint is always
+    unknown (`analysisComplete` false, with the reason): the renders leave
+    annotations out, so a printable appearance could cover the vector content
+    they confirm or add content of its own. See `_printable_annotation_reason`.
     Embedded scripts are never run: no form environment is created.
     """
     results: list[dict[str, Any]] = []
@@ -757,6 +860,25 @@ def classify_pages(data: bytes, page_count: int) -> list[dict[str, Any]]:
     except Exception:
         fill("The page content could not be opened for checking.", 1)
         return results
+    # A second, read-only structural view of the same bytes, used only to read page
+    # annotations. It is never saved and runs nothing.
+    annot_pdf = None
+    try:
+        annot_pdf = pikepdf.open(BytesIO(bytes(data)), attempt_recovery=False)
+        if len(annot_pdf.pages) != page_count:
+            raise ValueError("page count mismatch")
+    except Exception:
+        if annot_pdf is not None:
+            try:
+                annot_pdf.close()
+            except Exception:
+                pass
+        try:
+            doc.close()
+        except Exception:
+            pass
+        fill("The page annotations could not be read for checking, so printable annotations could not be ruled out.", 1)
+        return results
     try:
         if len(doc) != page_count:
             results.clear()
@@ -771,6 +893,10 @@ def classify_pages(data: bytes, page_count: int) -> list[dict[str, Any]]:
                 continue
             page = None
             try:
+                annotation_reason = _printable_annotation_reason(annot_pdf.pages[index].obj)
+                if annotation_reason is not None:
+                    results.append({"pageNumber": number, **_unknown_page(annotation_reason)})
+                    continue
                 page = doc[index]
                 results.append({"pageNumber": number, **_classify_page(page, budget)})
             except _Incomplete as exc:
@@ -785,6 +911,10 @@ def classify_pages(data: bytes, page_count: int) -> list[dict[str, Any]]:
                         pass
     finally:
         try:
+            annot_pdf.close()
+        except Exception:
+            pass
+        try:
             doc.close()
         except Exception:
             pass
@@ -797,7 +927,9 @@ def verify_vector_spool(command: dict[str, Any]) -> dict[str, Any]:
     `vectorPages` lists pages with visible vector content and no visible image,
     `rasterWrappedPages` pages that show an image and no vector content,
     `hybridPages` pages with both, and `unknownPages` pages where neither was
-    confirmed (blank, hidden or unverifiable content). `isVectorPreserved` is
+    confirmed (blank, hidden or unverifiable content, including a page with a
+    printable annotation or form field that could paint; the page's
+    `contentClassReason` says which). `isVectorPreserved` is
     true only when every page is in `vectorPages`. This does not measure image
     resolution or what a printer driver does with the file.
     """

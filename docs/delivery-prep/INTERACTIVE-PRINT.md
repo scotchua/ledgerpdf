@@ -85,6 +85,19 @@ The adapter's private copy folder (`ledgerpdf-print-view-*`, a read-only `0400` 
   - Both the spool folder (`print.ts`) and the adapter copy record the identity (device and inode) of the folder, and for the copy the file, as created. Removal runs only while the path is still that exact real directory (and file). The adapter never removes recursively and never removes anything beside its copy file and the empty folder.
   - A changed identity (a folder, symlink or file that replaced ours, ours moved aside) or an identity that cannot be read is left untouched and is reported as NOT removed (`cleanedUp: false`, `privateCopyRemoved: false`, still pending). Success is claimed only when the path is confirmed absent.
 
+## Printable annotations (PRINT-AP-1, fixed)
+
+`verify_vector_spool` renders each page with annotation drawing off, so a printable stamp or form-field appearance that covers vector ink was invisible to it: a page whose only visible vector content sat behind an opaque printable Stamp was reported as vector. The export with `flatten: true` still leaves such source annotations in the file, so a real binder could hit this.
+
+- Rule. A page with a printable annotation or form field that could paint is classified `unknown` with an explicit reason in `pageClassifications[].reason` (and `pages[].contentClassReason`), `vectorPainted` and `imagePainted` are `null`, and `analysisComplete` is false. It is never vector, never scanned and never hybrid, because the appearance cannot be separated into vector and image content.
+- What counts as printable and able to paint: the Print flag is set, the Hidden flag is not, and the subtype is not a Popup. A Link counts only with an appearance stream or a border wider than zero. The Invisible flag hides only a subtype the viewer does not know (per ISO 32000, table 165). PDFium and Poppler both paint a known type such as a Stamp whatever its Invisible bit says, so such a Stamp still counts.
+- Widgets. A printable widget counts whether or not it has an appearance stream. Viewers disagree about form painting, so that disagreement is never read as an absent appearance.
+- Ignored: annotations without the Print flag, Hidden ones, Popups and ordinary navigation links with a zero-width border and no appearance. Pages without printable annotations classify exactly as before.
+- Fail closed: an unreadable annotation list, entry or flag value, more than 5,000 annotations on a page, or a second structural read that cannot be opened or has a different page count makes the page (or document) unknown with its own reason.
+- Read-only and bounded. The check reads annotation dictionaries with pikepdf from an in-memory copy. It runs no script, creates no form environment and changes nothing.
+- Both desktop paths. Virtual capture and interactive system print read the same report, and both already treat `unknownPages` as not vector (`vectorMode: false`, no vector sentence). No change was needed in `print.ts`. The wording they show ("blank, hidden or unverifiable") covers this case; the specific reason stays in the engine report.
+- Tests: `engine/tests/test_print_preflight.py` (covered and partially covered stamps, printable widget with scripts, flag matrix, links, mixed pages, fail-closed cases, no mutation). No printer, window or UI.
+
 ## Quit cleanup (PRINT-QUIT)
 
 `print.ts` registers no quit hook. A `before-quit` fire-and-forget cleanup cannot be awaited, so the process could exit with `print-vector.pdf` still on disk, and it also ran on a quit the person later cancelled. Print cleanup now rides the one bounded `will-quit` wait in `app/src/main/quit-cleanup.ts`, which `index.ts` registers once with `registerQuitCleanup(app, ...)`.

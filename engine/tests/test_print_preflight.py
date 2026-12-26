@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
 import shutil
 import subprocess
@@ -442,6 +443,274 @@ def test_classification_fails_closed_when_incomplete(tmp_path: Path, monkeypatch
     assert report["classificationComplete"] is False
     assert report["unknownPages"] == [1, 2]
     assert report["vectorPages"] == []
+
+
+# ---------------------------------------------------------------------------
+# PRINT-AP-1: printable annotation and form-field appearances. The page renders
+# in classify_pages leave annotations out, so a printable appearance can hide the
+# vector ink the renders confirm. Such a page is unknown, never vector.
+
+# The black square in PATH spans 100..300 on both axes. Each stamp is 300 x 300 and opaque red.
+COVERING_RECT = (50, 50, 350, 350)
+PARTIAL_RECT = (200, 200, 500, 500)
+PRINT = 4
+
+
+def _stamp_appearance(pdf):
+    image = _image(pdf, None, (255, 0, 0))
+    form = pdf.make_stream(b"q 300 0 0 300 0 0 cm /Im1 Do Q\n")
+    form["/Type"] = Name.XObject
+    form["/Subtype"] = Name.Form
+    form["/BBox"] = Array([0, 0, 300, 300])
+    form["/Resources"] = Dictionary(XObject=Dictionary(Im1=image))
+    return form
+
+
+def _annot(subtype, flags=None, rect=COVERING_RECT, appearance=True, **extra):
+    def make(pdf):
+        annot = Dictionary(Type=Name("/Annot"), Subtype=Name(f"/{subtype}"), Rect=Array(list(rect)), **extra)
+        if flags is not None:
+            annot["/F"] = flags
+        if appearance:
+            annot["/AP"] = Dictionary(N=_stamp_appearance(pdf))
+        return annot
+    return make
+
+
+def _annotated(data: bytes, by_page: dict[int, list]) -> bytes:
+    with pikepdf.open(BytesIO(data)) as pdf:
+        fields = []
+        for index, makers in by_page.items():
+            annots = [pdf.make_indirect(make(pdf)) for make in makers]
+            fields.extend(a for a in annots if a.get("/Subtype") == Name("/Widget"))
+            pdf.pages[index].obj["/Annots"] = Array(annots)
+        if fields:
+            pdf.Root["/AcroForm"] = Dictionary(Fields=Array(fields))
+        out = BytesIO()
+        pdf.save(out)
+        return out.getvalue()
+
+
+def _page_with(tmp_path: Path, content: str, *annots, factories=None, name: str = "annotated.pdf") -> bytes:
+    data = _build(tmp_path / name, [_one(content, factories)])
+    return _annotated(data, {0: list(annots)}) if annots else data
+
+
+def _first(data: bytes) -> dict:
+    return classify_pages(data, 1)[0]
+
+
+def _render_bytes(data: bytes, annots: bool) -> bytes:
+    with pdfium.PdfDocument(data) as doc:
+        page = doc[0]
+        bitmap = page.render(scale=1, draw_annots=annots, may_draw_forms=False)
+        try:
+            return bitmap.to_pil().convert("RGB").tobytes()
+        finally:
+            bitmap.close()
+            page.close()
+
+
+def test_print_ap_1_fixture_hides_the_vector_ink_when_annotations_draw(tmp_path: Path):
+    covered = _page_with(tmp_path, PATH, _annot("Stamp", PRINT), name="covered.pdf")
+    stamp_only = _page_with(tmp_path, "", _annot("Stamp", PRINT), name="stamp_only.pdf")
+    # With annotations drawn the page looks the same with or without the rectangle behind the stamp.
+    assert _render_bytes(covered, True) == _render_bytes(stamp_only, True)
+    # With annotations off, which is how the check renders, the rectangle shows.
+    assert _render_bytes(covered, False) != _render_bytes(covered, True)
+
+
+def test_covered_printable_stamp_is_unknown_with_reason(tmp_path: Path):
+    assert _first(_page_with(tmp_path, PATH))["classification"] == "vector"
+    item = _first(_page_with(tmp_path, PATH, _annot("Stamp", PRINT)))
+    assert item["classification"] == "unknown"
+    assert item["vectorPainted"] is None and item["imagePainted"] is None
+    assert item["analysisComplete"] is False
+    assert "printable annotation" in item["reason"] and "Stamp" in item["reason"]
+    assert "no vector claim" in item["reason"]
+
+
+def test_partially_covered_printable_stamp_is_unknown_with_reason(tmp_path: Path):
+    item = _first(_page_with(tmp_path, PATH, _annot("Stamp", PRINT, rect=PARTIAL_RECT)))
+    assert item["classification"] == "unknown"
+    assert item["vectorPainted"] is None and item["analysisComplete"] is False
+    assert "Stamp" in item["reason"]
+
+
+def test_printable_stamp_on_hybrid_or_scanned_page_is_unknown_not_a_scan(tmp_path: Path):
+    for content in (IMAGE + "1 0 0 rg 100 100 200 200 re f\n", FULL_IMAGE):
+        item = _first(_page_with(tmp_path, content, _annot("Stamp", PRINT), factories=IM))
+        assert item["classification"] == "unknown", content
+        assert item["imagePainted"] is None and item["vectorPainted"] is None
+
+
+def _script():
+    return Dictionary(S=Name("/JavaScript"), JS=pikepdf.String("app.alert('never runs')"))
+
+
+def test_printable_widget_is_unknown_even_with_a_script_attached(tmp_path: Path):
+    widget = _annot("Widget", PRINT, FT=Name("/Btn"), Ff=65536, T=pikepdf.String("b1"), AA=Dictionary(E=_script()), A=_script())
+    data = _page_with(tmp_path, PATH, widget)
+    item = _first(data)
+    assert item["classification"] == "unknown" and item["analysisComplete"] is False
+    assert "Widget" in item["reason"]
+    # A printable widget with no appearance stream is not assumed to paint nothing either.
+    bare = _page_with(tmp_path, PATH, _annot("Widget", PRINT, appearance=False, FT=Name("/Tx")), name="bare.pdf")
+    assert _first(bare)["classification"] == "unknown"
+
+
+NOT_PRINTED_VECTOR = [
+    ("Stamp", None),
+    ("Stamp", 0),
+    ("Stamp", 1),  # Invisible alone does not print either: no Print flag
+    ("Stamp", 2),
+    ("Stamp", 2 | PRINT),  # Hidden wins over Print
+    ("Stamp", 1 | 2 | PRINT),
+    ("Stamp", 32),
+    ("Widget", None),
+    ("Widget", 0),
+    ("Widget", 2 | PRINT),
+    ("Text", None),
+    ("Popup", PRINT),
+    ("UnknownKind", 1 | PRINT),  # Invisible hides a type the viewer does not know
+]
+PRINTED_UNKNOWN = [
+    ("Stamp", PRINT),
+    ("Stamp", PRINT | 32),  # NoView hides it on screen only; it still prints
+    ("Stamp", 1 | PRINT),  # Invisible does not hide a standard type that viewers draw
+    ("Widget", PRINT),
+    ("Widget", PRINT | 32),
+    ("Text", PRINT),
+    ("FreeText", PRINT),
+    ("Square", PRINT),
+    ("UnknownKind", PRINT),
+]
+
+
+@pytest.mark.parametrize(("subtype", "flags"), NOT_PRINTED_VECTOR)
+def test_annotation_that_cannot_print_keeps_the_page_vector(tmp_path: Path, subtype, flags):
+    item = _first(_page_with(tmp_path, PATH, _annot(subtype, flags)))
+    assert item["classification"] == "vector", item
+    assert item["analysisComplete"] is True and item["vectorPainted"] is True
+
+
+@pytest.mark.parametrize(("subtype", "flags"), PRINTED_UNKNOWN)
+def test_annotation_that_prints_makes_the_page_unknown(tmp_path: Path, subtype, flags):
+    item = _first(_page_with(tmp_path, PATH, _annot(subtype, flags)))
+    assert item["classification"] == "unknown", item
+    assert item["analysisComplete"] is False and item["vectorPainted"] is None
+    assert "printable annotation" in item["reason"]
+
+
+def test_ordinary_invisible_links_and_nonprinting_controls_stay_vector(tmp_path: Path):
+    def uri():
+        return Dictionary(S=Name("/URI"), URI=pikepdf.String("https://example.com/"))
+
+    goto = Dictionary(S=Name("/GoTo"), D=Array([0, Name("/Fit")]))
+    controls = [
+        _annot("Link", None, rect=(72, 700, 200, 720), appearance=False, Border=Array([0, 0, 0]), A=uri()),
+        _annot("Link", PRINT, rect=(72, 680, 200, 700), appearance=False, Border=Array([0, 0, 0]), A=goto),
+        _annot("Link", PRINT, rect=(72, 660, 200, 680), appearance=False, BS=Dictionary(W=0), A=uri()),
+        _annot("Link", 0, rect=(72, 640, 200, 660), appearance=False, A=uri()),
+        _annot("Widget", None, rect=(300, 700, 400, 720), FT=Name("/Btn")),
+        _annot("Widget", 2 | PRINT, rect=(300, 680, 400, 700), FT=Name("/Tx")),
+        _annot("Text", None, rect=(300, 660, 320, 680)),
+        _annot("Popup", PRINT, rect=(300, 640, 400, 660), appearance=False),
+    ]
+    item = _first(_page_with(tmp_path, PATH + TEXT, *controls))
+    assert item["classification"] == "vector"
+    assert item["analysisComplete"] is True
+
+
+def test_printable_link_with_a_visible_border_is_unknown(tmp_path: Path):
+    for extra in ({}, {"Border": Array([0, 0, 2])}, {"BS": Dictionary(W=1)}, {"Border": Array([0, 0, Name("/Bad")])}):
+        link = _annot("Link", PRINT, rect=(72, 700, 200, 720), appearance=False, **extra)
+        item = _first(_page_with(tmp_path, PATH, link))
+        assert item["classification"] == "unknown", extra
+        assert "Link" in item["reason"]
+
+
+def test_annotation_on_one_page_does_not_change_other_pages(tmp_path: Path):
+    data = _build(tmp_path / "mixed.pdf", [_one(PATH), _one(PATH + TEXT), _one(PATH), _one(FULL_IMAGE, IM)])
+    data = _annotated(data, {
+        1: [_annot("Stamp", PRINT)],
+        2: [_annot("Stamp", 2 | PRINT), _annot("Link", None, appearance=False)],
+    })
+    path = tmp_path / "spool.pdf"
+    path.write_bytes(data)
+    report = verify_vector_spool({"path": str(path)})
+    assert report["vectorPages"] == [1, 3]
+    assert report["unknownPages"] == [2]
+    assert report["rasterWrappedPages"] == [4]
+    assert report["isVectorPreserved"] is False
+    assert report["classificationComplete"] is False
+    assert [p["contentClass"] for p in report["pages"]] == ["vector", "unknown", "vector", "raster"]
+    assert "printable annotation" in report["pages"][1]["contentClassReason"]
+    notes = " ".join(report["limitations"])
+    assert "printable annotation" in notes
+
+
+def test_verify_vector_spool_reports_covered_stamp_as_not_vector(tmp_path: Path):
+    for name, rect in (("covered", COVERING_RECT), ("partial", PARTIAL_RECT)):
+        path = tmp_path / f"{name}.pdf"
+        path.write_bytes(_page_with(tmp_path, PATH, _annot("Stamp", PRINT, rect=rect), name=f"src_{name}.pdf"))
+        report = verify_vector_spool({"path": str(path)})
+        assert report["isVectorPreserved"] is False, name
+        assert report["vectorPages"] == [] and report["hybridPages"] == [], name
+        assert report["rasterWrappedPages"] == [] and report["unknownPages"] == [1], name
+        assert report["classificationComplete"] is False, name
+
+
+def test_unreadable_annotations_fail_closed(tmp_path: Path, monkeypatch):
+    base = _build(tmp_path / "base.pdf", [_one(PATH)])
+
+    def with_annots(value) -> bytes:
+        with pikepdf.open(BytesIO(base)) as pdf:
+            pdf.pages[0].obj["/Annots"] = value
+            out = BytesIO()
+            pdf.save(out)
+            return out.getvalue()
+
+    for label, value in (
+        ("annots is not an array", Dictionary(A=1)),
+        ("entry is not a dictionary", Array([5])),
+    ):
+        item = _first(with_annots(value))
+        assert item["classification"] == "unknown" and item["analysisComplete"] is False, label
+
+    for flags in (pikepdf.String("4"), -4, 4.5, True):
+        item = _first(_page_with(tmp_path, PATH, _annot("Stamp", flags), name="badflags.pdf"))
+        assert item["classification"] == "unknown" and item["analysisComplete"] is False, flags
+
+    two_hidden = _page_with(tmp_path, PATH, _annot("Stamp", 2), _annot("Stamp", 2), name="two.pdf")
+    assert _first(two_hidden)["classification"] == "vector"
+    with monkeypatch.context() as limit:
+        limit.setattr(pf, "MAX_PAGE_ANNOTATIONS", 1)
+        item = _first(two_hidden)
+        assert item["classification"] == "unknown" and item["analysisComplete"] is False
+
+
+def test_annotation_checks_do_not_change_the_file_or_bytes(tmp_path: Path):
+    data = _page_with(
+        tmp_path, PATH,
+        _annot("Stamp", PRINT),
+        _annot("Widget", PRINT, FT=Name("/Btn"), AA=Dictionary(E=_script())),
+        _annot("Link", None, appearance=False, A=_script()),
+    )
+    path = tmp_path / "source.pdf"
+    path.write_bytes(data)
+    stat_before = path.stat()
+    digest = sha256(data).hexdigest()
+    snapshot = bytes(data)
+    first = verify_vector_spool({"path": str(path)})
+    second = verify_vector_spool({"path": str(path)})
+    assert first == second
+    assert first["unknownPages"] == [1] and first["spool_sha256"] == digest
+    assert data == snapshot and path.read_bytes() == snapshot
+    stat_after = path.stat()
+    assert (stat_after.st_size, stat_after.st_mtime_ns) == (stat_before.st_size, stat_before.st_mtime_ns)
+    with pikepdf.open(BytesIO(data)) as pdf:
+        assert len(pdf.pages[0].obj["/Annots"]) == 3
 
 
 @pytest.mark.skipif(
