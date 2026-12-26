@@ -416,6 +416,14 @@ def _encode_charstring_number(value: float) -> bytes:
     return b"\xff" + struct.pack(">i", fixed)
 
 
+class AccentedGlyph(ValueError):
+    """endchar with four operands: a letter and an accent, each by its StandardEncoding code."""
+
+    def __init__(self, base: int, accent: int) -> None:
+        super().__init__("Accents built from two glyphs are not supported")
+        self.parts = (base, accent)
+
+
 class _Type2Run:
     """Executes one Type 2 charstring, collecting its outline and an expanded copy."""
 
@@ -536,7 +544,8 @@ class _Type2Run:
             elif b0 == 11:
                 return
             elif b0 == 14:
-                # endchar with four operands builds an accented glyph from two others by name.
+                if len(self.stack) in (4, 5) and not self.out:
+                    raise AccentedGlyph(int(self.stack[-2]), int(self.stack[-1]))
                 self._take_width(0)
                 self._emit(b"\x0e")
                 self.ended = True

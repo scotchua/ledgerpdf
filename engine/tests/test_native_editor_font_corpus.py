@@ -576,7 +576,7 @@ def test_a_mac_table_does_not_stand_in_for_the_unicode_table(tmp_path: Path, mon
     "charstring",
     [
         lambda data: data[:-1] + b"\x0c\x00" + data[-1:],
-        lambda _data: b"\x8b\x8b" + b"\x1c\x00\x61" + b"\x1c\x00\xc1" + b"\x0e",
+        lambda _data: b"\x8b\x8b" + b"\x1c\x00\x61" + b"\x1c\x00\x6f" + b"\x0e",
     ],
     ids=["old-hint", "two-glyph-accent"],
 )
@@ -589,6 +589,56 @@ def test_a_glyph_that_cannot_be_compared_can_still_be_reused(
     out, result = _edit(pdf, tmp_path, SHUFFLED)
     assert {plan["tier"] for plan in result["fontPlans"].values()} == {"exact-preservation"}
     assert _read_back(out, tmp_path) == [SHUFFLED] * 2
+
+
+@needs_cff
+@pytest.mark.parametrize(
+    "charstring",
+    [b"", b"\x1c\x00", b"\x8b\x0a\x0e", b"\x8b\x02\x0e", b"\x8b\x8b\x8b\x8c\x0e"],
+    ids=["empty", "cut short", "missing subroutine", "reserved operator", "accent without its parts"],
+)
+def test_a_damaged_glyph_is_asked_about(charstring: bytes, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The renderer leaves a gap there, so 725 would print as 25."""
+    _install(monkeypatch)
+    chars = "".join(sorted({*BEFORE, "7"}))
+    program = _name_keyed_cff(_cff_parts()[1], chars, change={"7": lambda _data: charstring})
+    pdf = _simple_pdf(
+        BEFORE, chars, name="AAAAAB+CorpusSerif", codec="cp1252", encoding="WinAnsiEncoding", subtype="/Type1",
+        key="/FontFile3", program=program, width_of=_cff_parts()[2], stream_type="/Type1C",
+    )
+    assert _asked(pdf, tmp_path, BEFORE.replace("1", "7"))[0]["characters"] == ["7"]
+
+
+@pytest.mark.parametrize(
+    "glyph",
+    [
+        struct.pack(">hhhhh", 3, 0, 0, 900, 900),
+        struct.pack(">hhhhh", 0, 0, 0, 0, 0),
+        struct.pack(">hhhhhHHbb", -1, 0, 0, 900, 900, 2, 60000, 0, 0),
+    ],
+    ids=["cut short", "no outline", "built from a missing glyph"],
+)
+def test_a_damaged_truetype_glyph_is_asked_about(
+    glyph: bytes, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install(monkeypatch)
+    face = get_bundled_font_face("Liberation Sans")
+    subset = TrueTypeFace(fonts.build_truetype_subset(face, {*BEFORE, "7"})[0])
+    tables = _tables(subset)
+    glyphs = [subset.glyph_bytes(gid) for gid in range(subset.num_glyphs)]
+    glyphs[subset.unicode_cmap()[ord("7")]] = glyph
+    glyphs = [data + b"\0" * (-len(data) % 4) for data in glyphs]
+    head = bytearray(tables[b"head"])
+    struct.pack_into(">h", head, 50, 1)
+    tables |= {
+        b"glyf": b"".join(glyphs), b"head": bytes(head),
+        b"loca": struct.pack(f">{len(glyphs) + 1}I", *(sum(map(len, glyphs[:i])) for i in range(len(glyphs) + 1))),
+    }
+    pdf = _simple_pdf(
+        BEFORE, "".join(sorted({*BEFORE, "7"})), name="AAAAAB+ClientSans", codec="cp1252", encoding="WinAnsiEncoding",
+        subtype="/TrueType", key="/FontFile2", program=_sfnt(b"\0\1\0\0", tables), width_of=_truetype_width(face),
+    )
+    assert _asked(pdf, tmp_path, BEFORE.replace("1", "7"))[0]["characters"] == ["7"]
 
 
 def test_a_glyph_the_fonts_own_table_leaves_out_must_match_too(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

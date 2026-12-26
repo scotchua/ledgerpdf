@@ -20,7 +20,7 @@ import zlib
 import pikepdf
 from pikepdf import Array, Dictionary, Name, Stream, String
 
-from .cff_fonts import CffFont, build_cid_subset, same_glyph
+from .cff_fonts import AccentedGlyph, CffFont, build_cid_subset, same_glyph
 from .content_parser import _build_simple_encoding, inspect_font_resource
 from .models import FontInfo, NativeEditRefusal
 
@@ -1501,8 +1501,25 @@ class _EmbeddedProgram:
 
     def has_ink(self, gid: int) -> bool:
         if self.cff is not None:
-            return bool(self.cff.glyph(gid).outline)
-        return bool(self.face is not None and self.face.glyph_bytes(gid))
+            try:
+                return bool(self.cff.glyph(gid).outline)
+            except AccentedGlyph as accented:
+                # It can't be compared or copied, but it is drawn when both of its parts are.
+                from reportlab.pdfbase import _fontdata
+
+                names = [_fontdata.StandardEncoding[c] if 0 <= c <= 255 else None for c in accented.parts]
+                gids = [self.cff.gid_for_name(str(name)) for name in names]
+                return all(part and self.cff.glyph(part).outline for part in gids)
+        return self.face is not None and self._truetype_ink(self.face, gid, 0)
+
+    def _truetype_ink(self, face: TrueTypeFace, gid: int, depth: int) -> bool:
+        if depth > 5:
+            return False
+        if face.is_composite(gid):
+            parts = face.composite_components(gid)
+            return bool(parts) and all(self._truetype_ink(face, part, depth + 1) for part in parts)
+        data = face.glyph_bytes(gid)
+        return bool(data) and bool(_simple_outline(data)[0])
 
     def draws(self, code: int, ch: str) -> bool:
         """True only when the font is known to draw this character for this code."""
@@ -1512,9 +1529,8 @@ class _EmbeddedProgram:
         try:
             return ch.isspace() or self.has_ink(gid)
         except (ValueError, IndexError, struct.error):
-            # A CFF glyph this reader can't run, such as an accent built from two others, is still
-            # there to reuse. It just can't be compared or copied.
-            return self.cff is not None
+            # A damaged glyph may leave a gap on the page.
+            return False
 
 
 _LIGATURES = {"ff": "\ufb00", "fi": "\ufb01", "fl": "\ufb02", "ffi": "\ufb03", "ffl": "\ufb04"}
