@@ -36,6 +36,7 @@ MAX_COLLECTION_FACES = 64
 MAX_TABLES = 64
 MAX_GLYPHS = 65_535
 MAX_CMAP_TABLES = 32
+MAX_CMAP_CODES = 0x110000  # across all of a font's character tables
 MAX_NAME_RECORDS = 1024
 MAX_COMPOSITE_DEPTH = 16
 
@@ -336,6 +337,9 @@ class TrueTypeFace:
                 raise ValueError(f"Missing required sfnt table {req.decode('latin-1')}")
         self.content = content
         self.tables = tables
+        self._cmap_codes = 0
+        self._cmap_subtables: dict[tuple[int, bool], dict[int, int]] = {}
+        self._viewer_cmaps: tuple[dict[int, int], dict[int, int], dict[int, int]] | None = None
 
         head_off, head_len = tables[b"head"]
         if head_len < 54:
@@ -551,9 +555,14 @@ class TrueTypeFace:
 
         subtables.sort(key=priority)
         merged: dict[int, int] = {}
+        done: set[tuple[int, bool]] = set()
         for pid, eid, sub_off in subtables:
+            is_mac = pid == 1 and eid == 0
+            if (sub_off, is_mac) in done:
+                continue
+            done.add((sub_off, is_mac))
             fmt = struct.unpack_from(">H", cmap, sub_off)[0]
-            parsed = self._parse_cmap_subtable(cmap, sub_off, fmt, is_mac=(pid == 1 and eid == 0))
+            parsed = self._cmap_subtable(cmap, sub_off, is_mac=is_mac)
             if parsed:
                 for cp, gid in parsed.items():
                     merged.setdefault(cp, gid)
@@ -568,6 +577,11 @@ class TrueTypeFace:
 
         A PDF viewer picks one of these tables for a simple font. Mixing them finds glyphs it won't draw.
         """
+        if self._viewer_cmaps is None:
+            self._viewer_cmaps = self._read_viewer_cmaps()
+        return self._viewer_cmaps
+
+    def _read_viewer_cmaps(self) -> tuple[dict[int, int], dict[int, int], dict[int, int]]:
         cmap = self.table_bytes(b"cmap")
         if not cmap or len(cmap) < 4:
             return {}, {}, {}
@@ -577,22 +591,35 @@ class TrueTypeFace:
         by_char: dict[int, int] = {}
         mac: dict[int, int] = {}
         symbol: dict[int, int] = {}
+        done: set[tuple[int, int]] = set()
         for i in range(num_sub):
             pid, eid, sub_off = struct.unpack_from(">HHI", cmap, 4 + 8 * i)
             unicode_table = pid == 0 or (pid, eid) in ((3, 1), (3, 10))
             if not (unicode_table or (pid, eid) in ((3, 0), (1, 0))) or sub_off + 4 > len(cmap):
                 continue
-            fmt = struct.unpack_from(">H", cmap, sub_off)[0]
             target = by_char if unicode_table else mac if pid == 1 else symbol
-            for code, gid in self._parse_cmap_subtable(cmap, sub_off, fmt).items():
+            if (id(target), sub_off) in done:
+                continue
+            done.add((id(target), sub_off))
+            for code, gid in self._cmap_subtable(cmap, sub_off).items():
                 if pid == 3 and eid == 0 and 0xF000 <= code <= 0xF0FF:
                     code -= 0xF000
                 if unicode_table or code <= 0xFF:
                     target.setdefault(code, gid)
         return by_char, mac, symbol
 
+    def _cmap_subtable(self, cmap: bytes, off: int, *, is_mac: bool = False) -> dict[int, int]:
+        """One table, read once. Several entries often share it, and a hostile font can repeat a big one."""
+        key = (off, is_mac)
+        if key not in self._cmap_subtables:
+            fmt = struct.unpack_from(">H", cmap, off)[0]
+            self._cmap_subtables[key] = self._parse_cmap_subtable(cmap, off, fmt, is_mac=is_mac)
+        return self._cmap_subtables[key]
+
     def _parse_cmap_subtable(self, cmap: bytes, off: int, fmt: int, *, is_mac: bool = False) -> dict[int, int]:
         out: dict[int, int] = {}
+        if self._cmap_codes >= MAX_CMAP_CODES:
+            return out
         if fmt == 0 and off + 262 <= len(cmap):
             for code in range(256):
                 gid = cmap[off + 6 + code]
@@ -620,6 +647,7 @@ class TrueTypeFace:
                 if start_c == 0xFFFF and end_c == 0xFFFF:
                     continue
                 total_mapped += max(0, end_c - start_c + 1)
+                self._cmap_codes += max(1, end_c - start_c + 1)
                 if total_mapped > 0x20000:  # overlapping segments
                     return out
                 for cp in range(start_c, end_c + 1):
@@ -643,8 +671,10 @@ class TrueTypeFace:
         elif fmt == 12 and off + 16 <= len(cmap):
             num_groups = struct.unpack_from(">I", cmap, off + 12)[0]
             if off + 16 + 12 * num_groups <= len(cmap):
-                total_mapped = 0
                 for i in range(num_groups):
+                    self._cmap_codes += 1
+                    if self._cmap_codes >= MAX_CMAP_CODES:
+                        return out
                     start_c, end_c, start_gid = struct.unpack_from(">III", cmap, off + 16 + 12 * i)
                     if start_c > 0x10FFFF:
                         continue
@@ -655,9 +685,7 @@ class TrueTypeFace:
                         gid = start_gid + idx
                         if gid < self.num_glyphs:
                             out[cp] = gid
-                        total_mapped += 1
-                        if total_mapped >= 0x110000:
-                            return out
+                    self._cmap_codes += end_c - start_c
         return out
 
 
@@ -1365,6 +1393,12 @@ def _font_program_bytes(stream: Stream) -> bytes:
     return data
 
 
+@lru_cache(maxsize=4)
+def _embedded_face(data: bytes) -> TrueTypeFace:
+    """Shared, since one edit looks at the same font several times and a page can give it many names."""
+    return TrueTypeFace(data)
+
+
 class _EmbeddedProgram:
     """The font program inside the PDF, with the rules that lead from a character code to its glyph."""
 
@@ -1400,7 +1434,7 @@ class _EmbeddedProgram:
         tt_stream = desc.get(Name("/FontFile2"))
         cff_stream = desc.get(Name("/FontFile3"))
         if isinstance(tt_stream, Stream):
-            self.face = TrueTypeFace(_font_program_bytes(tt_stream))
+            self.face = _embedded_face(_font_program_bytes(tt_stream))
             c2g = target.get(Name("/CIDToGIDMap"))
             if info.is_cid and isinstance(c2g, Stream):
                 raw = c2g.read_bytes()

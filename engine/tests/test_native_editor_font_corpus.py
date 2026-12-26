@@ -710,6 +710,46 @@ def test_parts_inside_parts_are_checked_quickly(tmp_path: Path, monkeypatch: pyt
     assert calls < 100
 
 
+def test_a_big_character_table_listed_many_times_is_read_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    face = get_bundled_font_face("Liberation Sans")
+    groups = b"".join(struct.pack(">III", i << 16, (i << 16) + 0xFFFF, 0) for i in range(17))
+    table = struct.pack(">HHIII", 12, 0, 16 + len(groups), 0, 17) + groups
+    # Half of the entries share one table, and the others start at copies of it.
+    offsets = [260 + (i // 2 * len(table) if i % 2 else 0) for i in range(32)]
+    entries = b"".join(struct.pack(">HHI", 3, 10, off) for off in offsets)
+    crafted = TrueTypeFace(
+        _sfnt(b"\0\1\0\0", _tables(face) | {b"cmap": struct.pack(">HH", 0, 32) + entries + table * 16})
+    )
+    mapped = 0
+    parse = TrueTypeFace._parse_cmap_subtable
+
+    def counted(*args: Any, **kwargs: Any) -> dict[int, int]:
+        nonlocal mapped
+        found = parse(*args, **kwargs)
+        mapped += len(found) > 0
+        return found
+
+    monkeypatch.setattr(TrueTypeFace, "_parse_cmap_subtable", counted)
+    first = crafted.viewer_cmaps()
+    assert crafted.viewer_cmaps() is first
+    crafted.unicode_cmap()
+    assert mapped == 1
+    assert crafted._cmap_codes <= fonts.MAX_CMAP_CODES + 0x10000
+
+
+@needs_cff
+def test_accents_in_a_cid_font_do_not_search_its_glyph_list() -> None:
+    """Such a font has no glyph names, so there is nothing to find."""
+    font = CffFont(build_cid_subset(_cff_parts()[1], [0, 1, 2], "Corpus"))
+
+    class Unsearchable(tuple):  # type: ignore[type-arg]
+        def __contains__(self, _item: object) -> bool:
+            raise AssertionError("searched")
+
+    font.charset = Unsearchable(font.charset)
+    assert font.gid_for_standard_code(0x61) is None
+
+
 def test_a_few_bytes_that_stand_for_many_points_are_counted(monkeypatch: pytest.MonkeyPatch) -> None:
     """Many glyphs can share data that expands to 65,536 points each."""
     _install(monkeypatch)
