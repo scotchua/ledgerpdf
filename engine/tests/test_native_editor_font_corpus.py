@@ -601,8 +601,12 @@ def test_a_glyph_that_cannot_be_compared_can_still_be_reused(
     "charstring",
     [
         b"", b"\x1c\x00", b"\x8b\x0a\x0e", b"\x8b\x02\x0e", b"\x8b\x8b\x8b\x8c\x0e", b"\xef\xef\x15\xef\xef\x05\x0e",
+        b"\x8b\x8b\x8b" + b"\x1c\x7f\xff" * 80 + b"\x0c\x18" * 79 + b"\x0e",
     ],
-    ids=["empty", "cut short", "missing subroutine", "reserved operator", "accent without its parts", "only a line"],
+    ids=[
+        "empty", "cut short", "missing subroutine", "reserved operator", "accent without its parts", "only a line",
+        "accent code beyond any number",
+    ],
 )
 def test_a_damaged_glyph_is_asked_about(charstring: bytes, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The renderer leaves a gap there, so 725 would print as 25."""
@@ -704,6 +708,31 @@ def test_parts_inside_parts_are_checked_quickly(tmp_path: Path, monkeypatch: pyt
     monkeypatch.setattr(TrueTypeFace, "glyph_bytes", counted)
     assert program.draws(ord("7"), "7")
     assert calls < 100
+
+
+def test_a_few_bytes_that_stand_for_many_points_are_counted(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Many glyphs can share data that expands to 65,536 points each."""
+    _install(monkeypatch)
+    dense = struct.pack(">hhhhhHH", 1, 0, 0, 900, 900, 65535, 0) + b"\x39\xff" * 256
+    pdf = pikepdf.open(BytesIO(_truetype_sample(lambda g: {g["7"]: dense})))
+    font = pdf.pages[0].Resources.Font.F1
+    program = fonts._EmbeddedProgram(font, fonts.inspect_font_resource("/F1", font))
+    assert program.face is not None
+    gid = program.face.unicode_cmap()[ord("7")]
+    expanded = 0
+    expand = fonts._simple_outline
+
+    def counted(data: bytes) -> Any:
+        nonlocal expanded
+        expanded += 1
+        return expand(data)
+
+    monkeypatch.setattr(fonts, "_simple_outline", counted)
+    for depth in range(6):
+        for _ in range(20):
+            program._ink.clear()
+            program._truetype_ink(gid, depth)
+    assert 0 < expanded < 40
 
 
 def test_a_glyph_the_fonts_own_table_leaves_out_must_match_too(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

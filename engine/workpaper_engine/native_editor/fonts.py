@@ -29,8 +29,8 @@ MAX_FONT_BYTES = 8_000_000
 MAX_REFERENCE_FONT_BYTES = 64_000_000
 # Charstring work allowed for one CFF font inside a PDF, about half a second.
 MAX_EMBEDDED_CFF_STEPS = 1_500_000
-# Glyph data looked at to tell which characters a PDF's TrueType font draws.
-MAX_INK_CHECK_BYTES = 2_000_000
+# Glyph bytes and points looked at to tell which characters a PDF's TrueType font draws.
+MAX_INK_CHECK_WORK = 2_000_000
 MAX_REFERENCE_FILES = 3_000
 MAX_COLLECTION_FACES = 64
 MAX_TABLES = 64
@@ -1379,7 +1379,7 @@ class _EmbeddedProgram:
         self._names: dict[int, str] = {}
         self._builtin: dict[int, int] = {}
         self._ink: dict[tuple[int, int], bool] = {}
-        self._ink_bytes = 0
+        self._ink_work = 0
         self._spaces: set[int | None] | None = None
         target = font_dict
         if info.is_cid:
@@ -1520,8 +1520,12 @@ class _EmbeddedProgram:
         if known is None:
             assert self.face is not None
             data = self.face.glyph_bytes(gid)
-            self._ink_bytes += len(data)
-            if not data or depth > 5 or self._ink_bytes > MAX_INK_CHECK_BYTES:
+            self._ink_work += len(data)
+            contours = struct.unpack_from(">h", data)[0] if data else 0
+            if contours > 0:
+                # A few bytes can stand for many points.
+                self._ink_work += struct.unpack_from(">H", data, 8 + 2 * contours)[0]
+            if not data or depth > 5 or self._ink_work > MAX_INK_CHECK_WORK:
                 known = False
             elif self.face.is_composite(gid):
                 known = self._composite_ink(gid, depth)

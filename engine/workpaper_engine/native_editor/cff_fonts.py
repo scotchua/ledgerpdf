@@ -360,7 +360,7 @@ class CffFont:
         """Glyph for a StandardEncoding code. Renderers look for the standard string's own number."""
         from reportlab.pdfbase import _fontdata
 
-        name = _fontdata.StandardEncoding[int(code)] if code == int(code) and 0 <= code <= 255 else None
+        name = _fontdata.StandardEncoding[int(code)] if 0 <= code <= 255 and code == int(code) else None
         sid = _STD_STRINGS.index(name) if name in _STD_STRINGS else None
         return self.charset.index(sid) if sid in self.charset and not self.is_cid else None
 
