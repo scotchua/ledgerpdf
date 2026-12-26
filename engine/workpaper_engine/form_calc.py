@@ -1258,6 +1258,7 @@ def evaluate_form(
                 is_overridden = True
 
         numeric_vals[name] = effective_dec
+        exact_text: str | None = None
         if (
             not is_overridden
             and f.get("trust_raw") is True
@@ -1266,6 +1267,8 @@ def evaluate_form(
         ):
             # Display rounds, but a total inside a supported Acrobat chain feeds the next total unrounded.
             numeric_vals[name] = raw_dec
+            # Acrobat also saves that unrounded number as the box value, so callers publish it as /V.
+            exact_text = format_decimal(raw_dec, {"kind": "none"})
         records[name] = {
             "name": name,
             "calculated_value": calc_disp,
@@ -1276,6 +1279,8 @@ def evaluate_form(
             "dependencies": list(spec["dependencies"]),
             "changed": effective_disp != f.get("value", ""),
         }
+        if exact_text is not None:
+            records[name]["exact_value"] = exact_text
 
     # Format non-calculated formatted number/date fields deterministically as well.
     out_fields = []

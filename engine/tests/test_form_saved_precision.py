@@ -168,6 +168,140 @@ def test_single_field_fill_and_a_zero_edit_preview_keep_the_saved_cents(schedule
     assert _values(tmp_path / "one.pdf")["gross_income"] == case["after"]["gross_income"]
 
 
+# Each case: what Acrobat saved, then the exact /V and the text the three edited boxes must hold after
+# rent is set to -1300. "second" is the combined total after typing 100.00 into opt_credit on the reopened copy.
+_POS = SCHEDULE_C["positive"]["saved"]
+_NEG = SCHEDULE_C["negative"]["saved"]
+PUBLISHED = {
+    "positive": {
+        "saved": _POS,
+        "stored": {"rent": "-1300", "total_expenses": "-1895.5", "combined_total": "50405.258"},
+        "shown": {"total_expenses": "($1,895.50)", "combined_total": "$50,405.26"},
+        "second": ("50505.258", "$50,505.26"),
+    },
+    "positive_supplies_offset": {
+        "saved": {**_POS, "supplies": ("-345.504", "-$345.50"), "total_expenses": ("-1795.504", "($1,795.50)"),
+                  "combined_total": ("50505.254", "$50,505.25")},
+        "stored": {"rent": "-1300", "total_expenses": "-1895.504", "combined_total": "50405.254"},
+        "shown": {"total_expenses": "($1,895.50)", "combined_total": "$50,405.25"},
+        "second": ("50505.254", "$50,505.25"),
+    },
+    "negative": {
+        "saved": _NEG,
+        "stored": {"rent": "-1300", "total_expenses": "-1895.5", "combined_total": "-54196.258"},
+        "shown": {"total_expenses": "($1,895.50)", "combined_total": "-$54,196.26"},
+        "second": ("-54096.258", "-$54,096.26"),
+    },
+    # Opposite signs: negative income against a positive supplies figure that hides 0.004.
+    "negative_supplies_offset": {
+        "saved": {**_NEG, "supplies": ("345.496", "$345.50"), "total_expenses": ("-1104.496", "($1,104.50)"),
+                  "combined_total": ("-53405.254", "-$53,405.25")},
+        "stored": {"rent": "-1300", "total_expenses": "-1204.504", "combined_total": "-53505.262"},
+        "shown": {"total_expenses": "($1,204.50)", "combined_total": "-$53,505.26"},
+        "second": ("-53405.262", "-$53,405.26"),
+    },
+}
+
+
+@pytest.mark.parametrize("case_name", sorted(PUBLISHED))
+def test_published_totals_keep_the_exact_number_acrobat_would_store(case_name, tmp_path):
+    case = PUBLISHED[case_name]
+    corpus_before = CORPUS.read_bytes()
+    external = _external_save(CORPUS, tmp_path / "external.pdf", case["saved"])
+    source_bytes = external.read_bytes()
+    stored_before, drawn_before = _stored(external), _drawn(external)
+
+    out = tmp_path / "filled.pdf"
+    _batch(external, out, {"rent": "-1300.00"})
+
+    # Read back from the saved copy: the stored number, and the rounded text the box prints.
+    stored, values = _stored(out), _values(out)
+    for name, text in case["stored"].items():
+        assert stored[name] == text, name
+    for name, text in case["shown"].items():
+        assert values[name] == text, name
+    for name in ("wages", "interest", "gross_income", "supplies", "neg_adj", "opt_credit"):
+        assert stored[name] == stored_before[name] and _drawn(out)[name] == drawn_before[name], name
+    assert external.read_bytes() == source_bytes and CORPUS.read_bytes() == corpus_before
+
+    # Second edit on the reopened copy chains from the exact numbers just saved.
+    again = tmp_path / "again.pdf"
+    _batch(out, again, {"opt_credit": "100.00"})
+    second_stored, second_shown = case["second"]
+    assert _stored(again)["combined_total"] == second_stored
+    assert _values(again)["combined_total"] == second_shown
+    assert _stored(again)["total_expenses"] == case["stored"]["total_expenses"]
+    assert _drawn(again)["total_expenses"] == _drawn(out)["total_expenses"]
+    assert _stored(again)["opt_credit"] == "100"
+    for name in ("wages", "interest", "gross_income", "supplies", "neg_adj"):
+        assert _stored(again)[name] == stored_before[name], name
+
+
+def _chain(folder: Path) -> Path:
+    return _author(folder, [
+        {"name": "a", "default_value": "10.00"},
+        {"name": "b", "default_value": "20.00"},
+        {"name": "c", "default_value": "1.00"},
+        _locked("tot", {"op": "sum", "fields": ["a", "b"]}),
+        _locked("nxt", {"op": "sum", "fields": ["tot", "c"]}),
+    ])
+
+
+@pytest.mark.parametrize("sign", [1, -1], ids=["positive", "negative"])
+def test_exact_total_changes_when_its_visible_text_does_not(tmp_path, sign):
+    form = _chain(tmp_path)
+    with pikepdf.open(form) as pdf:
+        assert all("/C" in f.AA for f in pdf.Root.AcroForm.Fields if str(f.T) in ("tot", "nxt"))
+    minus = "-" if sign < 0 else ""
+    external = _external_save(form, tmp_path / "external.pdf", {
+        "a": (f"{minus}10.004", f"{minus}$10.00"), "b": (f"{minus}20.001", f"{minus}$20.00"),
+        "c": (f"{minus}1.003", f"{minus}$1.00"),
+        "tot": (f"{minus}30.005", f"{minus}$30.01"), "nxt": (f"{minus}31.008", f"{minus}$31.01"),
+    })
+    stored_before, drawn_before = _stored(external), _drawn(external)
+
+    out = tmp_path / "typed.pdf"
+    preview, _ = _batch(external, out, {"a": f"{minus}10.01"})
+    rows = {row["name"]: row for row in preview["recalculated"]}
+    assert rows["tot"]["before"] == rows["tot"]["after"] == f"{minus}$30.01"
+    assert rows["nxt"]["before"] == rows["nxt"]["after"] == f"{minus}$31.01"
+
+    # Same text on the page, new exact numbers behind it; no appearance of an untouched box moves.
+    stored, drawn = _stored(out), _drawn(out)
+    assert stored["tot"] == f"{minus}30.011" and stored["nxt"] == f"{minus}31.014"
+    assert stored["a"] == f"{minus}10.01"
+    assert _values(out)["tot"] == f"{minus}$30.01" and _values(out)["nxt"] == f"{minus}$31.01"
+    for name in ("tot", "nxt", "b", "c"):
+        assert drawn[name] == drawn_before[name], name
+    for name in ("b", "c"):
+        assert stored[name] == stored_before[name], name
+
+    # A second edit after reopening chains from the exact total, not from its rounded text.
+    again = tmp_path / "again.pdf"
+    _batch(out, again, {"c": f"{minus}1.50"})
+    assert _stored(again)["nxt"] == f"{minus}31.511" and _values(again)["nxt"] == f"{minus}$31.51"
+    assert _stored(again)["tot"] == f"{minus}30.011" and _drawn(again)["tot"] == drawn_before["tot"]
+
+
+def test_saved_copy_is_checked_for_the_exact_number_not_only_the_visible_text(tmp_path, monkeypatch):
+    from workpaper_engine import form_copy
+
+    form = _chain(tmp_path)
+    external = _external_save(form, tmp_path / "external.pdf", {
+        "a": ("10.004", "$10.00"), "b": ("20.001", "$20.00"), "c": ("1.003", "$1.00"),
+        "tot": ("30.005", "$30.01"), "nxt": ("31.008", "$31.01"),
+    })
+    real = form_copy._apply_to_pdf
+
+    def rounding_only(pdf, item, wanted, exact=None):  # a writer that publishes the shown text, not the exact number
+        return real(pdf, item, wanted, None)
+
+    monkeypatch.setattr(form_copy, "_apply_to_pdf", rounding_only)
+    with pytest.raises(FormCopyRefusal, match="disagrees with its calculated result"):
+        _batch(external, tmp_path / "bad.pdf", {"a": "11.00"})
+    assert not (tmp_path / "bad.pdf").exists()
+
+
 def test_a_total_saved_in_acrobat_without_its_script_keeps_the_rounding_contract(tmp_path):
     saved = SCHEDULE_C["positive"]["saved"]
     external = _external_save(CORPUS, tmp_path / "bare.pdf", saved, drop_calc_action=("gross_income",))
@@ -257,6 +391,10 @@ def test_evaluate_form_keeps_saved_precision_only_when_asked():
     trusted = evaluate_form(fields(True))["values"]
     assert trusted["tot"] == "$20.01" and trusted["next"] == "$20.01" and trusted["a"] == "$10.00"
     assert evaluate_form(fields(False))["values"]["next"] == "$20.00"
+    # Only a trusted total reports its exact number, for /V; every other record is unchanged.
+    exact = {row["name"]: row.get("exact_value") for row in evaluate_form(fields(True))["calculated"]}
+    assert exact == {"tot": "20.005", "next": "20.009"}
+    assert all("exact_value" not in row for row in evaluate_form(fields(False))["calculated"])
 
 
 def test_acrobat_raw_chain_needs_the_exact_script_and_a_closed_chain():

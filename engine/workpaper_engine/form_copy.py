@@ -1768,7 +1768,33 @@ def _choose(command: dict, fields: list[dict], page_index: int):
     return item, wanted
 
 
-def _apply_to_pdf(pdf, item: dict, wanted) -> None:
+def _saved_number_differs(saved: object, exact: str) -> bool:
+    """True when the number saved in /V is not the exact number a total now has. Numeric, never textual."""
+    if not isinstance(saved, str):
+        return True
+    try:
+        old = parse_numeric(saved, allow_extra_frac=True)
+        return old is None or old != Decimal(exact)
+    except (FormCalcError, ArithmeticError):
+        return True
+
+
+def _stored_matches(saved: object, expected: str) -> bool:
+    """The reopened /V holds the number we meant to save: the same text, or the same exact Decimal."""
+    if not isinstance(saved, str):
+        return False
+    if saved == expected:
+        return True
+    try:
+        left = parse_numeric(saved, allow_extra_frac=True)
+        right = parse_numeric(expected, allow_extra_frac=True)
+    except FormCalcError:
+        return False
+    return left is not None and left == right
+
+
+def _apply_to_pdf(pdf, item: dict, wanted, exact: str | None = None) -> None:
+    """Write one value. ``exact`` is the unrounded number Acrobat would store for a total in a supported chain."""
     field = item["field"]
     if item["kind"] == "checkbox":
         state = item["on_state"] if wanted else Name("/Off")
@@ -1803,7 +1829,8 @@ def _apply_to_pdf(pdf, item: dict, wanted) -> None:
         appearances = Dictionary(w_obj[Name("/AP")])
         appearances[Name("/N")] = revised
         w_obj[Name("/AP")] = appearances
-    field[Name("/V")] = String(stored_number_text(wanted, (item.get("meta") or {}).get("format"))
+    field[Name("/V")] = String(exact if exact is not None and item["kind"] == "text" else
+                               stored_number_text(wanted, (item.get("meta") or {}).get("format"))
                                if item["kind"] == "text" else wanted)
     if item["kind"] == "choice" and item["has_selection_index"]:
         selected = next(index for index, option in enumerate(item["options"]) if option["value"] == wanted)
@@ -2231,6 +2258,8 @@ def _edited(command: dict, *, apply: bool, batch: bool = False) -> dict:
 
         by_name = {f["name"]: f for f in fields}
         calc_updates = []
+        exact_updates: list[tuple[dict, str]] = []  # exact total changed, visible text did not
+        exact_by_name: dict[str, str] = {}
         saved_c_actions: dict[str, str] = {}
         cleared_c_actions: set[str] = set()
         if calc_res is not None:
@@ -2272,6 +2301,13 @@ def _edited(command: dict, *, apply: bool, batch: bool = False) -> dict:
                         }))
                         c_item["field"][Name("/AA")] = aa_field
                         cleared_c_actions.add(rec["name"])
+                exact = rec.get("exact_value")
+                if exact is not None:
+                    exact_by_name[rec["name"]] = exact
+                if new_val == c_item["value"] and exact is not None and \
+                        _saved_number_differs(c_item.get("raw_value"), exact):
+                    # Same text in the box, different number behind it: only /V moves, the appearance stays.
+                    exact_updates.append((c_item, exact))
                 if new_val != c_item["value"]:
                     _text_ap(c_item, new_val)
                     proposed[c_item["name"]] = new_val
@@ -2303,11 +2339,26 @@ def _edited(command: dict, *, apply: bool, batch: bool = False) -> dict:
         if crop not in valid_crops:
             _refuse("FORM_INVALID_VALUE", "Choose a preview from the proposed fields.")
 
+        typed = {item["name"] for item, _ in selections}
         for item, wanted in selections + calc_updates:
-            _apply_to_pdf(pdf, item, wanted)
+            _apply_to_pdf(pdf, item, wanted, None if item["name"] in typed else exact_by_name.get(item["name"]))
             if item["kind"] in ("text", "date", "choice"):
                 shape, old_value, _ = original[item["name"]]
                 original[item["name"]] = (shape, old_value, _appearance_digest(item))
+        for item, exact in exact_updates:
+            item["field"][Name("/V")] = String(exact)
+
+        # What the saved copy must hold as each box's stored number: typed text as the box stores it,
+        # a total as the number Acrobat would save for it.
+        expected_stored: dict[str, str] = {}
+        for item, wanted in selections:
+            if item["kind"] == "text":
+                expected_stored[item["name"]] = stored_number_text(wanted, (item.get("meta") or {}).get("format"))
+        for item, wanted in calc_updates:
+            expected_stored[item["name"]] = exact_by_name.get(item["name"]) or \
+                stored_number_text(wanted, (item.get("meta") or {}).get("format"))
+        for item, exact in exact_updates:
+            expected_stored[item["name"]] = exact
 
         # Persist updated override flags cleanly in /AcroForm /LedgerCalc only when calculations exist.
         if calc_res is not None and any((f.get("meta") or {}).get("calculation") is not None for f in fields):
@@ -2343,6 +2394,8 @@ def _edited(command: dict, *, apply: bool, batch: bool = False) -> dict:
             shape, old_value, expected_appearance = original[name]
             if _field_shape(other) != shape or other["value"] != proposed.get(name, old_value):
                 _refuse("FORM_RENDER_MISMATCH", "The saved field value, position or type disagrees.")
+            if name in expected_stored and not _stored_matches(other.get("raw_value"), expected_stored[name]):
+                _refuse("FORM_RENDER_MISMATCH", "The saved field number disagrees with its calculated result.")
             if _appearance_digest(other) != expected_appearance:
                 _refuse("FORM_RENDER_MISMATCH", "A saved field appearance changed unexpectedly.")
         if [_page_signature(page) for page in reopened.pages] != pages_before:
