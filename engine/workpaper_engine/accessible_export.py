@@ -6,7 +6,7 @@ Design guarantees:
   (paths/images/Form XObjects/shadings), contain untagged annotations (§7.18),
   have invalid heading hierarchies (§7.4.2), or have heading/table metadata that
   cannot be mapped to real page text runs.
-- Keeps source painting intact. Only text proven wholly outside the page crop is
+- Keeps source painting intact. Only text proven wholly outside the effective clip is
   marked `/Artifact` and omitted from the logical structure. Never substitutes
   placeholder `/ActualText` or applies a blanket single-tag wrapper.
 - Parses actual page content streams, decodes text runs in visual reading order
@@ -566,24 +566,71 @@ def _crop_font_bounds(font: Any) -> tuple[float, float, float, float] | None:
     return min(0.0, x0, fx0), min(0.0, y0, fy0), max(0.0, x1, fx1), max(0.0, y1, fy1)
 
 
-def _bounds_miss_crop(
-    geom: PageGeom,
-    trm: tuple[float, ...],
-    xs: tuple[float, float],
-    ys: tuple[float, float],
-) -> bool:
-    """Prove a text-space box disjoint from the crop after the full affine transform."""
-    # Forgo the proof for extremes where accumulated matrix rounding may matter.
-    if not all(math.isfinite(v) and abs(v) <= 1_000_000 for v in (*trm, *xs, *ys, *geom.crop)):
-        return False
+_Box = tuple[float, float, float, float]
+
+
+def _clip_refusal(page_num: int) -> AccessibleExportRefusal:
+    return AccessibleExportRefusal(
+        "UNCERTAIN_TEXT_CLIP",
+        f"Page {page_num} has partially clipped text or a clipping path whose text visibility "
+        "cannot be verified. Make the text fully visible or remove the hidden text in the "
+        "source, then export again. No output was written.",
+    )
+
+
+def _clip_rectangle(path: list[tuple[str, list[Any]]], ctm: tuple[float, ...]) -> _Box | None:
+    """One simple rectangle has the same interior under either winding rule.
+
+    A bounding box alone is insufficient for holes, curves and skewed paths.
+    Only accept four alternating horizontal and vertical edges in page space.
+    """
+    if path and path[-1] == ("h", []):
+        path = path[:-1]
+    if len(path) == 1 and path[0][0] == "re":
+        args = path[0][1]
+        if len(args) != 4 or any(_finite_number(v) is None for v in args):
+            return None
+        x, y, w, h = map(float, args)
+        points = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
+    elif [op for op, _ in path] in (["m", "l", "l", "l"], ["m", "l", "l", "l", "l"]):
+        if any(len(args) != 2 or any(_finite_number(v) is None for v in args) for _, args in path):
+            return None
+        points = [(float(args[0]), float(args[1])) for _, args in path]
+        if len(points) == 5:
+            if points[-1] != points[0]:
+                return None
+            points.pop()
+    else:
+        return None
+    a, b, c, d, e, f = ctm
+    corners = [(a * x + c * y + e, b * x + d * y + f) for x, y in points]
+    if not all(math.isfinite(v) and abs(v) <= 1_000_000 for pair in corners for v in pair):
+        return None
+    xs, ys = zip(*corners)
+    if len(set(xs)) != 2 or len(set(ys)) != 2 or len(set(corners)) != 4:
+        return None
+    if any(x != u and y != v for (x, y), (u, v) in zip(corners, corners[1:] + corners[:1])):
+        return None
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def _text_box(trm: tuple[float, ...], xs: tuple[float, float], ys: tuple[float, float]) -> _Box | None:
+    if not all(math.isfinite(v) and abs(v) <= 1_000_000 for v in (*trm, *xs, *ys)):
+        return None
     a, b, c, d, e, f = trm
     ux, uy = zip(*[(a * x + c * y + e, b * x + d * y + f) for x in xs for y in ys])
-    left, bottom, right, top = geom.crop
-    # Leave a point for hinting/raster rounding. Contact with the padded crop is uncertain.
-    return (
-        max(ux) < left - 1 or min(ux) > right + 1
-        or max(uy) < bottom - 1 or min(uy) > top + 1
-    )
+    return min(ux), min(uy), max(ux), max(uy)
+
+
+def _outside(box: _Box, clip: _Box) -> bool:
+    # Leave a point for hinting and raster rounding on either side of the boundary.
+    return (box[2] < clip[0] - 1 or box[0] > clip[2] + 1
+            or box[3] < clip[1] - 1 or box[1] > clip[3] + 1)
+
+
+def _inside(box: _Box, clip: _Box) -> bool:
+    return (box[0] > clip[0] + 1 and box[2] < clip[2] - 1
+            and box[1] > clip[1] + 1 and box[3] < clip[3] - 1)
 
 
 def _mat_mul(m1: tuple[float, ...], m2: tuple[float, ...]) -> tuple[float, ...]:
@@ -732,7 +779,7 @@ def _write_marked_content(
 ) -> None:
     if not (start_spans or plan.cropped_ops):
         return
-    # Preserve paint order and state. Only the proved off-crop text shows get artifact marks.
+    # Preserve paint order and state. Only the proven invisible text shows get artifact marks.
     rewritten: list[tuple[list[Any], Operator]] = []
     for idx, (operands, operator) in enumerate(plan.instructions):
         artifact = idx in plan.cropped_ops
@@ -790,7 +837,14 @@ def _parse_page_content(page: Any, page_index: int) -> _PagePlan:
     tl = 0.0
     rise = 0.0
     render_mode = 0
-    gs_stack: list[tuple[tuple[float, ...], str, float, float, float, float, float, float, int]] = []
+    # The clip is graphics state. The current path and pending W/W* are not.
+    clip: _Box | None = None
+    path: list[tuple[str, list[Any]]] = []
+    pending_clip = False
+    media = _inherited(page.obj, "/MediaBox")
+    cropped_page = isinstance(media, Array) and tuple(map(float, media)) != geom.crop
+    uncertain_crop = False
+    gs_stack: list[tuple[tuple[float, ...], str, float, float, float, float, float, float, int, _Box | None]] = []
     user_unit = _finite_number(page.obj.get("/UserUnit", 1))
     crop_geometry_known = user_unit is not None and user_unit >= 1
     position_known = True
@@ -827,6 +881,34 @@ def _parse_page_content(page: Any, page_index: int) -> _PagePlan:
                 "or apply a blanket wrapper.",
             )
 
+        # Painting terminators were refused above. W/W* take effect at n,
+        # not when the clipping operator is encountered. Reset even ordinary paths.
+        if pending_clip and op != "n":
+            raise _clip_refusal(page_num)
+        if op in {"m", "l", "c", "v", "y", "h", "re"}:
+            if in_text:
+                raise _clip_refusal(page_num)
+            # Retain at most one rectangle plus an extra op to reject longer paths.
+            if len(path) < 7:
+                path.append((op, list(operands)))
+        elif op in {"W", "W*"}:
+            if operands or in_text:
+                raise _clip_refusal(page_num)
+            pending_clip = True
+        elif op == "n":
+            if pending_clip:
+                rect = _clip_rectangle(path, ctm)
+                if operands or rect is None or not crop_geometry_known:
+                    raise _clip_refusal(page_num)
+                left, bottom, right, top = clip if clip is not None else geom.crop
+                clip = (max(left, rect[0]), max(bottom, rect[1]),
+                        min(right, rect[2]), min(top, rect[3]))
+                pending_clip = False
+            path.clear()
+        elif path:
+            # No graphics state changes or text inside a path object.
+            raise _clip_refusal(page_num)
+
         number_spec = _CROP_STATE_NUMBERS.get(op)
         if number_spec is not None:
             count, first = number_spec
@@ -846,9 +928,9 @@ def _parse_page_content(page: Any, page_index: int) -> _PagePlan:
                 crop_geometry_known = False
 
         if op == "q":
-            gs_stack.append((ctm, current_font, font_size, tc, tw, tz, tl, rise, render_mode))
+            gs_stack.append((ctm, current_font, font_size, tc, tw, tz, tl, rise, render_mode, clip))
         elif op == "Q" and gs_stack:
-            ctm, current_font, font_size, tc, tw, tz, tl, rise, render_mode = gs_stack.pop()
+            ctm, current_font, font_size, tc, tw, tz, tl, rise, render_mode, clip = gs_stack.pop()
         elif op == "Q":
             crop_geometry_known = False
         elif op == "cm" and len(operands) >= 6:
@@ -993,19 +1075,31 @@ def _parse_page_content(page: Any, page_index: int) -> _PagePlan:
 
             # The origin envelope includes each glyph after intervening TJ adjustments.
             # Crop proof is separate from layout and is restricted to ordinary fill text.
-            origins = (min_origin, max_origin)
+            if render_mode >= 4:
+                # Text clipping changes the clip at ET without a path operator.
+                raise _clip_refusal(page_num)
+            bounds = None
             if (crop_geometry_known and position_known and render_mode == 0 and font_size and tz
-                    and min_origin <= max_origin and _bounds_miss_crop(geom, trm_start, origins, (rise, rise))):
+                    and min_origin <= max_origin):
                 if current_font not in crop_font_cache:
                     crop_font_cache[current_font] = _crop_font_bounds(fobj)
                 bbox = crop_font_cache[current_font]
                 if bbox is not None:
                     gx0, gx1 = sorted((bbox[0] * font_size * tz, bbox[2] * font_size * tz))
                     gy0, gy1 = sorted((bbox[1] * font_size, bbox[3] * font_size))
-                    if _bounds_miss_crop(geom, trm_start,
-                                         (min_origin + gx0, max_origin + gx1), (rise + gy0, rise + gy1)):
-                        cropped_ops[inst_idx] = cur_bt_idx
-                        continue
+                    bounds = _text_box(trm_start, (min_origin + gx0, max_origin + gx1),
+                                       (rise + gy0, rise + gy1))
+            effective = clip if clip is not None else geom.crop
+            if not all(math.isfinite(v) and abs(v) <= 1_000_000 for v in effective):
+                raise _clip_refusal(page_num)
+            if bounds and _outside(bounds, effective):
+                cropped_ops[inst_idx] = cur_bt_idx
+                continue
+            if clip is not None and (bounds is None or not _inside(bounds, clip)):
+                raise _clip_refusal(page_num)
+            if cropped_page and bounds and not _inside(bounds, geom.crop):
+                # Preserve the more specific mixed-direction diagnosis when applicable.
+                uncertain_crop = True
             trm_end = _mat_mul(tm, ctm)
             end_nx, end_ny = user_to_visual(geom, trm_end[4], trm_end[5])
             vx_pt = start_nx * dw
@@ -1029,6 +1123,8 @@ def _parse_page_content(page: Any, page_index: int) -> _PagePlan:
             pending_ops_in_bt.append(top)
             all_text_ops.append(top)
 
+    if pending_clip:
+        raise _clip_refusal(page_num)
     if in_text:
         raise AccessibleExportRefusal(
             "UNPARSEABLE_CONTENT",
@@ -1049,6 +1145,8 @@ def _parse_page_content(page: Any, page_index: int) -> _PagePlan:
         )
     else:
         axes = next(iter(visible_axes))
+    if uncertain_crop:
+        raise _clip_refusal(page_num)
     if axes != _UPRIGHT_AXES:
         for o in all_text_ops:
             sx, sy = _to_readable(axes, dw, dh, *o.disp_start)
@@ -2401,8 +2499,8 @@ def apply_accessible_tagging(
             if matched_line_idx is None or matched_cell_ops is None:
                 raise AccessibleExportRefusal(
                     "TABLE_CONTENT_MISMATCH",
-                    f"Table row {cells!r} was not found as distinct cell text runs on page {raw_pidx + 1}; "
-                    "refusing to emit synthetic table cells or placeholder ActualText.",
+                    f"A table row was not found as distinct visible cells on page {raw_pidx + 1}. "
+                    "Make every header and cell fully visible and match the printed text before exporting.",
                 )
             matched_rows.append((matched_line_idx, row_kind, matched_cell_ops))
             search_start = matched_line_idx + 1
