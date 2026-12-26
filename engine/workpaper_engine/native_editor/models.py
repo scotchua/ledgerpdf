@@ -271,7 +271,7 @@ class Paragraph:
     mcids: list[int] = field(default_factory=list)
     editable_object_id: str | None = None
     flow_text: str | None = None
-    # Set where taking out the line breaks would run separate texts together.
+    # Set where taking out the line breaks could run separate texts together. flow_text then keeps them.
     keeps_line_breaks: bool = False
     color_ops: tuple[tuple[str, tuple[Any, ...]], ...] = ()
     clip_rects_user: tuple[tuple[tuple[float, float], ...], ...] = ()

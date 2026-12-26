@@ -1930,7 +1930,7 @@ def inspect_page(pdf: pikepdf.Pdf, page_index: int) -> PageModel:
         for p in paragraphs:
             p.editable = False
             p.refusal_reason = "The page could not be fully inspected."
-    from .layout import has_deliberate_line_break, has_uneven_line_gaps
+    from .layout import has_uneven_line_gaps, may_hold_several_texts
 
     # Pages printed from a browser scale the whole page and never undo it. Their paragraphs often sit
     # close enough to be read as one, and an edit would then run them together.
@@ -1940,8 +1940,9 @@ def inspect_page(pdf: pikepdf.Pdf, page_index: int) -> PageModel:
         if has_uneven_line_gaps(p):
             p.editable = False
             p.refusal_reason = SEVERAL_PARAGRAPHS
-        else:
-            p.keeps_line_breaks = has_deliberate_line_break(p)
+        elif len(p.lines) > 1 and may_hold_several_texts(p):
+            p.keeps_line_breaks = True
+            p.flow_text = "\n".join(ln.text.strip() for ln in p.lines)
     if tagged:
         for p in paragraphs:
             if p.editable and not p.mcids:

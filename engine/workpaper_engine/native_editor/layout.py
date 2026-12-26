@@ -309,16 +309,24 @@ def has_uneven_line_gaps(para: Paragraph) -> bool:
     return bool(gaps) and max(gaps) > max(min(gaps) * 1.25, min(gaps) + 2.0)
 
 
-def has_deliberate_line_break(para: Paragraph) -> bool:
-    """Whether a line ends where the next word would have fit, so the break was not made by wrapping."""
+def may_hold_several_texts(para: Paragraph) -> bool:
+    """Whether any line break may be one that wrapping did not make, as between two short paragraphs or address lines.
+
+    A break counts as made by wrapping only when the text clearly runs on in the next line.
+    """
     widest = max(line.bbox_visual.width for line in para.lines)
     for line, below in zip(para.lines, para.lines[1:]):
-        text = below.text.strip()
-        if not text or line.text.rstrip().endswith("-"):
-            continue
-        # The width of the word is an estimate, so ask for some room to spare.
-        next_word = below.bbox_visual.width * (len(text.split()[0]) + 1) / len(text)
-        if line.bbox_visual.width + next_word * 1.25 + line.font_size_pt * 0.5 < widest:
+        text, before = below.text.strip(), line.text.strip()
+        if not text or not before:
+            return True
+        first_word = text.split()[0]
+        if not text[0].islower() or before[-1] in ".!?:;" or "@" in first_word or "://" in first_word or first_word.startswith("www."):
+            return True
+        if before[-1].isdigit() and text[-1].isdigit():
+            return True
+        # The next word would have fit. Its width is an estimate, so ask for some room to spare.
+        next_word = below.bbox_visual.width * (len(first_word) + 1) / len(text)
+        if not before.endswith("-") and line.bbox_visual.width + next_word * 1.25 + line.font_size_pt * 0.5 < widest:
             return True
     return False
 
