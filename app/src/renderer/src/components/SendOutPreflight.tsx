@@ -1,5 +1,16 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { footingPageLocation, type ReviewSnapshot } from '../review'
+import {
+  buildAccessibleStructure,
+  confirmStructureDrafts,
+  emptyStructureDrafts,
+  structureReport,
+  type AccessibleStructureReport,
+  type StructureContext,
+  type StructureDrafts,
+  type StructureResult
+} from '../accessible-structure'
+import { AccessibleStructureEditor } from './AccessibleStructureEditor'
 import { signoffRoleLabel, signoffStateLabel, type SignoffView } from '../section-signoff'
 import type { BookmarkIndexPreview } from '../../../shared/bookmark-index'
 import type { RecipientPreviewSource } from '../recipient-preview'
@@ -46,7 +57,9 @@ export function SendOutPreflight({
   accessibleTitle = '',
   onAccessibleTitleChange,
   accessibleLang = '',
-  onAccessibleLangChange
+  onAccessibleLangChange,
+  structureContext,
+  onAccessibleStructureChange
 }: {
   snapshot: ReviewSnapshot
   confirmAnyway: boolean
@@ -69,6 +82,14 @@ export function SendOutPreflight({
   onAccessibleTitleChange?: (value: string) => void
   accessibleLang?: string
   onAccessibleLangChange?: (value: string) => void
+  /**
+   * Page count and identity key for the binder as it is now. When present, the
+   * accessible section lets a person describe headings and tables. Without it the
+   * section is exactly the title and language fields.
+   */
+  structureContext?: StructureContext
+  /** The checked description (or its problems) whenever it changes; null when there is nothing to send. */
+  onAccessibleStructureChange?: (report: AccessibleStructureReport) => void
 }): React.JSX.Element {
   const attention = snapshot.readiness.filter((finding) => finding.level === 'attention')
   const advisories = snapshot.readiness.filter((finding) => finding.level === 'advisory')
@@ -84,6 +105,42 @@ export function SendOutPreflight({
   const indexButton = useRef<HTMLButtonElement>(null)
   const closeRef = useRef(onClose)
   closeRef.current = onClose
+
+  // Headings and tables described by the person. These drafts belong to this open
+  // dialog only: they start empty, are never stored, and go away when it unmounts.
+  const [drafts, setDrafts] = useState<StructureDrafts>(() => emptyStructureDrafts(structureContext?.key ?? ''))
+  const [blockedSends, setBlockedSends] = useState(0)
+  const structureSummary = useRef<HTMLDivElement>(null)
+  const structureCheckContext = useMemo<StructureContext | null>(
+    () => structureContext
+      ? { ...structureContext, indexPageCount: includeIndex && indexPreview ? indexPreview.index_page_count : 0 }
+      : null,
+    [structureContext, includeIndex, indexPreview]
+  )
+  const structure = useMemo<StructureResult>(
+    () => includeAccessible && structureCheckContext
+      ? buildAccessibleStructure(drafts, structureCheckContext)
+      : { status: 'none' },
+    [includeAccessible, structureCheckContext, drafts]
+  )
+  const structureBlocked = structure.status === 'invalid'
+  const structureStale = structureBlocked && !!structureCheckContext && drafts.stamp !== structureCheckContext.key
+  const report = useMemo(() => structureReport(structure), [structure])
+  const reportKey = JSON.stringify(report)
+  const latestReport = useRef(report)
+  latestReport.current = report
+  const reportTo = useRef(onAccessibleStructureChange)
+  reportTo.current = onAccessibleStructureChange
+  useEffect(() => { reportTo.current?.(latestReport.current) }, [reportKey])
+  useEffect(() => () => { reportTo.current?.(null) }, [])
+  useEffect(() => { if (blockedSends > 0 && !structureBlocked) setBlockedSends(0) }, [blockedSends, structureBlocked])
+  useEffect(() => { if (blockedSends > 0) structureSummary.current?.focus() }, [blockedSends])
+  // Sending is refused, not skipped, while the description has problems: the copy
+  // is never made with part of what the person asked for left out.
+  const unlessStructureBlocked = (action: () => void) => (): void => {
+    if (structureBlocked) setBlockedSends((count) => count + 1)
+    else action()
+  }
 
   // The dialog owns the keyboard while it is open: focus enters it, Tab stays on
   // its live controls in both directions, Escape dismisses it from any control,
@@ -307,6 +364,18 @@ export function SendOutPreflight({
                   </p>
                 </div>
               )}
+              {includeAccessible && structureCheckContext && (
+                <AccessibleStructureEditor
+                  drafts={drafts}
+                  issues={structure.status === 'invalid' ? structure.issues : []}
+                  context={structureCheckContext}
+                  stale={structureStale}
+                  onChange={setDrafts}
+                  onConfirm={() => setDrafts((current) => confirmStructureDrafts(current, structureCheckContext.key))}
+                  summaryVisible={blockedSends > 0}
+                  summaryRef={structureSummary}
+                />
+              )}
             </section>
           )}
         </div>
@@ -315,13 +384,13 @@ export function SendOutPreflight({
           <button onClick={onClose}>Cancel</button>
           {attention.length ? (
             <>
-              <button onClick={onArmAnyway} disabled={indexBusy} className={confirmAnyway ? 'preflight-anyway armed' : 'preflight-anyway'}>
+              <button onClick={unlessStructureBlocked(onArmAnyway)} disabled={indexBusy} className={confirmAnyway ? 'preflight-anyway armed' : 'preflight-anyway'}>
                 {confirmAnyway ? 'Send anyway — choose file' : 'Send anyway…'}
               </button>
               <button className="primary" onClick={onReview}>Review items</button>
             </>
           ) : (
-            <button className="primary" onClick={onContinue} disabled={indexBusy}>Continue to save</button>
+            <button className="primary" onClick={unlessStructureBlocked(onContinue)} disabled={indexBusy}>Continue to save</button>
           )}
         </footer>
         {confirmAnyway && (

@@ -195,6 +195,7 @@ import {
   toSaved,
   updateTape,
   type BookmarkNode,
+  type ExportOptions,
   type ExportSpec,
   type JournalArtifact,
   type JournalEntry,
@@ -5370,10 +5371,113 @@ const ACCESSIBLE_REFUSALS: Record<string, string> = {
 const ACCESSIBLE_REFUSAL_DEFAULT =
   'the selected pages cannot be tagged safely. Check the source pages for scanned images, vector graphics, annotations or unusual content, then retry.'
 
-function publicAccessibleRefusal(error: unknown): string | undefined {
+// Only used when the caller supplied accessibleMeta, so calls without it keep their existing text.
+const ACCESSIBLE_META_REFUSALS: Record<string, string> = {
+  HEADING_CONTENT_MISMATCH:
+    'a heading or table in accessibleMeta does not match the printed text on its binder page. Text must match a printed line exactly, and table rows must match printed rows cell by cell, in order. Check the page numbers and the exact text, then retry.',
+  TABLE_CONTENT_MISMATCH:
+    'a heading or table in accessibleMeta does not match the printed text on its binder page. Text must match a printed line exactly, and table rows must match printed rows cell by cell, in order. Check the page numbers and the exact text, then retry.',
+  INVALID_HEADING_HIERARCHY:
+    'heading levels in accessibleMeta must start at level 1 for the first heading in binder order and must not skip a level. Adjust the levels, then retry.',
+  INVALID_HEADING: 'a heading in accessibleMeta could not be used. Check its page number and text, then retry.',
+  INVALID_TABLE: 'a table in accessibleMeta could not be used. Check its page number, headers and rows, then retry.',
+  IRREGULAR_TABLE: 'a table in accessibleMeta could not be used. Check its page number, headers and rows, then retry.'
+}
+
+function publicAccessibleRefusal(error: unknown, metaSupplied = false): string | undefined {
   const code = /\bPDFUA_([A-Z0-9_]+)/.exec(String(error ?? ''))?.[1]
   if (!code) return undefined
-  return `Accessible export refused: ${ACCESSIBLE_REFUSALS[code] ?? ACCESSIBLE_REFUSAL_DEFAULT} No output was written; any existing export is unchanged.`
+  const detail = (metaSupplied ? ACCESSIBLE_META_REFUSALS[code] : undefined) ??
+    ACCESSIBLE_REFUSALS[code] ?? ACCESSIBLE_REFUSAL_DEFAULT
+  return `Accessible export refused: ${detail} No output was written; any existing export is unchanged.`
+}
+
+// ---- optional accessibleMeta for binder_export
+// Strict and bounded. Strings are never trimmed, coerced or reformatted here: a
+// figure such as "(1,234.56)" must reach the engine exactly as supplied, and the
+// engine then matches it against the printed text or refuses.
+const META_TEXT_CONTROL = /[\u0000-\u001f\u007f]/
+const META_LANG = /^[A-Za-z]{1,8}(?:-[A-Za-z0-9]{1,8}){0,12}$/
+const META_MAX_HEADINGS = 50
+const META_MAX_TABLES = 20
+const META_MAX_COLUMNS = 20
+const META_MAX_ROWS = 200
+const META_MAX_CELLS = 4000
+const META_MAX_PAGE = 100_000
+const metaText = (max: number) => z.string().min(1).max(max)
+  .refine((v) => v.trim() !== '', 'must not be blank')
+  .refine((v) => !META_TEXT_CONTROL.test(v), 'must not contain control characters')
+const metaPage = z.number().int().min(1).max(META_MAX_PAGE)
+const accessibleMetaSchema = z.object({
+  title: metaText(200).optional()
+    .describe('Document title for the accessible copy (non-blank, up to 200 characters).'),
+  lang: z.string().regex(META_LANG).max(64).optional()
+    .describe('Document language tag such as "en-US". Omit to keep the source or default language.'),
+  headings: z.array(z.object({
+    page: metaPage.describe('1-based binder page number (position in this binder, not a printed page label)'),
+    level: z.number().int().min(1).max(6),
+    text: metaText(500).describe('Exact printed text of one line on that page')
+  }).strict()).min(1).max(META_MAX_HEADINGS).optional(),
+  tables: z.array(z.object({
+    page: metaPage.describe('1-based binder page number (position in this binder, not a printed page label)'),
+    caption: metaText(500).optional()
+      .describe('Table title. It is always recorded as the table title; if the same text is also printed on the line directly before or after the table it is tagged as the table caption.'),
+    headers: z.array(metaText(200)).min(1).max(META_MAX_COLUMNS)
+      .describe('Exact printed header cell text, one string per column'),
+    rows: z.array(z.array(metaText(200)).min(1).max(META_MAX_COLUMNS)).min(1).max(META_MAX_ROWS)
+      .describe('Data rows. Every row has exactly one string per header. Amounts are strings exactly as printed, e.g. "(1,234.56)".')
+  }).strict()).min(1).max(META_MAX_TABLES).optional()
+}).strict()
+
+type AccessibleMetaInput = z.infer<typeof accessibleMetaSchema>
+type AccessibleMetaWire = NonNullable<ExportOptions['accessibleMeta']>
+
+/** Validates cross-field rules and maps 1-based binder pages to the engine's zero-based pageIndex. */
+function accessibleMetaToWire(
+  meta: AccessibleMetaInput,
+  binderPages: number,
+  indexRequested: boolean
+): { ok: true; wire: AccessibleMetaWire } | { ok: false; message: string } {
+  const refuse = (message: string) => ({ ok: false as const, message: `accessibleMeta refused: ${message} No export was started.` })
+  if (Object.keys(meta).length === 0) return refuse('provide at least one of title, lang, headings or tables.')
+  const pageProblem = (page: number, what: string) => page > binderPages
+    ? refuse(`${what} page ${page} is outside this binder's pages 1 to ${binderPages}` +
+        `${indexRequested ? '; the appended printable index pages cannot carry headings or tables' : ''}.`)
+    : undefined
+  let cells = 0
+  for (const [i, table] of (meta.tables ?? []).entries()) {
+    const problem = pageProblem(table.page, `Table ${i + 1}`)
+    if (problem) return problem
+    const width = table.headers.length
+    const ragged = table.rows.findIndex((row) => row.length !== width)
+    if (ragged >= 0) {
+      return refuse(`table ${i + 1} row ${ragged + 1} has ${table.rows[ragged].length} cell(s) but there are ${width} header(s).`)
+    }
+    cells += width * (table.rows.length + 1)
+  }
+  if (cells > META_MAX_CELLS) return refuse(`tables hold ${cells} cells; the limit is ${META_MAX_CELLS}.`)
+  for (const [i, heading] of (meta.headings ?? []).entries()) {
+    const problem = pageProblem(heading.page, `Heading ${i + 1}`)
+    if (problem) return problem
+  }
+  const wire: AccessibleMetaWire = {
+    ...(meta.title !== undefined ? { title: meta.title } : {}),
+    ...(meta.lang !== undefined ? { lang: meta.lang } : {}),
+    ...(meta.headings
+      ? { headings: meta.headings.map((h) => ({ level: h.level, text: h.text, pageIndex: h.page - 1 })) }
+      : {}),
+    ...(meta.tables
+      ? {
+          tables: meta.tables.map((t) => ({
+            pageIndex: t.page - 1,
+            ...(t.caption !== undefined ? { caption: t.caption } : {}),
+            headers: [...t.headers],
+            rows: t.rows.map((row) => [...row])
+          }))
+        }
+      : {})
+  }
+  return { ok: true, wire }
 }
 
 registerTool(
@@ -5381,7 +5485,7 @@ registerTool(
   {
     title: 'Export the binder to PDF',
     description:
-      "Write the binder to a single PDF: pages in order, bookmarks retargeted, marks and tapes applied. Source files are opened read-only and never modified. A path may replace only this binder's own prior export when its current SHA-256 still matches the journal; unrelated or edited files are refused. Returns qpdf validation results. For a flattened copy with accessibility structure tags, set accessible to true. PDF/UA conformance requires separate independent validation.",
+      "Write the binder to a single PDF: pages in order, bookmarks retargeted, marks and tapes applied. Source files are opened read-only and never modified. A path may replace only this binder's own prior export when its current SHA-256 still matches the journal; unrelated or edited files are refused. Returns qpdf validation results. For a flattened copy with accessibility structure tags, set accessible to true. To tag headings and tables, also pass accessibleMeta (requires accessible true and flatten true): headings and tables name a 1-based binder page, and their text must match printed text on that page exactly or the export is refused with nothing written. A table caption is always recorded as the table title, and is also tagged as the caption when the same text is printed on the line directly before or after the table. Omit accessibleMeta for the default tagging. PDF/UA conformance requires separate independent validation.",
     inputSchema: {
       output: z.string().describe('Path for the exported .pdf'),
       includeVariance: z.boolean().optional().describe('Print the signed variance line on calculator tapes (default true).'),
@@ -5390,6 +5494,8 @@ registerTool(
         .describe('Append the printable index from this exact preview to a flattened recipient copy.'),
       accessible: z.boolean().optional()
         .describe('Write accessibility structure tags (requires flatten: true). PDF/UA conformance is not validated by this tool and needs separate independent veraPDF validation.'),
+      accessibleMeta: accessibleMetaSchema.optional()
+        .describe('Optional title, language, headings and tables for the accessible copy. Requires accessible true and flatten true. Unknown keys are refused. Pages are 1-based binder page numbers.'),
       flatten: z
         .boolean()
         .optional()
@@ -5398,18 +5504,28 @@ registerTool(
         )
     }
   },
-  async ({ output, pageCounts, flatten, includeVariance, bookmarkIndexPreviewId, accessible }) => {
+  async ({ output, pageCounts, flatten, includeVariance, bookmarkIndexPreviewId, accessible, accessibleMeta }) => {
     if (accessible === true && flatten !== true)
       return fail('Accessibility structure tags require flatten: true for a flattened recipient copy.')
+    if (accessibleMeta !== undefined && accessible !== true)
+      return fail('accessibleMeta requires accessible: true and flatten: true. No export was started.')
     if (session.pages.length === 0) return fail('nothing to export — the binder is empty')
     if (bookmarkIndexPreviewId !== undefined && flatten !== true)
       return fail('The printable index can be appended only to a flattened recipient copy.')
+    // Every metadata check runs here, before the path is resolved or any engine call.
+    let metaWire: AccessibleMetaWire | undefined
+    if (accessibleMeta !== undefined) {
+      const mapped = accessibleMetaToWire(accessibleMeta, session.pages.length, bookmarkIndexPreviewId !== undefined)
+      if (!mapped.ok) return fail(mapped.message)
+      metaWire = mapped.wire
+    }
     const out = resolveAllowedPath(output, { mustExist: false, purpose: 'exporting a binder' })
     const spec = toExportSpec(session, out, {
       pageCounts: pageCounts ?? false,
       bookmarkIndexPreviewId,
       includeVariance,
       accessible,
+      ...(metaWire ? { accessibleMeta: metaWire } : {}),
       flatten: flatten ?? false
     })
     const missingSources = reviewSnapshot(session).readiness.find((item) => item.kind === 'unavailable-tape-sources')
@@ -5475,7 +5591,7 @@ registerTool(
         )
       }
       if (accessible === true) {
-        const refusal = publicAccessibleRefusal(res.error)
+        const refusal = publicAccessibleRefusal(res.error, metaWire !== undefined)
         if (refusal) return fail(refusal)
       }
       return fail(`export failed: ${res.error}`)
@@ -5524,6 +5640,9 @@ registerTool(
         (accessibleReport?.ok
           ? `Accessibility structure tags written (${accessibleReport.mcids} marked-content item(s) across ${accessibleReport.pages} page(s); ` +
             `${accessibleReport.preserved ? 'existing tags preserved' : 'new tags built'}). ` +
+            (metaWire && (metaWire.headings || metaWire.tables)
+              ? `Requested heading and table tags: ${metaWire.headings?.length ?? 0} heading(s), ${metaWire.tables?.length ?? 0} table(s). `
+              : '') +
             'No PDF/UA validation was run here; conformance requires separate independent veraPDF validation, and this is not a certification.\n'
           : '') +
         (missingSources ? `Warning: ${missingSources.message}\n` : '') +
