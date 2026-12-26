@@ -173,13 +173,19 @@ function assertUnchanged(file, before, label) {
   assert.equal(st.mtimeMs, before.mtimeMs, `${label}: file was modified`)
 }
 
-function trySymlink(target, link) {
+// Only the Windows host may lack the file-symlink privilege. The simulated
+// print platform must not decide which filesystem fixtures can run.
+function canCreateFileSymlinks(hostPlatform) {
+  if (hostPlatform !== 'win32') return true
+  const target = path.join(workDir, 'probe.pdf')
+  writeFileSync(target, SENTINEL)
   try {
-    symlinkSync(target, link)
+    symlinkSync(target, path.join(workDir, 'probe-link.pdf'), 'file')
     return true
   } catch (err) {
-    if (process.platform === 'win32' && (err.code === 'EPERM' || err.code === 'EACCES')) return false
-    throw err
+    if (err.code !== 'EPERM' || err.syscall !== 'symlink') throw err
+    console.warn('SKIP: Windows denied file symlink creation. Skipping only linked source, existing links and arriving links.')
+    return false
   }
 }
 
@@ -196,6 +202,7 @@ async function main() {
   let lastExportPath = null
   let checks = 6
   const platformDescriptor = Object.getOwnPropertyDescriptor(process, 'platform')
+  const fileSymlinks = canCreateFileSymlinks(platformDescriptor.value)
   Object.defineProperty(process, 'platform', { value: 'linux', configurable: true })
 
   const defaultReport = (file, pages) => ({
@@ -632,7 +639,7 @@ async function main() {
       { name: 'source-emptied', mutate: (file) => writeFileSync(file, Buffer.alloc(0)) },
       { name: 'source-deleted', mutate: (file) => rmSync(file, { force: true }) }
     ]
-    if (platformDescriptor.value !== 'win32') {
+    if (fileSymlinks) {
       mutations.push({
         name: 'source-linked',
         // The link target holds the exact preflight bytes, so only refusing the link itself stops it.
@@ -802,12 +809,13 @@ async function main() {
     assertRefused((await capture2({ out: input })).result, 'input as output')
     assertUnchanged(input, beforeInput, 'input as output')
 
-    if (trySymlink(input, path.join(dir, 'link-to-input.pdf'))) {
+    if (fileSymlinks) {
+      symlinkSync(input, path.join(dir, 'link-to-input.pdf'))
       assertRefused((await capture2({ out: path.join(dir, 'link-to-input.pdf') })).result, 'symlink')
       assert.ok(lstatSync(path.join(dir, 'link-to-input.pdf')).isSymbolicLink(), 'the link is still a link')
       assertUnchanged(input, beforeInput, 'symlink target')
-    }
-    if (trySymlink(path.join(dir, 'never-created.pdf'), path.join(dir, 'dangling.pdf'))) {
+
+      symlinkSync(path.join(dir, 'never-created.pdf'), path.join(dir, 'dangling.pdf'))
       assertRefused((await capture2({ out: path.join(dir, 'dangling.pdf') })).result, 'dangling symlink')
       assert.equal(lstatOrNull(path.join(dir, 'never-created.pdf')), null, 'a dangling link is not followed')
       assert.ok(lstatSync(path.join(dir, 'dangling.pdf')).isSymbolicLink())
@@ -835,18 +843,25 @@ async function main() {
       },
       {
         name: 'link-to-input',
-        place: (target) => trySymlink(input, target),
+        requiresSymlink: true,
+        place: (target) => symlinkSync(input, target),
         check: (target) => {
-          if (lstatOrNull(target)?.isSymbolicLink()) assertUnchanged(input, beforeInput, 'arrived link target')
+          assert.ok(lstatSync(target).isSymbolicLink(), 'the arrived link is still a link')
+          assertUnchanged(input, beforeInput, 'arrived link target')
         }
       },
       {
         name: 'dangling-link',
-        place: (target) => trySymlink(path.join(dir, 'arrival-never-created.pdf'), target),
-        check: () => assert.equal(lstatOrNull(path.join(dir, 'arrival-never-created.pdf')), null)
+        requiresSymlink: true,
+        place: (target) => symlinkSync(path.join(dir, 'arrival-never-created.pdf'), target),
+        check: (target) => {
+          assert.ok(lstatSync(target).isSymbolicLink(), 'the arrived dangling link is still a link')
+          assert.equal(lstatOrNull(path.join(dir, 'arrival-never-created.pdf')), null)
+        }
       }
     ]
     for (const a of arrivals) {
+      if (!fileSymlinks && a.requiresSymlink) continue
       const out = path.join(dir, `arrives-${a.name}.pdf`)
       let placedAfterCheck = false
       const { result } = await capture2({
@@ -857,11 +872,7 @@ async function main() {
           placedAfterCheck = lstatOrNull(out) !== null
         }
       })
-      if (!placedAfterCheck) {
-        // Link creation is unsupported here, so nothing arrived and the capture was saved normally.
-        rmSync(out, { force: true })
-        continue
-      }
+      assert.ok(placedAfterCheck, `arrival ${a.name}: fixture was placed during verification`)
       assertRefused(result, `arrival ${a.name}`)
       assert.match(result.reason, /overwrite an existing file/i, `arrival ${a.name}`)
       assert.equal(verifiedPaths.length, 1, `arrival ${a.name}: a refused publish is not retried`)
@@ -951,7 +962,7 @@ async function main() {
 
   const leaked = listPrintTempDirs().filter((n) => !beforeTempDirs.has(n))
   assert.deepEqual(leaked, [], `Leaked print temp dirs: ${leaked.join(', ')}`)
-  console.log(JSON.stringify({ ok: true, checks, leakedTempDirs: 0, printWindows: createdWindows.length }))
+  console.log(JSON.stringify({ ok: true, checks, fileSymlinks, leakedTempDirs: 0, printWindows: createdWindows.length }))
 }
 
 main()
