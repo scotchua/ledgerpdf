@@ -2077,7 +2077,7 @@ def apply_accessible_tagging(
 
     # 5b. Match explicit tables (with strict regularity & genuine cell TextOp mapping)
     matched_tables: dict[int, list[dict[str, Any]]] = {i: [] for i in range(len(page_plans))}
-    for tbl in tables or []:
+    for tbl_no, tbl in enumerate(tables or [], start=1):
         if not isinstance(tbl, dict):
             raise AccessibleExportRefusal("INVALID_TABLE", "Table specification must be an object.")
         raw_pidx = tbl.get("pageIndex", 0)
@@ -2128,7 +2128,8 @@ def apply_accessible_tagging(
         for line_idx, _, _ in matched_rows:
             claimed_lines[raw_pidx].add(line_idx)
 
-        caption_str = str(tbl.get("caption", "")).strip()
+        raw_caption = tbl.get("caption")
+        caption_str = "" if raw_caption is None else str(raw_caption).strip()
         caption_line_idx: int | None = None
         caption_pos: str | None = None
         if caption_str:
@@ -2151,6 +2152,16 @@ def apply_accessible_tagging(
                 caption_line_idx = last_row_idx + 1
                 caption_pos = "after"
                 claimed_lines[raw_pidx].add(caption_line_idx)
+            else:
+                # An explicit printed caption must be real, adjacent, unclaimed page text.
+                # Never store it as a /T title with no /Caption element, and never infer one.
+                raise AccessibleExportRefusal(
+                    "TABLE_CAPTION_MISMATCH",
+                    f"The caption for table {tbl_no} on page {raw_pidx + 1} does not match an unclaimed "
+                    "text line directly above its first row or directly below its last row. Correct the "
+                    "caption to the printed text, or leave it empty to tag the table without a caption; "
+                    "no output was written.",
+                )
 
         matched_tables[raw_pidx].append({
             "caption": caption_str,
