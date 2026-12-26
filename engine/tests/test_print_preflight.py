@@ -690,6 +690,56 @@ def test_unreadable_annotations_fail_closed(tmp_path: Path, monkeypatch):
         assert item["classification"] == "unknown" and item["analysisComplete"] is False
 
 
+def test_annotation_warning_filter_ignores_unrelated_warnings():
+    class Fake:
+        def __init__(self, warnings=None, error=False):
+            self.warnings, self.error = warnings, error
+
+        def get_warnings(self):
+            if self.error:
+                raise RuntimeError("unreadable")
+            return self.warnings
+
+    assert pf._has_annotation_warning(Fake(["x.pdf (page object 4 0): Annots is not an array; removing"])) is True
+    assert pf._has_annotation_warning(Fake(["page 1: /ANNOTS dropped"])) is True
+    assert pf._has_annotation_warning(Fake(error=True)) is True
+    assert pf._has_annotation_warning(Fake([])) is False
+    assert pf._has_annotation_warning(Fake(["object 7 0: stream length is wrong; recovered"])) is False
+
+
+def test_malformed_annots_is_unknown_and_warning_text_is_not_exposed(tmp_path: Path):
+    base = _build(tmp_path / "base.pdf", [_one(PATH), _one(PATH)])
+    with pikepdf.open(BytesIO(base)) as pdf:
+        pdf.pages[0].obj["/Annots"] = Dictionary(A=1)
+        out = BytesIO()
+        pdf.save(out)
+        data = out.getvalue()
+    with pikepdf.open(BytesIO(data), attempt_recovery=False) as check:
+        assert "/Annots" not in check.pages[0].obj
+    items = classify_pages(data, 2)
+    assert [i["classification"] for i in items] == ["unknown", "unknown"]
+    assert all(i["analysisComplete"] is False and i["vectorPainted"] is None for i in items)
+    assert all("not an array" not in i["reason"] and ".pdf" not in i["reason"] for i in items)
+    path = tmp_path / "spool.pdf"
+    path.write_bytes(data)
+    assert verify_vector_spool({"path": str(path)})["isVectorPreserved"] is False
+
+
+def test_late_annotation_warning_downgrades_every_page(tmp_path: Path, monkeypatch):
+    data = _build(tmp_path / "late.pdf", [_one(PATH), _one(PATH)])
+    answers = iter([False, True])
+    monkeypatch.setattr(pf, "_has_annotation_warning", lambda pdf: next(answers, True))
+    items = classify_pages(data, 2)
+    assert [i["classification"] for i in items] == ["unknown", "unknown"]
+    assert all(i["analysisComplete"] is False for i in items)
+
+
+def test_well_formed_annotations_still_classify_as_vector(tmp_path: Path):
+    data = _page_with(tmp_path, PATH, _annot("Link", None, appearance=False), name="clean.pdf")
+    item = _first(data)
+    assert item["classification"] == "vector" and item["analysisComplete"] is True
+
+
 def test_annotation_checks_do_not_change_the_file_or_bytes(tmp_path: Path):
     data = _page_with(
         tmp_path, PATH,

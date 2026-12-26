@@ -703,6 +703,28 @@ def _printable_annotation_reason(page_obj: Any) -> str | None:
     )
 
 
+_ANNOTATION_UNCERTAIN = (
+    "The page annotations could not be fully read, so printable annotations could not be ruled out."
+)
+
+
+def _has_annotation_warning(pdf: Any) -> bool:
+    """True when the parser reported anything about annotations, or its warnings cannot be read.
+
+    The parser repairs a malformed /Annots (one that is not an array) by dropping it
+    while opening, so the page then looks as if it had no annotations. The only trace
+    is a warning. Only the fact that an annotation warning exists is used; its text
+    (which can carry file details) is never kept or returned. Warnings about other
+    things are ignored. Warnings can also surface late, as pages are read, so this is
+    checked more than once and the caller keeps the result.
+    """
+    try:
+        warnings = pdf.get_warnings()
+        return any("annot" in str(item).lower() for item in warnings)
+    except Exception:
+        return True
+
+
 def _render_rgb(page: Any, scale: float, pixels: int, budget: _Budget, background: tuple[int, int, int, int]) -> Any:
     budget.spend_pixels(pixels)
     bitmap = page.render(scale=scale, may_draw_forms=False, draw_annots=False, fill_color=background)
@@ -884,6 +906,21 @@ def classify_pages(data: bytes, page_count: int) -> list[dict[str, Any]]:
             results.clear()
             fill("The page count did not match while checking page content.", 1)
             return results
+        # Read every page's annotations first, then look at the parser warnings: a
+        # malformed /Annots is dropped on open or on first page access and leaves
+        # only a warning, and the warning cannot be tied to one page, so it makes
+        # every page uncertain.
+        annotation_reasons: dict[int, str | None] = {}
+        for index in range(min(page_count, MAX_CLASSIFY_PAGES)):
+            try:
+                annotation_reasons[index] = _printable_annotation_reason(annot_pdf.pages[index].obj)
+            except _Incomplete as exc:
+                annotation_reasons[index] = str(exc)
+            except Exception:
+                annotation_reasons[index] = _ANNOTATION_UNCERTAIN
+        if _has_annotation_warning(annot_pdf):
+            fill(_ANNOTATION_UNCERTAIN, 1)
+            return results
         budget = _Budget()
         for index in range(page_count):
             number = index + 1
@@ -893,7 +930,7 @@ def classify_pages(data: bytes, page_count: int) -> list[dict[str, Any]]:
                 continue
             page = None
             try:
-                annotation_reason = _printable_annotation_reason(annot_pdf.pages[index].obj)
+                annotation_reason = annotation_reasons[index]
                 if annotation_reason is not None:
                     results.append({"pageNumber": number, **_unknown_page(annotation_reason)})
                     continue
@@ -909,6 +946,10 @@ def classify_pages(data: bytes, page_count: int) -> list[dict[str, Any]]:
                         page.close()
                     except Exception:
                         pass
+        # A warning that surfaced after the first check also makes the whole result uncertain.
+        if _has_annotation_warning(annot_pdf):
+            results.clear()
+            fill(_ANNOTATION_UNCERTAIN, 1)
     finally:
         try:
             annot_pdf.close()
