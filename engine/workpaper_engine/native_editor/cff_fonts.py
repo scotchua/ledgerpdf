@@ -14,6 +14,7 @@ instead of guessing.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import isfinite
 from string import digits
 import struct
 from typing import Any, Callable
@@ -23,6 +24,7 @@ MAX_FONT_DICTS = 256
 MAX_SUBR_DEPTH = 10
 MAX_CHARSTRING_STEPS = 60_000
 MAX_CHARSTRING_BYTES = 65_535
+MAX_DICT_BYTES = 8_192
 MAX_STACK = 513
 OUTLINE_TOLERANCE = 0.01
 
@@ -77,6 +79,8 @@ STD_STRING_COUNT = 391
 
 def _dict_items(blob: bytes) -> list[tuple[int, list[float], bytes]]:
     """Split a DICT into (operator, operands, raw bytes including the operator)."""
+    if len(blob) > MAX_DICT_BYTES:
+        raise ValueError("CFF DICT is too long")
     items: list[tuple[int, list[float], bytes]] = []
     operands: list[float] = []
     i = start = 0
@@ -116,6 +120,8 @@ def _dict_items(blob: bytes) -> list[tuple[int, list[float], bytes]]:
                     text += (digits + ".EE?-")[nib] if nib != 0x0C else "E-"
                 i += 1
             operands.append(float(text))
+            if not isfinite(operands[-1]):
+                raise ValueError("CFF real number out of range")
         elif 32 <= b0 <= 246:
             operands.append(float(b0 - 139))
             i += 1
@@ -176,9 +182,17 @@ class CffGlyph:
 
 
 class CffFont:
-    """A single-font CFF program with standard 1000-unit scaling."""
+    """A single-font CFF program.
 
-    def __init__(self, data: bytes) -> None:
+    max_steps limits the charstring work of the whole font, for a program that came inside a PDF.
+    A font without standard_scaling can say which glyphs it has, but is never matched or copied.
+    """
+
+    def __init__(self, data: bytes, max_steps: int | None = None) -> None:
+        self.standard_scaling = True
+        self._max_steps = max_steps
+        self._steps = 0
+        self._subr_tables: dict[int, tuple[bytes, ...]] = {}
         try:
             self._parse(data)
         except (struct.error, IndexError, OverflowError) as exc:
@@ -224,12 +238,12 @@ class CffFont:
                     (_DEFAULT_MATRIX, None),
                     (_DEFAULT_MATRIX, _IDENTITY_MATRIX),
                 }:
-                    raise ValueError("Unsupported CFF scaling")
+                    self.standard_scaling = False
                 self._fds.append(self._read_private(data, fd))
             self._fd_select = self._read_fd_select(data, int(top[_FD_SELECT][0]))
         else:
             if top_matrix not in (None, _DEFAULT_MATRIX):
-                raise ValueError("Unsupported CFF scaling")
+                self.standard_scaling = False
             self._fds = [self._read_private(data, top)]
             self._fd_select = bytes(self.num_glyphs)
 
@@ -252,8 +266,15 @@ class CffFont:
             raise ValueError("CFF string out of range")
         return self._strings[idx].decode("latin-1")
 
-    @staticmethod
-    def _read_private(data: bytes, owner: dict[int, list[float]]) -> _FontDict:
+    def _read_subrs(self, data: bytes, off: int) -> tuple[bytes, ...]:
+        # Font dictionaries can share one table. Tables that overlap would multiply its size.
+        if off not in self._subr_tables:
+            self._subr_tables[off] = tuple(_read_index(data, off)[0])
+            if sum(len(s) for table in self._subr_tables.values() for s in table) > len(data):
+                raise ValueError("Overlapping CFF subroutines")
+        return self._subr_tables[off]
+
+    def _read_private(self, data: bytes, owner: dict[int, list[float]]) -> _FontDict:
         if len(owner.get(18, [])) != 2:
             return _FontDict((), 0.0, 0.0, ())
         size, off = (int(v) for v in owner[18])
@@ -261,14 +282,12 @@ class CffFont:
             raise ValueError("CFF private data out of range")
         items = _dict_items(data[off : off + size])
         values = {op: args for op, args, _raw in items}
-        subrs: list[bytes] = []
-        if values.get(19):
-            subrs, _ = _read_index(data, off + int(values[19][0]))
+        subrs = self._read_subrs(data, off + int(values[19][0])) if values.get(19) else ()
         return _FontDict(
             tuple((op, raw) for op, _args, raw in items if op != 19),
             (values.get(20) or [0.0])[0],
             (values.get(21) or [0.0])[0],
-            tuple(subrs),
+            subrs,
         )
 
     def _read_fd_select(self, data: bytes, off: int) -> bytes:
@@ -361,11 +380,15 @@ class CffFont:
             raise ValueError("CFF glyph out of range")
         done = self._glyphs.get(gid)
         if done is None:
-            fd = self._fds[self._fd_select[gid]]
+            if self._max_steps is not None and self._steps > self._max_steps:
+                raise ValueError("CFF font is too complex")
+            run = _Type2Run(self._fds[self._fd_select[gid]], self._gsubrs)
             try:
-                done = _Type2Run(fd, self._gsubrs).run(self._charstrings[gid])
+                done = run.run(self._charstrings[gid])
             except (IndexError, struct.error, ZeroDivisionError, OverflowError) as exc:
                 raise ValueError(f"Corrupt CFF glyph {gid}") from exc
+            finally:
+                self._steps += run.steps
             self._glyphs[gid] = done
         return done
 
@@ -414,8 +437,6 @@ class _Type2Run:
         self._exec(code, 0)
         if not self.ended:
             raise ValueError("Charstring does not end")
-        if len(self.out) > MAX_CHARSTRING_BYTES:
-            raise ValueError("Expanded charstring is too long")
         width = self.fd.default_width if self.width is None else self.fd.nominal_width + self.width
         return CffGlyph(width, tuple(self.path), bytes(self.out))
 
@@ -427,6 +448,8 @@ class _Type2Run:
             self.out += _encode_charstring_number(value)
         self.out += op
         self.stack.clear()
+        if len(self.out) > MAX_CHARSTRING_BYTES:
+            raise ValueError("Expanded charstring is too long")
 
     # Path
 
@@ -548,6 +571,8 @@ class _Type2Run:
 
     def _escape(self, op: int) -> None:
         s = self.stack
+        if op == 0:
+            return  # dotsection: an old hinting operator that draws nothing
         if op in _FLEX_OPS:
             _FLEX_OPS[op](self, list(s))
             self._emit(bytes([12, op]))
@@ -679,6 +704,8 @@ def build_cid_subset(font: CffFont, gids: list[int], font_name: str) -> bytes:
     """Write a CID-keyed CFF holding gids in order. gids[0] must be 0; CID equals the new glyph number."""
     if not gids or gids[0] != 0 or len(gids) > MAX_CFF_GLYPHS:
         raise ValueError("A CFF subset must start with .notdef")
+    if not font.standard_scaling:
+        raise ValueError("Unsupported CFF scaling")
     used_fds = sorted({font.font_dict_index(g) for g in gids})
     fd_map = {old: new for new, old in enumerate(used_fds)}
     n = len(gids)

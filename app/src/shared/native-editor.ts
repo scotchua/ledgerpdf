@@ -355,9 +355,8 @@ export function nativeEditorFontQuestion(
 export function nativeEditorFontQuestionText({ parts, candidates }: NativeEditorFontQuestion): string {
   const reasons = parts.map(({ fontName, characters, wholeText }) => {
     if (wholeText) return `LedgerPDF can't add to ${fontName}, the font this text uses, so all of that text would change font.`
-    const shown = characters.slice(0, 12).map((ch) => `“${ch}”`).join(', ')
-    const more = characters.length > 12 ? ` and ${characters.length - 12} more` : ''
-    return `LedgerPDF can't add ${shown}${more} in ${fontName}, the font this text uses.`
+    const shown = characters.map((ch) => `“${ch}”`).join(', ')
+    return `LedgerPDF can't add ${shown} in ${fontName}, the font this text uses.`
   })
   return `${reasons.join(' ')} Use ${candidates.join(' or ')} there instead? It may look slightly different.`
 }

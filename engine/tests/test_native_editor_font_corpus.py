@@ -13,6 +13,7 @@ import shutil
 import struct
 import subprocess
 from typing import Any
+import zlib
 
 import numpy as np
 import pikepdf
@@ -20,7 +21,7 @@ from pikepdf import Array, Dictionary, Name
 import pypdfium2 as pdfium
 import pytest
 
-from workpaper_engine.native_editor import fonts
+from workpaper_engine.native_editor import cff_fonts, fonts
 from workpaper_engine.native_editor.api import native_edit_apply, native_edit_inspect, native_edit_preview
 from workpaper_engine.native_editor.cff_fonts import CffFont, build_cid_subset, same_glyph
 from workpaper_engine.native_editor.fonts import OpenTypeCffFace, TrueTypeFace, get_bundled_font_face
@@ -134,7 +135,15 @@ def _index(items: list[bytes]) -> bytes:
     return struct.pack(">HB", len(items), 4) + struct.pack(f">{len(offsets)}I", *offsets) + b"".join(items)
 
 
-def _name_keyed_cff(font: CffFont, chars: str) -> bytes:
+def _real(value: float) -> bytes:
+    nibbles = [{".": 10, "-": 14}.get(c) or int(c) for c in f"{value:.12f}".rstrip("0")] + [15]
+    nibbles += [15] * (len(nibbles) % 2)
+    return b"\x1e" + bytes(a << 4 | b for a, b in zip(nibbles[::2], nibbles[1::2]))
+
+
+def _name_keyed_cff(
+    font: CffFont, chars: str, *, scale: float | None = None, change: dict[str, Any] | None = None
+) -> bytes:
     """The kind of subset a PDF writer makes from a simple font: renumbered glyphs, names kept."""
     gids = [0, *(font.gid_for_name(_glyph_name(ch)) for ch in chars)]
     number = lambda v: b"\x1d" + struct.pack(">i", v)  # noqa: E731
@@ -142,14 +151,19 @@ def _name_keyed_cff(font: CffFont, chars: str) -> bytes:
     head = b"\1\0\4\4" + _index([b"CorpusSerif"])
     strings = _index(names) + _index([])
     charset = b"\0" + struct.pack(f">{len(names)}H", *(391 + i for i in range(len(names))))
-    glyphs = _index([font.glyph(g).charstring for g in gids])
+    keep = lambda charstring: charstring  # noqa: E731
+    glyphs = _index(
+        [(change or {}).get(ch, keep)(font.glyph(g).charstring) for ch, g in zip(["", *chars], gids)]
+    )
     private = font.private_bytes(0)
+    zero = b"\x8b"
+    matrix = b"" if scale is None else (_real(scale) + zero + zero) * 2 + b"\x0c\x07"
 
     def top(charset_at: int) -> bytes:
         chars_at = charset_at + len(charset)
         return _index(
             [
-                number(charset_at) + b"\x0f" + number(chars_at) + b"\x11"
+                matrix + number(charset_at) + b"\x0f" + number(chars_at) + b"\x11"
                 + number(len(private)) + number(chars_at + len(glyphs)) + b"\x12"
             ]
         )
@@ -341,11 +355,12 @@ def _edit(pdf_bytes: bytes, tmp_path: Path, text: str, **op: Any) -> tuple[bytes
     seen = native_edit_inspect({"path": str(source), "pageIndex": 0})
     paragraph = seen["page"]["paragraphs"][0]
     assert paragraph["editable"], paragraph
+    wording = {} if "spans" in op else {"text": text}
     command = {
         "path": str(source),
         "pageIndex": 0,
         "expectedSha256": seen["sha256"],
-        "operations": [{"kind": "replace_paragraph", "paragraphId": paragraph["id"], "text": text, **op}],
+        "operations": [{"kind": "replace_paragraph", "paragraphId": paragraph["id"], **wording, **op}],
     }
     preview = native_edit_preview(command)
     out = tmp_path / "edited.pdf"
@@ -507,3 +522,174 @@ def test_a_private_encoding_is_not_read_as_a_standard_one(tmp_path: Path) -> Non
         pdf.save(path)
     page = native_edit_inspect({"path": str(path), "pageIndex": 0})["page"]
     assert not any(p["editable"] for p in page["paragraphs"])
+
+
+def _cff_sample(program: bytes, text: str = BEFORE) -> bytes:
+    chars = "".join(sorted(set(text)))
+    return _simple_pdf(
+        text, chars, name="AAAAAB+CorpusSerif", codec="cp1252", encoding="WinAnsiEncoding", subtype="/Type1",
+        key="/FontFile3", program=program, width_of=_cff_parts()[2], stream_type="/Type1C",
+    )
+
+
+def _asked(pdf_bytes: bytes, tmp_path: Path, text: str, **op: Any) -> list[dict[str, Any]]:
+    with pytest.raises(NativeEditRefusal) as caught:
+        _edit(pdf_bytes, tmp_path, text, **op)
+    assert caught.value.code == "FONT_GLYPH_UNAVAILABLE"
+    return caught.value.details["substitutions"]
+
+
+SHUFFLED = BEFORE.replace("125", "152")
+
+
+@needs_cff
+@pytest.mark.parametrize("program", ["scaled", "damaged"])
+def test_a_character_the_font_may_lack_is_asked_about(
+    program: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The text would save, but the page would show nothing where the new digits belong."""
+    _install(monkeypatch)
+    chars = "".join(sorted(set(BEFORE)))
+    data = _name_keyed_cff(_cff_parts()[1], chars, scale=1 / 2048) if program == "scaled" else b"not a font" * 9
+    pdf = _cff_sample(data)
+    assert _asked(pdf, tmp_path, BEFORE.replace("1", "7"))[0]["characters"] == ["7"]
+    # What the page already shows can still be reused.
+    _out, result = _edit(pdf, tmp_path, SHUFFLED)
+    assert {plan["tier"] for plan in result["fontPlans"].values()} == {"exact-preservation"}
+
+
+def test_a_mac_table_does_not_stand_in_for_the_unicode_table(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """In one table the section sign's code is the section sign, in the other it is a sharp s."""
+    _install(monkeypatch)
+    face = get_bundled_font_face("Liberation Sans")
+    text = "Gro\u00df 125 Ab."
+    chars = "".join(sorted(set(text)))
+    tables = _tables(TrueTypeFace(_mac_writer_truetype(face, chars)))
+    mac = tables[b"cmap"][12:]
+    by_char = _unicode_cmap({ord(ch): gid for gid, ch in enumerate(chars, start=1)})[12:]
+    tables[b"cmap"] = struct.pack(">HHHHIHHI", 0, 2, 1, 0, 20, 3, 1, 20 + len(mac)) + mac + by_char
+    pdf = _simple_pdf(
+        text, chars, name="AAAAAB+LiberationSans", codec="cp1252", encoding="WinAnsiEncoding", subtype="/TrueType",
+        key="/FontFile2", program=_sfnt(b"\0\1\0\0", tables), width_of=_truetype_width(face),
+    )
+    assert _asked(pdf, tmp_path, "Gro\u00df \u00a7125 Ab.")[0]["characters"] == ["\u00a7"]
+
+
+@needs_cff
+@pytest.mark.parametrize(
+    "charstring",
+    [
+        lambda data: data[:-1] + b"\x0c\x00" + data[-1:],
+        lambda _data: b"\x8b\x8b" + b"\x1c\x00\x61" + b"\x1c\x00\xc1" + b"\x0e",
+    ],
+    ids=["old-hint", "two-glyph-accent"],
+)
+def test_a_glyph_that_cannot_be_compared_can_still_be_reused(
+    charstring: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install(monkeypatch)
+    chars = "".join(sorted(set(BEFORE)))
+    pdf = _cff_sample(_name_keyed_cff(_cff_parts()[1], chars, change={"u": charstring}))
+    out, result = _edit(pdf, tmp_path, SHUFFLED)
+    assert {plan["tier"] for plan in result["fontPlans"].values()} == {"exact-preservation"}
+    assert _read_back(out, tmp_path) == [SHUFFLED] * 2
+
+
+def test_a_glyph_the_fonts_own_table_leaves_out_must_match_too(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    face, bold = (get_bundled_font_face("Liberation Sans", bold=b) for b in (False, True))
+    installed = tmp_path / "Sans.ttf"
+    installed.write_bytes(_sfnt(b"\0\1\0\0", _tables(face)))
+    _install(monkeypatch, installed)
+    pdf = pikepdf.Pdf.new()
+    font, codes, _widths = fonts.embed_type0_subset(pdf, face, set(BEFORE))
+    program = font.DescendantFonts[0].FontDescriptor.FontFile2
+    subset = TrueTypeFace(program.read_bytes())
+    tables = _tables(subset)
+    glyphs = [subset.glyph_bytes(g) for g in range(subset.num_glyphs)]
+    glyphs[codes["o"]] = bold.glyph_bytes(bold.unicode_cmap()[ord("o")])
+    glyphs = [g + b"\0" * (-len(g) % 4) for g in glyphs]
+    loca = [sum(map(len, glyphs[:i])) for i in range(len(glyphs) + 1)]
+    head = bytearray(tables[b"head"])
+    struct.pack_into(">h", head, 50, 1)
+    tables |= {
+        b"glyf": b"".join(glyphs), b"loca": struct.pack(f">{len(loca)}I", *loca), b"head": bytes(head),
+        b"cmap": _unicode_cmap({ord("T"): codes["T"]}),
+    }
+    program.write(_sfnt(b"\0\1\0\0", tables))
+    _page(pdf, font, b"".join(struct.pack(">H", codes[ch]) for ch in BEFORE))
+    assert _asked(_saved(pdf), tmp_path, BEFORE.replace("1", "7"))[0]["characters"] == ["7"]
+
+
+def _hostile_cff(glyphs: int, subr: bytes, charstring: bytes, font_dicts: int = 1) -> bytes:
+    """Many glyphs and font dictionaries that all lean on one subroutine."""
+    number = lambda v: b"\x1d" + struct.pack(">i", v)  # noqa: E731
+    before = b"\1\0\4\4" + _index([b"X"])
+    strings = _index([b"Adobe", b"Identity"]) + _index([])
+    charset = b"\2" + struct.pack(">HH", 1, glyphs - 2)
+    select = b"\3" + struct.pack(">HHBH", 1, 0, 0, glyphs)
+    chars = _index([charstring] * glyphs)
+    private = number(6) + b"\x13" + _index([subr])
+
+    def build(at: tuple[int, ...]) -> tuple[bytes, tuple[int, ...]]:
+        top = _index(
+            [
+                number(391) + number(392) + number(0) + b"\x0c\x1e" + number(at[0]) + b"\x0f" + number(at[1])
+                + b"\x0c\x25" + number(at[2]) + b"\x11" + number(at[4]) + b"\x0c\x24"
+            ]
+        )
+        parts = [before + top + strings, charset, select, chars, private]
+        ends = [sum(map(len, parts[: i + 1])) for i in range(5)]
+        return b"".join(parts) + _index([number(6) + number(at[3]) + b"\x12"] * font_dicts), tuple(ends)
+
+    return build(build((0,) * 5)[1])[0]
+
+
+def test_a_hostile_cff_font_has_a_fixed_cost() -> None:
+    lines = _hostile_cff(400, b"\x8c\x8c\x05" * 15_000 + b"\x0b", b"\x8b\x8b\x15\x20\x0a\x0e")
+    font = CffFont(lines, max_steps=100_000)
+    with pytest.raises(ValueError, match="too complex"):
+        for gid in range(400):
+            font.glyph(gid)
+    assert font._steps < 200_000
+    shared = CffFont(_hostile_cff(3, b"\0" * 100_000 + b"\x0b", b"\x8b\x8b\x15\x0e", font_dicts=256))
+    assert len({id(fd.subrs) for fd in shared._fds}) == 1
+
+
+def test_an_oversized_font_program_is_not_expanded() -> None:
+    pdf = pikepdf.Pdf.new()
+    stream = pdf.make_stream(b"")
+    stream.write(zlib.compress(bytes(fonts.MAX_FONT_BYTES + 100)), filter=Name.FlateDecode)
+    with pytest.raises(ValueError, match="too large"):
+        fonts._font_program_bytes(stream)
+
+
+def test_an_infinite_number_in_a_font_is_a_damaged_font() -> None:
+    with pytest.raises(ValueError):
+        cff_fonts._dict_items(b"\x1e\x1b\x99\x9f\x05")
+
+
+def test_a_font_without_a_name_matches_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    source, _control, path = _sample("truetype-type0", tmp_path)
+    _install(monkeypatch, path)
+    with pikepdf.open(BytesIO(source)) as pdf:
+        info = fonts.inspect_font_resource("F1", pdf.pages[0].Resources.Font.F1)
+        assert len(list(fonts._matching_references(info))) == 1
+        info.family = "-"
+        assert not list(fonts._matching_references(info))
+
+
+@pytest.mark.parametrize("family", ["Liberation Sans", "Bitstream Vera Sans"])
+def test_one_yes_covers_only_that_edit(family: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _install(monkeypatch)
+    source = _type0_pdf(get_bundled_font_face("Liberation Sans"), BEFORE)
+    after = "Total due 725."
+    saved, _result = _edit(source, tmp_path, after, approvedSubstitution=family)
+    with pikepdf.open(BytesIO(saved)) as pdf:
+        substitute = next(str(key).lstrip("/") for key in pdf.pages[0].Resources.Font if str(key).startswith("/FSUB"))
+    # Deleting something else keeps the approved character and asks nothing.
+    shorter = after.split(" ", 1)[1]
+    kept, _result = _edit(saved, tmp_path, shorter)
+    assert _read_back(kept, tmp_path) == [shorter] * 2
+    # Naming the substitute font in the request is not an approval.
+    spans = [{"text": "7", "fontResource": substitute}]
+    assert _asked(saved, tmp_path, "", spans=spans)[0]["characters"] == ["7"]

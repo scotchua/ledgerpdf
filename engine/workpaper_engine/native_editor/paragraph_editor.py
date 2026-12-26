@@ -1566,11 +1566,15 @@ def _apply_spans_or_text(
             fs = float(sp.get("fontSizePt") if sp.get("fontSizePt") is not None else para.font_size_pt)
             al = float(sp.get("alpha") if sp.get("alpha") is not None else para.alpha)
             rgb = (float(raw_rgb[0]), float(raw_rgb[1]), float(raw_rgb[2]))
+            resource = str(sp.get("fontResource") or para.primary_font_resource)
+            if not isinstance(sp.get("_colorOps"), tuple):
+                # A caller can't pick a substitute font by name. That takes an approval for this edit.
+                resource = origins.get(resource, resource)
             out.append(
                 _validate_style_span(
                     InlineStyleSpan(
                         text=str(sp.get("text", "")),
-                        font_resource=str(sp.get("fontResource") or para.primary_font_resource),
+                        font_resource=resource,
                         font_base=para.primary_font_base,
                         font_size_pt=fs,
                         color_rgb=rgb,

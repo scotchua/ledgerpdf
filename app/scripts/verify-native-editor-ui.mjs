@@ -73,6 +73,11 @@ try {
   const wholeText = nativeEditorFontQuestion(
     { ...refusalDetails, substitutions: [{ fontBase: 'Locked', characters: ['9'], scope: 'all' }] }, [replaceOp]
   )
+  const many = Array.from('абвгдежзийклмноп')
+  const long = nativeEditorFontQuestion(
+    { ...refusalDetails, substitutions: [{ fontBase: 'Locked', characters: many, scope: 'missing' }] }, [replaceOp]
+  )
+  for (const ch of many) assert.ok(nativeEditorFontQuestionText(long).includes(`“${ch}”`), 'every character is named')
   assert.match(nativeEditorFontQuestionText(wholeText), /all of that text would change font/)
   for (const [details, ops] of [
     [undefined, [replaceOp]],
