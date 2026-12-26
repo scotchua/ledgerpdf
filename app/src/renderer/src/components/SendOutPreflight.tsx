@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { footingPageLocation, type ReviewSnapshot } from '../review'
 import {
   buildAccessibleStructure,
@@ -131,7 +131,9 @@ export function SendOutPreflight({
   latestReport.current = report
   const reportTo = useRef(onAccessibleStructureChange)
   reportTo.current = onAccessibleStructureChange
-  useEffect(() => { reportTo.current?.(latestReport.current) }, [reportKey])
+  // Publish the report before the corrected form can be submitted. A passive
+  // effect can leave the parent's send handler one edit behind the visible form.
+  useLayoutEffect(() => { reportTo.current?.(latestReport.current) }, [reportKey])
   useEffect(() => () => { reportTo.current?.(null) }, [])
   useEffect(() => { if (blockedSends > 0 && !structureBlocked) setBlockedSends(0) }, [blockedSends, structureBlocked])
   useEffect(() => { if (blockedSends > 0) structureSummary.current?.focus() }, [blockedSends])

@@ -369,12 +369,28 @@ async function run(win) {
   assert.equal(fs.existsSync(outPdf), false, 'a blocked send must not write the copy')
 
   // Correct the page and send. A Send anyway path needs one more click to arm.
+  // Submit as soon as the invalid-page summary clears. Waiting for another
+  // renderer round trip can hide stale parent state on the first valid send.
+  await evaluate(`(() => {
+    const dialog = document.querySelector('[role="dialog"][aria-label="Send-out readiness"]')
+    const observer = new MutationObserver(() => {
+      if (dialog.querySelector('.preflight-structure-summary')) return
+      observer.disconnect()
+      const send = Array.from(dialog.querySelectorAll('.preflight-actions button'))
+        .find(b => b.textContent.trim() === 'Continue to save' || b.textContent.includes('Send anyway'))
+      window.qaCorrectedSend = Boolean(send && !send.disabled)
+      send?.click()
+    })
+    observer.observe(dialog, { childList: true, subtree: true })
+  })()`)
   await fill('Tables', 1, 'Page number', '2')
   await until(`!document.querySelector('.preflight-structure-summary')`, 'summary cleared after the correction')
-  await attempt()
+  assert.equal(await evaluate('window.qaCorrectedSend'), true, 'the first valid send must be available')
   let armedClicked = false
   for (let i = 0; i < 600; i++) {
     if (!(await evaluate(dialogOpen))) break
+    assert.doesNotMatch(await evaluate(`document.querySelector('.status-text').textContent`),
+      /Headings and tables need attention/, 'the corrected table must be used immediately')
     if (!armedClicked && await clickFooter(`b.textContent.includes('choose file')`)) armedClicked = true
     await delay(50)
   }
