@@ -195,6 +195,39 @@ def test_double_spaced_lines_under_a_heading_stay_one_paragraph(second_heading: 
     assert counts == ([1, 1, 3, 3] if second_heading else [1, 3])
 
 
+CLOSE_PARAGRAPHS = {
+    "uneven gaps": [
+        (125, "Prepared for the owner of the business and its accountant."),
+        (150, "This second paragraph is long enough that the browser wrapped"),
+        (164, "it onto another line."),
+    ],
+    "one line each": [
+        (125, "The April rent of 1,250.00 was paid in full."),
+        (150, "The deposit of 480.00 is held by the bank for the owner."),
+        (175, "The balance of 605.00 is due at the end of the month."),
+    ],
+}
+
+
+@pytest.mark.parametrize("name", CLOSE_PARAGRAPHS)
+def test_paragraphs_read_as_one_are_not_run_together(name: str) -> None:
+    lines = CLOSE_PARAGRAPHS[name]
+    source = _make(PAGE + _text(72, 100, "Sample Harbor", size=18) + b"".join(_text(72, y, t) for y, t in lines))
+    with pikepdf.open(BytesIO(source)) as pdf:
+        found = next(p for p in inspect_page(pdf, 0).paragraphs if lines[0][1] in p.text)
+    assert len(found.lines) == 3 and found.editable == (name == "one line each")
+    with pytest.raises(NativeEditRefusal) as refusal:
+        replace_paragraph_bytes(source, 0, found.id, found.flow_text + " Thank you.")
+    assert refusal.value.code == "PARAGRAPH_UNEDITABLE"
+
+
+@pytest.mark.parametrize("gap", [14, 27.6])
+def test_one_wrapped_paragraph_stays_editable(gap: float) -> None:
+    lines = ["The owner paid the balance on April 15 and asked for a", "receipt, which the office sent the same day together with", "a copy of the signed return."]
+    source = _make(PAGE + b"".join(_text(72, 100 + gap * i, line) for i, line in enumerate(lines)))
+    assert "April 16" in _lines(_replace(source, "April 15", "April 16"))[0]
+
+
 FADED = b"/Faded gs 1 g 250 350 900 80 re f\n"
 
 

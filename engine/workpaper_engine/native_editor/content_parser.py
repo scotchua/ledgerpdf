@@ -974,6 +974,9 @@ def _count_image_xobject_uses(pdf: pikepdf.Pdf) -> Counter[tuple[int, int]]:
     return counts
 
 
+SEVERAL_PARAGRAPHS = "This looks like more than one paragraph, and an edit could run them together."
+
+
 def _build_lines_and_paragraphs(
     page_index: int,
     runs: list[TextRun],
@@ -1132,6 +1135,7 @@ def inspect_page(pdf: pikepdf.Pdf, page_index: int) -> PageModel:
     warnings: list[str] = []
     truncated = False
     unlisted_drawing = False
+    open_transform_streams: set[int] = set()
 
     # Collect raw /Contents streams individually so operator spans are exact per stream
     contents_obj = page.obj.get(Name("/Contents"))
@@ -1864,6 +1868,8 @@ def inspect_page(pdf: pikepdf.Pdf, page_index: int) -> PageModel:
             q_start_stack,
             clip_path,
         )
+        if not all(abs(a - b) < 1e-9 for a, b in zip(gstate.ctm, (1.0, 0.0, 0.0, 1.0, 0.0, 0.0))):
+            open_transform_streams.add(s_idx)
         if truncated:
             break
 
@@ -1924,6 +1930,18 @@ def inspect_page(pdf: pikepdf.Pdf, page_index: int) -> PageModel:
         for p in paragraphs:
             p.editable = False
             p.refusal_reason = "The page could not be fully inspected."
+    from .layout import has_deliberate_line_break, has_uneven_line_gaps
+
+    # Pages printed from a browser scale the whole page and never undo it. Their paragraphs often sit
+    # close enough to be read as one, and an edit would then run them together.
+    for p in paragraphs:
+        if not p.editable or not any(r.stream_index in open_transform_streams for ln in p.lines for r in ln.runs):
+            continue
+        if has_uneven_line_gaps(p):
+            p.editable = False
+            p.refusal_reason = SEVERAL_PARAGRAPHS
+        else:
+            p.keeps_line_breaks = has_deliberate_line_break(p)
     if tagged:
         for p in paragraphs:
             if p.editable and not p.mcids:

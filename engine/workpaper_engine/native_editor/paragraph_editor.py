@@ -16,6 +16,7 @@ import pypdfium2 as pdfium
 
 from ..geometry import PageGeom, visual_to_user
 from .content_parser import (
+    SEVERAL_PARAGRAPHS,
     _clip_contains_box,
     _mat_mul,
     _num,
@@ -1728,6 +1729,8 @@ def replace_paragraph_bytes(
             )
 
         para_blocks = _tokenize_spans(styled_segments)
+        if para.keeps_line_breaks and len(para_blocks) < len(para.lines):
+            raise NativeEditRefusal("PARAGRAPH_UNEDITABLE", SEVERAL_PARAGRAPHS)
         left_margin = para.column_bbox.left
         right_margin = max(para.column_bbox.right, para.bbox_visual.right)
         # Preserve original first-line baseline Y

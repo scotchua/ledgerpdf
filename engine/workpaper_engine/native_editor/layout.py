@@ -304,6 +304,25 @@ def extract_paragraph_spans(para: Paragraph) -> list[InlineStyleSpan]:
     return spans
 
 
+def has_uneven_line_gaps(para: Paragraph) -> bool:
+    gaps = [below.baseline_y - line.baseline_y for line, below in zip(para.lines, para.lines[1:])]
+    return bool(gaps) and max(gaps) > max(min(gaps) * 1.25, min(gaps) + 2.0)
+
+
+def has_deliberate_line_break(para: Paragraph) -> bool:
+    """Whether a line ends where the next word would have fit, so the break was not made by wrapping."""
+    widest = max(line.bbox_visual.width for line in para.lines)
+    for line, below in zip(para.lines, para.lines[1:]):
+        text = below.text.strip()
+        if not text or line.text.rstrip().endswith("-"):
+            continue
+        # The width of the word is an estimate, so ask for some room to spare.
+        next_word = below.bbox_visual.width * (len(text.split()[0]) + 1) / len(text)
+        if line.bbox_visual.width + next_word * 1.25 + line.font_size_pt * 0.5 < widest:
+            return True
+    return False
+
+
 def build_page_layout(
     page_index: int,
     runs: list[TextRun],
