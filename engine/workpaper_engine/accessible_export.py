@@ -6,11 +6,14 @@ Design guarantees:
   (paths/images/Form XObjects/shadings), contain untagged annotations (§7.18),
   have invalid heading hierarchies (§7.4.2), or have heading/table metadata that
   cannot be mapped to real page text runs.
-- Never labels real content as `/Artifact`, never substitutes placeholder
-  `/ActualText`, never applies a blanket single-tag wrapper to arbitrary pages,
-  and never hides or removes material.
+- Keeps source painting intact. Only text proven wholly outside the effective clip is
+  marked `/Artifact` and omitted from the logical structure. Never substitutes
+  placeholder `/ActualText` or applies a blanket single-tag wrapper. Text whose ink cannot
+  be bounded is refused unless its possible extent is clear of every page edge.
 - Parses actual page content streams, decodes text runs in visual reading order
-  (accounting for `/CropBox` and `/Rotate`), wraps actual content operators with
+  (accounting for `/CropBox` and `/Rotate`, and for each page's printed reading direction taken from
+  the text and graphics matrices: upright, 90/270 degrees sideways or upside down; mixed, skewed or
+  mirrored axes are refused, never guessed), wraps actual content operators with
   unique per-page `/MCID` marked-content sequences (`BDC`/`EMC`), and links them
   bidirectionally to `/StructTreeRoot` (`/Document` -> `/Sect` -> `/H1`..`/H6`,
   `/P`, `/Table` -> `/Caption`, `/TR`, `/TH` with `/Scope`, `/TD`) and `/ParentTree`.
@@ -49,13 +52,16 @@ import json
 import math
 from pathlib import Path
 import re
+import struct
 from typing import Any
+import zlib
 from xml.sax.saxutils import escape
 
 import pikepdf
 from pikepdf import Array, Dictionary, Name, Operator, Stream
 
 from .geometry import PageGeom, user_to_visual
+from .native_editor.fonts import MAX_FONT_BYTES, TrueTypeFace, _simple_outline, _TrueTypeInk
 from .pdfa_export import run_verapdf
 
 PROFILE = "PDF/UA-1"
@@ -66,6 +72,16 @@ _TEXT_SHOW_OPS = frozenset({"Tj", "TJ", "'", '"'})
 _PATH_PAINT_OPS = frozenset({"S", "s", "f", "F", "f*", "B", "B*", "b", "b*"})
 _OTHER_PAINT_OPS = frozenset({"Do", "sh"})
 _MARKED_CONTENT_OPS = frozenset({"BMC", "BDC", "EMC", "MP", "DP"})
+# Required numeric operands for operators whose malformed geometry defeats a crop proof.
+_CROP_STATE_NUMBERS = {
+    "cm": (6, 0), "Tm": (6, 0), "Td": (2, 0), "TD": (2, 0),
+    "Tf": (2, 1), "Tc": (1, 0), "Tw": (1, 0), "Tz": (1, 0),
+    "Ts": (1, 0), "Tr": (1, 0), "TL": (1, 0), '"': (3, 0),
+    "BT": (0, 0), "ET": (0, 0), "q": (0, 0), "Q": (0, 0),
+    "T*": (0, 0), "Tj": (1, 1), "'": (1, 1),
+}
+# Operators that set the text position outright, discarding any earlier advance.
+_TEXT_POSITION_OPS = frozenset({"BT", "Tm", "Td", "TD", "T*", "'", '"'})
 _STANDARD_PDF17_STRUCT_TYPES = frozenset({
     "Document", "Part", "Art", "Sect", "Div", "BlockQuote", "Caption", "TOC",
     "TOCI", "Index", "NonStruct", "Private",
@@ -127,22 +143,35 @@ def _inherited(node: Any, key: str) -> Any:
     return None
 
 
-def _safe_page_geom(page_obj: Any) -> PageGeom:
+def _safe_page_geom(page_obj: Any, page_num: int) -> PageGeom:
+    # A CropBox can trim the physical sheet, but never enlarge it. Use the
+    # same page-space intersection for path clips, reading axes and notes.
     raw_media = _inherited(page_obj, "/MediaBox")
-    if isinstance(raw_media, Array) and len(raw_media) == 4:
-        media = [float(v) for v in raw_media]
-    else:
-        media = [0.0, 0.0, 612.0, 792.0]
     raw_crop = _inherited(page_obj, "/CropBox")
-    if isinstance(raw_crop, Array) and len(raw_crop) == 4:
-        crop = [float(v) for v in raw_crop]
-    else:
-        crop = media
+    if raw_crop is None:
+        raw_crop = raw_media
+    for box in (raw_media, raw_crop):
+        if (not isinstance(box, Array) or len(box) != 4
+                or any(_finite_number(v) is None for v in box)):
+            raise AccessibleExportRefusal(
+                "INVALID_PAGE_BOX",
+                f"Page {page_num} has an unreadable MediaBox or CropBox. Repair the page bounds before exporting.",
+            )
+    media = tuple(map(float, raw_media))
+    declared = tuple(map(float, raw_crop))
+    crop = (max(media[0], declared[0]), max(media[1], declared[1]),
+            min(media[2], declared[2]), min(media[3], declared[3]))
+    if crop[0] >= crop[2] or crop[1] >= crop[3]:
+        raise AccessibleExportRefusal(
+            "INVALID_PAGE_BOX",
+            f"Page {page_num} has no visible area shared by its MediaBox and CropBox. "
+            "Correct the page bounds before exporting.",
+        )
     raw_rot = _inherited(page_obj, "/Rotate")
     rotate = int(raw_rot) % 360 if _is_int(raw_rot) else 0
     if rotate not in (0, 90, 180, 270):
         rotate = 0
-    return PageGeom(crop=(crop[0], crop[1], crop[2], crop[3]), rotate=rotate)
+    return PageGeom(crop=crop, rotate=rotate)
 
 
 def _stream_non_empty(obj: Any) -> bool:
@@ -462,36 +491,336 @@ def _parse_cid_widths(cid_font: Dictionary) -> tuple[dict[int, float], float]:
 def _font_glyph_width_1000(
     font_obj: Any,
     code: int,
-    cid_cache: dict[int, tuple[dict[int, float], float]],
-) -> float:
+    resource: str,
+    cid_cache: dict[str, tuple[dict[int, float], float]],
+) -> tuple[float, bool]:
+    """Return the layout width and whether a simple font specifies it explicitly."""
     if not isinstance(font_obj, Dictionary):
-        return 500.0
+        return 500.0, False
     if font_obj.get("/Subtype") == Name("/Type0"):
         descendants = font_obj.get("/DescendantFonts")
         if isinstance(descendants, Array) and len(descendants) > 0 and isinstance(descendants[0], Dictionary):
-            cid_font = descendants[0]
-            key = id(cid_font)
-            if key not in cid_cache:
-                cid_cache[key] = _parse_cid_widths(cid_font)
-            wmap, dw = cid_cache[key]
-            return wmap.get(code, dw)
-        return 1000.0
+            # Key by resource name: ids of temporary wrappers are reused across fonts.
+            if resource not in cid_cache:
+                cid_cache[resource] = _parse_cid_widths(descendants[0])
+            wmap, dw = cid_cache[resource]
+            return wmap.get(code, dw), False
+        return 1000.0, False
     widths = font_obj.get("/Widths")
     first = int(font_obj.get("/FirstChar", 0) or 0) if _is_int(font_obj.get("/FirstChar", 0)) else 0
     if isinstance(widths, Array):
         idx = code - first
         if 0 <= idx < len(widths):
-            try:
-                return float(widths[idx])
-            except (TypeError, ValueError):
-                pass
+            width = _finite_number(widths[idx])
+            if width is not None:
+                return width, True
     fd = font_obj.get("/FontDescriptor")
     if isinstance(fd, Dictionary) and "/MissingWidth" in fd:
         try:
-            return float(fd["/MissingWidth"])
+            return float(fd["/MissingWidth"]), False
         except (TypeError, ValueError):
             pass
-    return 500.0
+    return 500.0, False
+
+
+def _finite_number(value: Any) -> float | None:
+    if not (isinstance(value, (int, Decimal, float)) and not isinstance(value, bool)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _number_array(value: Any, count: int) -> list[float] | None:
+    if not isinstance(value, Array) or len(value) != count:
+        return None
+    numbers = [_finite_number(v) for v in value]
+    return None if any(v is None for v in numbers) else numbers
+
+
+def _cid_widths_valid(font: Any) -> bool:
+    """Whether a Type0 font's /DW and /W hold only readable numbers."""
+    if not isinstance(font, Dictionary):
+        return False
+    descendants = font.get("/DescendantFonts")
+    if not isinstance(descendants, Array) or len(descendants) != 1 or not isinstance(descendants[0], Dictionary):
+        return False
+    cid_font = descendants[0]
+    widths = cid_font.get("/W")
+    if _finite_number(cid_font.get("/DW", 1000)) is None:
+        return False
+    return widths is None or (isinstance(widths, Array) and all(
+        all(_finite_number(w) is not None for w in item) if isinstance(item, Array)
+        else _finite_number(item) is not None
+        for item in widths
+    ))
+
+
+_Box = tuple[float, float, float, float]
+
+
+@dataclass
+class _CropFont:
+    """An embedded TrueType program whose outlines can bound the ink it paints, in ems."""
+
+    bounds: _Box  # covers every glyph of the font
+    face: TrueTypeFace
+    glyphs: dict[int, int]  # code -> glyph, only where viewers cannot disagree
+    outlines: _TrueTypeInk
+    boxes: dict[int, _Box | tuple[()] | None] = field(default_factory=dict)
+
+    def glyph_box(self, code: int) -> _Box | tuple[()] | None:
+        """One code's ink box, () for a blank glyph, or None when it cannot be proven."""
+        if code not in self.boxes:
+            try:
+                self.boxes[code] = self._measure(code)
+            except (ValueError, IndexError, struct.error):
+                self.boxes[code] = None
+        return self.boxes[code]
+
+    def _measure(self, code: int) -> _Box | tuple[()] | None:
+        gid = self.glyphs.get(code)
+        if gid is None or not 0 < gid < self.face.num_glyphs:
+            return None
+        data = self.face.glyph_bytes(gid)
+        if not data:
+            return ()
+        contours, hx0, hy0, hx1, hy1 = struct.unpack_from(">5h", data)
+        if contours <= 0 or not self.outlines.has_ink(gid):
+            return None  # Composite placement rules vary; keep the whole-font box.
+        # A quadratic outline stays inside its control points. Include the glyph header too,
+        # and the shift a rasterizer applies when the side bearing disagrees with it.
+        _, _, xs, ys = _simple_outline(data)
+        shift = self.face.advance_and_lsb(gid)[1] - hx0
+        upem = self.face.upem
+        return ((min(hx0, *xs) + min(0, shift)) / upem, min(hy0, *ys) / upem,
+                (max(hx1, *xs) + max(0, shift)) / upem, max(hy1, *ys) / upem)
+
+
+def _direct_glyphs(font: Dictionary, descriptor: Dictionary, face: TrueTypeFace) -> dict[int, int]:
+    """Code to glyph for a symbolic font with no /Encoding and one byte-coded (1, 0) cmap.
+
+    With nothing else to consult, every viewer reads this one table directly. Any other
+    arrangement depends on viewer encoding rules, so it yields no map. The font's
+    /ToUnicode text labels are never used to pick a glyph.
+    """
+    flags = descriptor.get("/Flags")
+    # Symbolic (4) set, with nonsymbolic (32) and force-bold (0x40000) clear.
+    if "/Encoding" in font or not _is_int(flags) or (flags & 0x40024) != 4:
+        return {}
+    cmap = face.table_bytes(b"cmap") or b""
+    if len(cmap) < 12 or struct.unpack_from(">H", cmap, 2)[0] != 1:
+        return {}
+    platform, encoding, offset = struct.unpack_from(">HHI", cmap, 4)
+    if (platform, encoding) != (1, 0) or struct.unpack_from(">H", cmap, offset)[0] not in (0, 6):
+        return {}
+    return face.viewer_cmaps()[1]
+
+
+def _crop_font(font: Any) -> _CropFont | None:
+    """Bound a simple horizontal TrueType font's outlines in ems.
+
+    Type 3 glyph programs, composite encodings and unsupported font programs are
+    deliberately outside this proof. Use the union of the PDF and embedded font
+    bounds, so a small descriptor cannot conceal a genuinely larger glyph.
+    """
+    if not isinstance(font, Dictionary) or font.get("/Subtype") != Name("/TrueType"):
+        return None
+    fd = font.get("/FontDescriptor")
+    if not isinstance(fd, Dictionary):
+        return None
+    bbox = fd.get("/FontBBox")
+    program = fd.get("/FontFile2")
+    if not isinstance(bbox, Array) or len(bbox) != 4 or not isinstance(program, Stream):
+        return None
+    bounds = [_finite_number(v) for v in bbox]
+    if any(v is None for v in bounds):
+        return None
+    x0, y0, x1, y1 = (v / 1000 for v in bounds)
+    length = program.get("/Length1")
+    if not (x0 < x1 and y0 < y1 and _is_int(length) and 100 <= length <= MAX_FONT_BYTES):
+        return None
+    encoded_length = program.get("/Length")
+    codec = program.get("/Filter")
+    if isinstance(codec, Array) and len(codec) == 1:
+        codec = codec[0]
+    if (not _is_int(encoded_length) or not 0 < encoded_length <= MAX_FONT_BYTES
+            or codec not in (None, Name("/FlateDecode")) or program.get("/DecodeParms") is not None):
+        return None
+    try:
+        data = program.read_raw_bytes()
+        if len(data) != encoded_length:
+            return None
+        if codec == Name("/FlateDecode"):
+            decoder = zlib.decompressobj()
+            data = decoder.decompress(data, length + 1)
+            if not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
+                return None
+        if len(data) != length:
+            return None
+        face = TrueTypeFace(data)
+        glyphs = _direct_glyphs(font, fd, face)
+    except (pikepdf.PdfError, ValueError, RuntimeError, struct.error, zlib.error):
+        return None
+    if any(tag in face.tables for tag in (b"fvar", b"SVG ", b"COLR", b"CBDT", b"EBDT", b"sbix")):
+        return None
+    fx0, fy0, fx1, fy1 = (v / face.upem for v in face.bbox)
+    if not (fx0 < fx1 and fy0 < fy1):
+        return None
+    bounds = min(0.0, x0, fx0), min(0.0, y0, fy0), max(0.0, x1, fx1), max(0.0, y1, fy1)
+    return _CropFont(bounds, face, glyphs, _TrueTypeInk(face))
+
+
+def _clip_refusal(page_num: int) -> AccessibleExportRefusal:
+    return AccessibleExportRefusal(
+        "UNCERTAIN_TEXT_CLIP",
+        f"Page {page_num} has partially clipped text or a clipping path whose text visibility "
+        "cannot be verified. Make the text fully visible or remove the hidden text in the "
+        "source, then export again. No output was written.",
+    )
+
+
+def _sheet_refusal(page_num: int) -> AccessibleExportRefusal:
+    return AccessibleExportRefusal(
+        "UNCERTAIN_TEXT_CLIP",
+        f"Page {page_num} has text at or beyond the page edge, or text whose position cannot be "
+        "verified. Move the text so it is fully visible inside the page, or remove the hidden text "
+        "in the source, then export again. No output was written.",
+    )
+
+
+def _malformed_text_refusal(page_num: int, op: str) -> AccessibleExportRefusal:
+    return AccessibleExportRefusal(
+        "UNPARSEABLE_CONTENT",
+        f"Page {page_num} has a malformed text operator ({op}) that viewers may show differently. "
+        "Recreate the page from its source, then export again. No output was written.",
+    )
+
+
+def _clip_rectangle(path: list[tuple[str, list[Any]]], ctm: tuple[float, ...]) -> _Box | None:
+    """One simple rectangle has the same interior under either winding rule.
+
+    A bounding box alone is insufficient for holes, curves and skewed paths.
+    Only accept four alternating horizontal and vertical edges in page space.
+    """
+    if path and path[-1] == ("h", []):
+        path = path[:-1]
+    if len(path) == 1 and path[0][0] == "re":
+        args = path[0][1]
+        if len(args) != 4 or any(_finite_number(v) is None for v in args):
+            return None
+        x, y, w, h = map(float, args)
+        points = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
+    elif [op for op, _ in path] in (["m", "l", "l", "l"], ["m", "l", "l", "l", "l"]):
+        if any(len(args) != 2 or any(_finite_number(v) is None for v in args) for _, args in path):
+            return None
+        points = [(float(args[0]), float(args[1])) for _, args in path]
+        if len(points) == 5:
+            if points[-1] != points[0]:
+                return None
+            points.pop()
+    else:
+        return None
+    a, b, c, d, e, f = ctm
+    corners = [(a * x + c * y + e, b * x + d * y + f) for x, y in points]
+    if not all(math.isfinite(v) and abs(v) <= 1_000_000 for pair in corners for v in pair):
+        return None
+    xs, ys = zip(*corners)
+    if len(set(xs)) != 2 or len(set(ys)) != 2 or len(set(corners)) != 4:
+        return None
+    if any(x != u and y != v for (x, y), (u, v) in zip(corners, corners[1:] + corners[:1])):
+        return None
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def _text_box(trm: tuple[float, ...], xs: tuple[float, float], ys: tuple[float, float]) -> _Box | None:
+    if not all(math.isfinite(v) and abs(v) <= 1_000_000 for v in (*trm, *xs, *ys)):
+        return None
+    a, b, c, d, e, f = trm
+    ux, uy = zip(*[(a * x + c * y + e, b * x + d * y + f) for x in xs for y in ys])
+    return min(ux), min(uy), max(ux), max(uy)
+
+
+def _shown_ink_box(
+    font: _CropFont, shown: list[tuple[float, int, str]], size: float, tz: float, rise: float,
+    trm: tuple[float, ...],
+) -> _Box | None:
+    """Box the outlines of the shown glyphs, or None when any one of them is not proven.
+
+    `shown` holds each glyph's origin along the baseline, its code and its mapped text.
+    """
+    xs: list[float] = []
+    ys: list[float] = []
+    for origin, code, text in shown:
+        box = font.glyph_box(code)
+        if box is None or (not box and text.strip()):
+            return None  # Unproven, or a blank glyph that claims to be a character.
+        if box:
+            xs += (origin + box[0] * size * tz, origin + box[2] * size * tz)
+            ys += (rise + box[1] * size, rise + box[3] * size)
+    return _text_box(trm, (min(xs), max(xs)), (min(ys), max(ys))) if xs else None
+
+
+def _advance_range(
+    font: Any, code_bytes: int, width: float, explicit: bool, cid_widths_valid: bool,
+) -> tuple[float, float]:
+    """The least and greatest real advance of one code, in ems.
+
+    Equal ends mean the PDF states the advance. A guessed layout width is widened to a
+    0 to 2 em range, and an unmodelled writing direction or font matrix is unbounded.
+    """
+    unbounded = (-math.inf, math.inf)
+    if not isinstance(font, Dictionary):
+        return unbounded
+    exact = width / 1000.0
+    subtype = font.get("/Subtype")
+    if subtype == Name("/Type0"):
+        encoding = font.get("/Encoding")
+        if not isinstance(encoding, Name) or not str(encoding).endswith("-H"):
+            return unbounded
+        # Only Identity-H makes the code the CID that /W describes.
+        if encoding == Name("/Identity-H") and code_bytes == 2 and cid_widths_valid and exact >= 0:
+            return exact, exact
+        return 0.0, 2.0
+    if subtype == Name("/Type3"):
+        matrix = _number_array(font.get("/FontMatrix"), 6)
+        if matrix is None or matrix[1] or not explicit or code_bytes != 1:
+            return unbounded
+        exact = width * matrix[0]
+    if explicit and code_bytes == 1 and exact >= 0:
+        return exact, exact
+    return 0.0, 2.0 * code_bytes
+
+
+def _nominal_text_box(
+    font: Any, cells: tuple[float, float], size: float, tz: float, rise: float, trm: tuple[float, ...],
+) -> _Box | None:
+    """The room a run needs when its ink cannot be measured.
+
+    Covers every possible glyph origin and advance, a quarter em beyond each end, and from a
+    quarter em below to one em above the baseline. It screens text; it proves no outline.
+    """
+    low, high = -0.25, 1.0
+    if isinstance(font, Dictionary) and font.get("/Subtype") == Name("/Type3"):
+        # Type 3 glyph space has no conventional em, so honor the declared height too.
+        matrix = _number_array(font.get("/FontMatrix"), 6)
+        bbox = _number_array(font.get("/FontBBox"), 4)
+        if matrix is not None and bbox is not None:
+            low = min(low, matrix[3] * bbox[1], matrix[3] * bbox[3])
+            high = max(high, matrix[3] * bbox[1], matrix[3] * bbox[3])
+    pad = 0.25 * abs(size * tz)
+    y0, y1 = sorted((low * size, high * size))
+    return _text_box(trm, (cells[0] - pad, cells[1] + pad), (rise + y0, rise + y1))
+
+
+def _outside(box: _Box, clip: _Box) -> bool:
+    # Leave a point for hinting and raster rounding on either side of the boundary.
+    return (box[2] < clip[0] - 1 or box[0] > clip[2] + 1
+            or box[3] < clip[1] - 1 or box[1] > clip[3] + 1)
+
+
+def _inside(box: _Box, clip: _Box) -> bool:
+    return (box[0] > clip[0] + 1 and box[2] < clip[2] - 1
+            and box[1] > clip[1] + 1 and box[3] < clip[3] - 1)
 
 
 def _mat_mul(m1: tuple[float, ...], m2: tuple[float, ...]) -> tuple[float, ...]:
@@ -518,6 +847,75 @@ class _TextOp:
     vx_end_pt: float
     font_size: float
     op_name: str
+    # Raw display-space start/end (points, origin top-left, y down) and the text's own
+    # (baseline, up) axes in display space; resolved into readable coordinates per page.
+    disp_start: tuple[float, float] = (0.0, 0.0)
+    disp_end: tuple[float, float] = (0.0, 0.0)
+    axes: tuple[tuple[int, int], tuple[int, int]] | None = None
+
+
+# Printed reading directions, as (baseline, up) unit vectors in display space (y down). Only
+# the four unmirrored axis-aligned turns are readable without guessing.
+_UPRIGHT_AXES = ((1, 0), (0, -1))
+_READABLE_AXES = frozenset({
+    _UPRIGHT_AXES,
+    ((0, 1), (1, 0)),    # page turned 90 degrees clockwise to read
+    ((-1, 0), (0, 1)),   # upside down
+    ((0, -1), (-1, 0)),  # page turned 90 degrees counter-clockwise to read
+})
+
+
+def _display_dir(rotate: int, vx: float, vy: float) -> tuple[float, float]:
+    """Map a user-space direction into display space (y down) under the effective /Rotate."""
+    if rotate == 90:
+        return (vy, vx)
+    if rotate == 180:
+        return (-vx, vy)
+    if rotate == 270:
+        return (-vy, -vx)
+    return (vx, -vy)
+
+
+def _snap_axis(x: float, y: float) -> tuple[int, int] | None:
+    norm = math.hypot(x, y)
+    if not math.isfinite(norm) or norm < 1e-9:
+        return None
+    x, y = x / norm, y / norm
+    for sx, sy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        if abs(x - sx) <= 1e-3 and abs(y - sy) <= 1e-3:
+            return (sx, sy)
+    return None
+
+
+def _text_axes(
+    geom: PageGeom, trm: tuple[float, ...], font_size: float, tz: float
+) -> tuple[tuple[int, int], tuple[int, int]] | None:
+    """The text's (baseline, up) display axes from its text and graphics matrices, or None
+    when they are degenerate, skewed, mirrored or not one of the four readable turns."""
+    scale_x = font_size * tz
+    if not (math.isfinite(scale_x) and math.isfinite(font_size)) or scale_x == 0 or font_size == 0:
+        return None
+    sx = math.copysign(1.0, scale_x)
+    sy = math.copysign(1.0, font_size)
+    baseline = _snap_axis(*_display_dir(geom.rotate, trm[0] * sx, trm[1] * sx))
+    up = _snap_axis(*_display_dir(geom.rotate, trm[2] * sy, trm[3] * sy))
+    if baseline is None or up is None or (baseline, up) not in _READABLE_AXES:
+        return None
+    return (baseline, up)
+
+
+def _to_readable(
+    axes: tuple[tuple[int, int], tuple[int, int]], dw: float, dh: float, x: float, y: float
+) -> tuple[float, float]:
+    """Display point -> readable point (x along the baseline, y toward the text's down)."""
+    baseline = axes[0]
+    if baseline == (0, 1):
+        return (y, dw - x)
+    if baseline == (-1, 0):
+        return (dw - x, dh - y)
+    if baseline == (0, -1):
+        return (dh - y, x)
+    return (x, y)
 
 
 @dataclass
@@ -556,7 +954,34 @@ class _PagePlan:
     instructions: list[Any]
     bt_et_spans: dict[int, int]  # bt_idx -> et_idx
     lines: list[_VisualLine]
+    cropped_ops: dict[int, int]  # text-show inst_idx -> its bt_idx
     blocks: list[tuple[str, float, float, Any]] = field(default_factory=list)
+    axes: tuple[tuple[int, int], tuple[int, int]] = _UPRIGHT_AXES
+    display_size: tuple[float, float] = (0.0, 0.0)
+
+
+def _write_marked_content(
+    pdf: pikepdf.Pdf,
+    page: Any,
+    plan: _PagePlan,
+    start_spans: dict[int, tuple[Name, int]],
+    end_spans: dict[int, int],
+) -> None:
+    if not (start_spans or plan.cropped_ops):
+        return
+    # Preserve paint order and state. Only the proven invisible text shows get artifact marks.
+    rewritten: list[tuple[list[Any], Operator]] = []
+    for idx, (operands, operator) in enumerate(plan.instructions):
+        artifact = idx in plan.cropped_ops
+        if artifact:
+            rewritten.append(([Name("/Artifact")], Operator("BMC")))
+        elif idx in start_spans:
+            tag, mcid = start_spans[idx]
+            rewritten.append(([tag, Dictionary(MCID=mcid)], Operator("BDC")))
+        rewritten.append((list(operands), operator))
+        if artifact or idx in end_spans:
+            rewritten.append(([], Operator("EMC")))
+    page.obj[Name("/Contents")] = pdf.make_indirect(Stream(pdf, pikepdf.unparse_content_stream(rewritten)))
 
 
 def _parse_page_content(page: Any, page_index: int) -> _PagePlan:
@@ -574,7 +999,9 @@ def _parse_page_content(page: Any, page_index: int) -> _PagePlan:
     font_dict = resources.get("/Font") if isinstance(resources, Dictionary) else Dictionary()
     cmap_cache: dict[str, tuple[dict[int, str], int]] = {}
     simple_cache: dict[str, dict[int, str]] = {}
-    cid_cache: dict[int, tuple[dict[int, float], float]] = {}
+    cid_cache: dict[str, tuple[dict[int, float], float]] = {}
+    cid_widths_valid: dict[str, bool] = {}
+    crop_font_cache: dict[str, _CropFont | None] = {}
 
     def get_font(fname: str) -> tuple[Any, dict[int, str], int, dict[int, str]]:
         fobj = font_dict.get(fname) if isinstance(font_dict, Dictionary) else None
@@ -586,7 +1013,7 @@ def _parse_page_content(page: Any, page_index: int) -> _PagePlan:
         cmap, code_len = cmap_cache[fname]
         return fobj, cmap, code_len, simple_cache[fname]
 
-    geom = _safe_page_geom(page.obj)
+    geom = _safe_page_geom(page.obj, page_num)
     dw, dh = geom.display_size
 
     identity = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
@@ -599,13 +1026,32 @@ def _parse_page_content(page: Any, page_index: int) -> _PagePlan:
     tw = 0.0
     tz = 1.0
     tl = 0.0
-    gs_stack: list[tuple[tuple[float, ...], str, float, float, float, float, float]] = []
+    rise = 0.0
+    render_mode = 0
+    # The clip is graphics state. The current path and pending W/W* are not.
+    clip: _Box | None = None
+    path: list[tuple[str, list[Any]]] = []
+    pending_clip = False
+    raw_crop = _inherited(page.obj, "/CropBox")
+    cropped_page = raw_crop is not None and raw_crop != _inherited(page.obj, "/MediaBox")
+    uncertain_crop = False
+    gs_stack: list[tuple[tuple[float, ...], str, float, float, float, float, float, float, int, _Box | None]] = []
+    user_unit = _finite_number(page.obj.get("/UserUnit", 1))
+    crop_geometry_known = user_unit is not None and user_unit >= 1
+    position_known = True
+    # Weaker than crop_geometry_known: an unmatched Q or odd UserUnit proves no ink bounds,
+    # but every viewer still places the text where this model does.
+    placement_known = True
+    uncertain_sheet = False
+    # How far the real text position may be from the modelled one, along the baseline.
+    drift = (0.0, 0.0)
 
     in_text = False
     cur_bt_idx = -1
     bt_et_spans: dict[int, int] = {}
     pending_ops_in_bt: list[_TextOp] = []
     all_text_ops: list[_TextOp] = []
+    cropped_ops: dict[int, int] = {}
 
     for inst_idx, inst in enumerate(instructions):
         if isinstance(inst, _INLINE_IMAGE_CLS) or not hasattr(inst, "operator"):
@@ -632,10 +1078,62 @@ def _parse_page_content(page: Any, page_index: int) -> _PagePlan:
                 "or apply a blanket wrapper.",
             )
 
+        # Painting terminators were refused above. W/W* take effect at n,
+        # not when the clipping operator is encountered. Reset even ordinary paths.
+        if pending_clip and op != "n":
+            raise _clip_refusal(page_num)
+        if op in {"m", "l", "c", "v", "y", "h", "re"}:
+            if in_text:
+                raise _clip_refusal(page_num)
+            # Retain at most one rectangle plus an extra op to reject longer paths.
+            if len(path) < 7:
+                path.append((op, list(operands)))
+        elif op in {"W", "W*"}:
+            if operands or in_text:
+                raise _clip_refusal(page_num)
+            pending_clip = True
+        elif op == "n":
+            if pending_clip:
+                rect = _clip_rectangle(path, ctm)
+                if operands or rect is None or not crop_geometry_known:
+                    raise _clip_refusal(page_num)
+                left, bottom, right, top = clip if clip is not None else geom.crop
+                clip = (max(left, rect[0]), max(bottom, rect[1]),
+                        min(right, rect[2]), min(top, rect[3]))
+                pending_clip = False
+            path.clear()
+        elif path:
+            # No graphics state changes or text inside a path object.
+            raise _clip_refusal(page_num)
+
+        number_spec = _CROP_STATE_NUMBERS.get(op)
+        if number_spec is not None:
+            count, first = number_spec
+            stop = count - 1 if op == '"' else count
+            if len(operands) != count or any(
+                _finite_number(operands[i]) is None for i in range(first, stop)
+            ):
+                crop_geometry_known = placement_known = False
+        if op in _TEXT_POSITION_OPS:
+            drift = (0.0, 0.0)
+        if op == "Tf" and (not operands or not isinstance(operands[0], Name)):
+            crop_geometry_known = placement_known = False
+        elif op == "gs":
+            ext = resources.get("/ExtGState") if isinstance(resources, Dictionary) else None
+            state = None
+            if isinstance(ext, Dictionary) and len(operands) == 1 and isinstance(operands[0], Name):
+                state = ext.get(operands[0])
+            if not isinstance(state, Dictionary) or "/Font" in state:
+                crop_geometry_known = False
+                # A missing state changes nothing; a font set here is not modelled.
+                placement_known = placement_known and not isinstance(state, Dictionary)
+
         if op == "q":
-            gs_stack.append((ctm, current_font, font_size, tc, tw, tz, tl))
+            gs_stack.append((ctm, current_font, font_size, tc, tw, tz, tl, rise, render_mode, clip))
         elif op == "Q" and gs_stack:
-            ctm, current_font, font_size, tc, tw, tz, tl = gs_stack.pop()
+            ctm, current_font, font_size, tc, tw, tz, tl, rise, render_mode, clip = gs_stack.pop()
+        elif op == "Q":
+            crop_geometry_known = False
         elif op == "cm" and len(operands) >= 6:
             try:
                 m_op = tuple(float(operands[i]) for i in range(6))
@@ -643,17 +1141,22 @@ def _parse_page_content(page: Any, page_index: int) -> _PagePlan:
             except (TypeError, ValueError):
                 pass
         elif op == "BT":
+            if in_text:
+                crop_geometry_known = False
             in_text = True
             cur_bt_idx = inst_idx
             pending_ops_in_bt = []
             tm = identity
             tlm = identity
+            position_known = True
         elif op == "ET":
             if in_text and cur_bt_idx >= 0:
                 bt_et_spans[cur_bt_idx] = inst_idx
                 for top in pending_ops_in_bt:
                     top.et_idx = inst_idx
                 pending_ops_in_bt = []
+            else:
+                crop_geometry_known = False
             in_text = False
             cur_bt_idx = -1
             tm = identity
@@ -684,9 +1187,17 @@ def _parse_page_content(page: Any, page_index: int) -> _PagePlan:
                 tl = float(operands[0])
             except (TypeError, ValueError):
                 pass
+        elif op == "Ts" and operands:
+            if (value := _finite_number(operands[0])) is not None:
+                rise = value
+        elif op == "Tr":
+            if len(operands) != 1 or not _is_int(operands[0]) or not 0 <= operands[0] <= 7:
+                raise _clip_refusal(page_num)
+            render_mode = operands[0]
         elif op == "Tm" and len(operands) >= 6:
             try:
                 tm = tlm = tuple(float(operands[i]) for i in range(6))
+                position_known = True
             except (TypeError, ValueError):
                 pass
         elif op in ("Td", "TD") and len(operands) >= 2:
@@ -696,11 +1207,13 @@ def _parse_page_content(page: Any, page_index: int) -> _PagePlan:
                     tl = -ty_d
                 tlm = _mat_mul((1.0, 0.0, 0.0, 1.0, tx_d, ty_d), tlm)
                 tm = tlm
+                position_known = True
             except (TypeError, ValueError):
                 pass
         elif op == "T*":
             tlm = _mat_mul((1.0, 0.0, 0.0, 1.0, 0.0, -tl), tlm)
             tm = tlm
+            position_known = True
         elif op in _TEXT_SHOW_OPS:
             if not in_text:
                 raise AccessibleExportRefusal(
@@ -710,6 +1223,7 @@ def _parse_page_content(page: Any, page_index: int) -> _PagePlan:
             if op == "'":
                 tlm = _mat_mul((1.0, 0.0, 0.0, 1.0, 0.0, -tl), tlm)
                 tm = tlm
+                position_known = True
             elif op == '"' and len(operands) >= 3:
                 try:
                     tw = float(operands[0])
@@ -718,43 +1232,116 @@ def _parse_page_content(page: Any, page_index: int) -> _PagePlan:
                     pass
                 tlm = _mat_mul((1.0, 0.0, 0.0, 1.0, 0.0, -tl), tlm)
                 tm = tlm
+                position_known = True
 
             fobj, cmap, code_len, simple_table = get_font(current_font)
+            simple_truetype = isinstance(fobj, Dictionary) and fobj.get("/Subtype") == Name("/TrueType")
             trm_start = _mat_mul(tm, ctm)
             start_nx, start_ny = user_to_visual(geom, trm_start[4], trm_start[5])
             eff_size = max(1.0, abs(font_size) * math.hypot(trm_start[2], trm_start[3]))
 
             pieces: list[str] = []
-            if op == "TJ" and operands and isinstance(operands[0], Array):
-                for el in operands[0]:
-                    if isinstance(el, pikepdf.String):
-                        txt, codes = _decode_pdf_string(bytes(el), fobj, cmap, code_len, simple_table)
-                        pieces.append(txt)
-                        for code, blen in codes:
-                            w0 = _font_glyph_width_1000(fobj, code, cid_cache)
-                            tw_add = tw if (blen == 1 and code == 32) else 0.0
-                            tx = ((w0 / 1000.0) * font_size + tc + tw_add) * tz
-                            tm = _mat_mul((1.0, 0.0, 0.0, 1.0, tx, 0.0), tm)
-                    else:
-                        try:
-                            adj = float(el)
-                            if adj < -120.0 and pieces and not pieces[-1].endswith(" "):
-                                pieces.append(" ")
-                            tx_adj = (-adj / 1000.0) * font_size * tz
-                            tm = _mat_mul((1.0, 0.0, 0.0, 1.0, tx_adj, 0.0), tm)
-                        except (TypeError, ValueError):
-                            pass
-            elif operands and isinstance(operands[-1], pikepdf.String):
-                txt, codes = _decode_pdf_string(bytes(operands[-1]), fobj, cmap, code_len, simple_table)
-                pieces.append(txt)
-                for code, blen in codes:
-                    w0 = _font_glyph_width_1000(fobj, code, cid_cache)
-                    tw_add = tw if (blen == 1 and code == 32) else 0.0
-                    tx = ((w0 / 1000.0) * font_size + tc + tw_add) * tz
+            advance = 0.0
+            min_origin, max_origin = math.inf, -math.inf
+            cell_min, cell_max = math.inf, -math.inf
+            shown: list[tuple[float, int, str]] = []
+            if op == "TJ" and len(operands) == 1 and isinstance(operands[0], Array):
+                items = operands[0]
+            elif op != "TJ" and operands and isinstance(operands[-1], pikepdf.String):
+                items = [operands[-1]]
+            else:
+                # Some viewers still paint a bare string, so it cannot be skipped.
+                raise _malformed_text_refusal(page_num, op)
+            if current_font not in cid_widths_valid:
+                cid_widths_valid[current_font] = _cid_widths_valid(fobj)
+            for item in items:
+                if isinstance(item, pikepdf.String):
+                    txt, codes = _decode_pdf_string(bytes(item), fobj, cmap, code_len, simple_table)
+                    pieces.append(txt)
+                    for code, blen in codes:
+                        min_origin = min(min_origin, advance)
+                        max_origin = max(max_origin, advance)
+                        w0, explicit_width = _font_glyph_width_1000(fobj, code, current_font, cid_cache)
+                        position_known = position_known and simple_truetype and explicit_width and blen == 1 and w0 >= 0
+                        tw_add = tw if (blen == 1 and code == 32) else 0.0
+                        tx = ((w0 / 1000.0) * font_size + tc + tw_add) * tz
+                        shown.append((advance, code, cmap.get(code) or simple_table.get(code, "")))
+                        # Glyph cells exclude Tc and Tw, which may be negative and hide a glyph's width.
+                        scale = font_size * tz
+                        near, far = sorted(v * scale for v in _advance_range(
+                            fobj, blen, w0, explicit_width, cid_widths_valid[current_font]))
+                        cell_min = min(cell_min, advance + drift[0], advance + drift[0] + near)
+                        cell_max = max(cell_max, advance + drift[1], advance + drift[1] + far)
+                        modelled = (w0 / 1000.0) * scale
+                        drift = (drift[0] + near - modelled, drift[1] + far - modelled)
+                        advance += tx
+                        tm = _mat_mul((1.0, 0.0, 0.0, 1.0, tx, 0.0), tm)
+                elif (adj := _finite_number(item)) is not None:
+                    if adj < -120.0 and pieces and not pieces[-1].endswith(" "):
+                        pieces.append(" ")
+                    tx = (-adj / 1000.0) * font_size * tz
+                    advance += tx
                     tm = _mat_mul((1.0, 0.0, 0.0, 1.0, tx, 0.0), tm)
+                else:
+                    raise _malformed_text_refusal(page_num, op)
 
+            # The origin envelope includes each glyph after intervening TJ adjustments.
+            # Crop proof is separate from layout and is restricted to ordinary fill text.
+            if render_mode == 3:
+                # Untagged invisible text may be OCR. Neither the mode nor a
+                # producer marker proves it corresponds to visible page ink.
+                raise AccessibleExportRefusal(
+                    "UNVERIFIED_INVISIBLE_TEXT",
+                    f"Page {page_num} contains invisible text that may be an OCR layer. "
+                    "Use a verified tagged source or make the text visible before exporting. "
+                    "No output was written.",
+                )
+            if render_mode != 0:
+                # Glyph bounds alone cannot account for stroke joins or text
+                # that modifies the clip at ET without a path operator.
+                raise AccessibleExportRefusal(
+                    "UNCERTAIN_TEXT_CLIP",
+                    f"Page {page_num} uses stroked or clipping text whose visibility cannot "
+                    "be verified. Use fully visible, fill-only text or a verified tagged source "
+                    "before exporting. No output was written.",
+                )
+            bounds = ink = None
+            if (crop_geometry_known and position_known and font_size and tz
+                    and min_origin <= max_origin):
+                if current_font not in crop_font_cache:
+                    crop_font_cache[current_font] = _crop_font(fobj)
+                crop_font = crop_font_cache[current_font]
+                if crop_font is not None:
+                    bbox = crop_font.bounds
+                    gx0, gx1 = sorted((bbox[0] * font_size * tz, bbox[2] * font_size * tz))
+                    gy0, gy1 = sorted((bbox[1] * font_size, bbox[3] * font_size))
+                    bounds = _text_box(trm_start, (min_origin + gx0, max_origin + gx1),
+                                       (rise + gy0, rise + gy1))
+                    if bounds is not None:
+                        # The whole-font box still governs what may be called hidden. The
+                        # shown glyphs' own outlines, when proven, decide what is fully visible.
+                        ink = _shown_ink_box(crop_font, shown, font_size, tz, rise, trm_start) or bounds
+            effective = clip if clip is not None else geom.crop
+            if not all(math.isfinite(v) and abs(v) <= 1_000_000 for v in effective):
+                raise _clip_refusal(page_num)
+            if bounds and _outside(bounds, effective) and _outside(ink, effective):
+                cropped_ops[inst_idx] = cur_bt_idx
+                continue
+            if clip is not None and (bounds is None or not _inside(ink, clip)):
+                raise _clip_refusal(page_num)
+            if (bounds is None and cropped_page) or (bounds and not _inside(ink, geom.crop)):
+                # Preserve the more specific mixed-direction diagnosis when applicable.
+                uncertain_crop = True
+            elif bounds is None and shown:
+                # An uncropped sheet still has edges. Without ink bounds, accept only a run
+                # whose whole possible extent is clear of them, and never call it an artifact.
+                extent = None
+                if placement_known and font_size and tz:
+                    extent = _nominal_text_box(fobj, (cell_min, cell_max), font_size, tz, rise, trm_start)
+                if extent is None or not _inside(extent, geom.crop):
+                    uncertain_sheet = True
             trm_end = _mat_mul(tm, ctm)
-            end_nx, _ = user_to_visual(geom, trm_end[4], trm_end[5])
+            end_nx, end_ny = user_to_visual(geom, trm_end[4], trm_end[5])
             vx_pt = start_nx * dw
             vy_pt = start_ny * dh
             vx_end_pt = max(vx_pt, end_nx * dw)
@@ -769,15 +1356,45 @@ def _parse_page_content(page: Any, page_index: int) -> _PagePlan:
                 vx_end_pt=vx_end_pt,
                 font_size=eff_size,
                 op_name=op,
+                disp_start=(vx_pt, vy_pt),
+                disp_end=(end_nx * dw, end_ny * dh),
+                axes=_text_axes(geom, trm_start, font_size, tz),
             )
             pending_ops_in_bt.append(top)
             all_text_ops.append(top)
 
+    if pending_clip:
+        raise _clip_refusal(page_num)
     if in_text:
         raise AccessibleExportRefusal(
             "UNPARSEABLE_CONTENT",
             f"Page {page_num} has an unclosed BT text object.",
         )
+
+    # Resolve ONE printed reading direction for the page from the text's own baseline and up
+    # axes. Mixed, skewed, mirrored or degenerate axes are never guessed.
+    visible_axes = {o.axes for o in all_text_ops if o.text.strip()}
+    if not visible_axes:
+        axes = _UPRIGHT_AXES
+    elif len(visible_axes) != 1 or None in visible_axes:
+        raise AccessibleExportRefusal(
+            "AMBIGUOUS_READING_ORDER",
+            f"Page {page_num} text does not share one unmirrored, axis-aligned reading direction "
+            "(mixed, skewed, mirrored or degenerate text matrices); refusing to guess a reading "
+            "order. No output was written.",
+        )
+    else:
+        axes = next(iter(visible_axes))
+    if uncertain_crop:
+        raise _clip_refusal(page_num)
+    if uncertain_sheet:
+        raise _sheet_refusal(page_num)
+    if axes != _UPRIGHT_AXES:
+        for o in all_text_ops:
+            sx, sy = _to_readable(axes, dw, dh, *o.disp_start)
+            ex, _ = _to_readable(axes, dw, dh, *o.disp_end)
+            o.vx_pt, o.vy_pt = sx, sy
+            o.vx_end_pt = max(sx, ex)
 
     lines = _group_text_ops_into_lines(all_text_ops)
     return _PagePlan(
@@ -785,6 +1402,9 @@ def _parse_page_content(page: Any, page_index: int) -> _PagePlan:
         instructions=instructions,
         bt_et_spans=bt_et_spans,
         lines=lines,
+        cropped_ops=cropped_ops,
+        axes=axes,
+        display_size=(dw, dh),
     )
 
 
@@ -1028,6 +1648,7 @@ class _NotePlan:
     vx_pt: float
     vy_pt: float
     popup: Dictionary | None = None
+    corners_pt: tuple[tuple[float, float], ...] = ()  # display-space rect corners (points)
 
 
 # Marker for an explicitly present but unusable /Pg: never replaced by an inherited page.
@@ -1221,10 +1842,7 @@ def _plan_native_notes(pdf: pikepdf.Pdf) -> list[list[_NotePlan]]:
                 )
             seen_gens[gen] = page_num
 
-        geom = _safe_page_geom(page.obj)
-        if geom.crop_w <= 0 or geom.crop_h <= 0:
-            if notes:
-                raise _refuse_annotation(page_num, "the page has no usable CropBox for placing notes")
+        geom = _safe_page_geom(page.obj, page_num)
         popup_by_gen = {p.objgen: p for p in popups}
         claimed_popups: set[tuple[int, int]] = set()
 
@@ -1318,6 +1936,7 @@ def _validate_note(
         vx_pt=min(c[0] for c in corners) * dw,
         vy_pt=min(c[1] for c in corners) * dh,
         popup=claimed_popup,
+        corners_pt=tuple((c[0] * dw, c[1] * dh) for c in corners),
     )
 
 
@@ -1487,9 +2106,7 @@ def _audit_annotations(
             if "/T" in annot and _plain_pdf_text(annot.get("/T")) is None:
                 errors.append(f"{label} has an unreadable /T author.")
             try:
-                note_geom: PageGeom | None = _safe_page_geom(page.obj)
-                if note_geom.crop_w <= 0 or note_geom.crop_h <= 0:
-                    note_geom = None
+                note_geom: PageGeom | None = _safe_page_geom(page.obj, page_num)
             except (TypeError, ValueError):
                 note_geom = None
             rect_problem = _note_rect_problem(annot, note_geom)
@@ -2077,7 +2694,7 @@ def apply_accessible_tagging(
 
     # 5b. Match explicit tables (with strict regularity & genuine cell TextOp mapping)
     matched_tables: dict[int, list[dict[str, Any]]] = {i: [] for i in range(len(page_plans))}
-    for tbl in tables or []:
+    for tbl_no, tbl in enumerate(tables or [], start=1):
         if not isinstance(tbl, dict):
             raise AccessibleExportRefusal("INVALID_TABLE", "Table specification must be an object.")
         raw_pidx = tbl.get("pageIndex", 0)
@@ -2119,8 +2736,8 @@ def apply_accessible_tagging(
             if matched_line_idx is None or matched_cell_ops is None:
                 raise AccessibleExportRefusal(
                     "TABLE_CONTENT_MISMATCH",
-                    f"Table row {cells!r} was not found as distinct cell text runs on page {raw_pidx + 1}; "
-                    "refusing to emit synthetic table cells or placeholder ActualText.",
+                    f"A table row was not found as distinct visible cells on page {raw_pidx + 1}. "
+                    "Make every header and cell fully visible and match the printed text before exporting.",
                 )
             matched_rows.append((matched_line_idx, row_kind, matched_cell_ops))
             search_start = matched_line_idx + 1
@@ -2128,7 +2745,8 @@ def apply_accessible_tagging(
         for line_idx, _, _ in matched_rows:
             claimed_lines[raw_pidx].add(line_idx)
 
-        caption_str = str(tbl.get("caption", "")).strip()
+        raw_caption = tbl.get("caption")
+        caption_str = "" if raw_caption is None else str(raw_caption).strip()
         caption_line_idx: int | None = None
         caption_pos: str | None = None
         if caption_str:
@@ -2151,6 +2769,16 @@ def apply_accessible_tagging(
                 caption_line_idx = last_row_idx + 1
                 caption_pos = "after"
                 claimed_lines[raw_pidx].add(caption_line_idx)
+            else:
+                # An explicit printed caption must be real, adjacent, unclaimed page text.
+                # Never store it as a /T title with no /Caption element, and never infer one.
+                raise AccessibleExportRefusal(
+                    "TABLE_CAPTION_MISMATCH",
+                    f"The caption for table {tbl_no} on page {raw_pidx + 1} does not match an unclaimed "
+                    "text line directly above its first row or directly below its last row. Correct the "
+                    "caption to the printed text, or leave it empty to tag the table without a caption; "
+                    "no output was written.",
+                )
 
         matched_tables[raw_pidx].append({
             "caption": caption_str,
@@ -2202,8 +2830,16 @@ def apply_accessible_tagging(
 
         # Native sticky notes join the page-local visual reading order (top-left of the note's
         # displayed rectangle); the stable sort keeps /Annots order for notes at the same spot.
+        # On a page printed in a sideways or inverted direction the anchor is the top-left of
+        # the note's rectangle as read, mapped with the same frame as the text.
         for note_plan in page_notes[p_idx]:
-            blocks.append(("note", note_plan.vy_pt, note_plan.vx_pt, note_plan))
+            note_x, note_y = note_plan.vx_pt, note_plan.vy_pt
+            if plan.axes != _UPRIGHT_AXES and note_plan.corners_pt:
+                dw_p, dh_p = plan.display_size
+                mapped = [_to_readable(plan.axes, dw_p, dh_p, cx, cy) for cx, cy in note_plan.corners_pt]
+                note_x = min(m[0] for m in mapped)
+                note_y = min(m[1] for m in mapped)
+            blocks.append(("note", note_y, note_x, note_plan))
 
         blocks.sort(key=lambda b: (b[1], b[2]))
         plan.blocks = blocks
@@ -2255,6 +2891,7 @@ def apply_accessible_tagging(
         page.obj[Name("/StructParents")] = p_idx
 
         if not plan.blocks:
+            _write_marked_content(pdf, page, plan, {}, {})
             parent_tree_nums.append(p_idx)
             parent_tree_nums.append(Array([]))
             continue
@@ -2437,9 +3074,10 @@ def apply_accessible_tagging(
                 bt_ops.setdefault(o.bt_idx, []).append(o)
 
         whole_bt_leaf: dict[int, _LeafItem] = {}
+        artifact_bts = set(plan.cropped_ops.values())
         for bt_idx, ops_in_bt in bt_ops.items():
             owner_ids = {id(op_to_leaf[o.inst_idx]) for o in ops_in_bt}
-            if len(owner_ids) != 1 or bt_idx not in plan.bt_et_spans:
+            if len(owner_ids) != 1 or bt_idx not in plan.bt_et_spans or bt_idx in artifact_bts:
                 continue
             owner = op_to_leaf[ops_in_bt[0].inst_idx]
             positions = [
@@ -2477,21 +3115,7 @@ def apply_accessible_tagging(
             elif len(leaf.mcids) > 1:
                 leaf.elem[Name("/K")] = Array(leaf.mcids)
 
-        # Rewrite page content stream inserting BDC / EMC around exact wrap spans (paint order preserved!)
-        new_instructions: list[tuple[list[Any], Operator]] = []
-        for idx_i, inst in enumerate(plan.instructions):
-            operands, operator = inst
-            if idx_i in start_spans:
-                tag_name, mcid_val = start_spans[idx_i]
-                new_instructions.append(([tag_name, Dictionary(MCID=mcid_val)], Operator("BDC")))
-            new_instructions.append((list(operands), operator))
-            if idx_i in end_spans:
-                new_instructions.append(([], Operator("EMC")))
-
-        # A page with only sticky notes has no text to wrap: leave its content untouched.
-        if start_spans:
-            rewritten_bytes = pikepdf.unparse_content_stream(new_instructions)
-            page.obj[Name("/Contents")] = pdf.make_indirect(Stream(pdf, rewritten_bytes))
+        _write_marked_content(pdf, page, plan, start_spans, end_spans)
 
         doc_kids.append(sect)
         parent_tree_nums.append(p_idx)

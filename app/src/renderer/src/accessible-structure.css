@@ -1,0 +1,29 @@
+/* Headings and tables editor inside the accessible export section of Send-out readiness. */
+.preflight-structure { display: grid; gap: 10px; margin-top: var(--md); padding-top: var(--md); border-top: 1px solid var(--border); }
+.preflight-structure h4, .preflight-structure h5, .preflight-structure p, .preflight-structure ul { margin: 0; }
+.preflight-structure h4 { font-size: 14px; }
+.preflight-structure h5 { font-size: 13px; margin-bottom: 6px; }
+.preflight-structure-help { padding-inline-start: 20px; display: grid; gap: 2px; color: var(--muted); font-size: 12px; }
+.preflight-structure-hint { color: var(--muted); font-size: 12px; }
+.preflight-structure-group { display: grid; gap: 10px; }
+.preflight-structure-group > button { min-height: 44px; justify-self: start; }
+.preflight-structure-entry { display: grid; gap: 8px; margin: 0; padding: 10px; border: 1px solid var(--border); border-radius: var(--r-sm); min-width: 0; }
+.preflight-structure-entry legend { font-weight: 600; padding-inline: 4px; }
+.preflight-structure-entry button { min-height: 44px; justify-self: start; }
+.preflight-structure-fields { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: flex-end; }
+.preflight-structure-fields label, .preflight-structure-paste { display: grid; gap: 4px; font-size: 13px; }
+.preflight-structure-fields input, .preflight-structure-fields select { min-height: 44px; }
+.preflight-structure-wide { flex: 1 1 220px; min-width: 0; }
+.preflight-structure-paste textarea { width: 100%; box-sizing: border-box; font-family: ui-monospace, Menlo, Consolas, monospace;
+  font-size: 12px; white-space: pre; overflow: auto; resize: vertical; }
+.preflight-structure-preview { font-size: 12px; color: var(--muted); display: grid; gap: 6px; }
+.preflight-structure-table { max-width: 100%; overflow: auto; border: 1px solid var(--border); border-radius: var(--r-sm); }
+.preflight-structure-table table { border-collapse: collapse; font-size: 12px; width: max-content; min-width: 100%; }
+.preflight-structure-table caption { text-align: start; padding: 4px 8px; font-weight: 600; }
+.preflight-structure-table th, .preflight-structure-table td { border-top: 1px solid var(--border); padding: 3px 8px; text-align: start; }
+.preflight-structure-table th { font-weight: 600; }
+.preflight-structure-issues { padding-inline-start: 20px; color: var(--warning); font-size: 13px; display: grid; gap: 2px; }
+.preflight-structure-summary, .preflight-structure-stale { display: grid; gap: 6px; padding: 8px 10px; border: 1px solid var(--warning);
+  border-radius: var(--r-sm); font-size: 13px; }
+.preflight-structure-summary ul { padding-inline-start: 20px; }
+.preflight-structure-stale button { min-height: 44px; justify-self: start; }

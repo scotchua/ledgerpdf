@@ -41,6 +41,13 @@ import { makeCommentsPlan, type BinderComment } from './useBinderComments'
 import { resolveHandoffItem } from './handoff'
 import { filingSections, recordReviewerFiling } from './review-filing'
 import { SendOutPreflight, accessibleExportMeta } from './components/SendOutPreflight'
+import {
+  accessibleChoiceWithStructure,
+  structureContextFor,
+  type AccessibleExportChoice,
+  type AccessibleStructureReport
+} from './accessible-structure'
+import './accessible-structure.css'
 import { PrintPreflightWorkspace } from './components/PrintPreflightWorkspace'
 import { PdfAExportWorkspace } from './components/PdfAExportWorkspace'
 import { TextRedactionWorkspace } from './components/TextRedactionWorkspace'
@@ -168,6 +175,7 @@ import {
   statusOf,
   statusParts,
   numbering,
+  formatBinderPageLabel,
   bookmarkIndexPlan,
   toExportSpec,
   toRecipientPreviewBinder,
@@ -443,6 +451,8 @@ export default function App(): React.JSX.Element {
   const [accessibleExport, setAccessibleExport] = useState(false)
   const [accessibleTitle, setAccessibleTitle] = useState('')
   const [accessibleLang, setAccessibleLang] = useState('')
+  // Checked headings/tables described in the open preflight. Never persisted; cleared whenever it opens or closes.
+  const [accessibleStructure, setAccessibleStructure] = useState<AccessibleStructureReport>(null)
   const [printPreflight, setPrintPreflight] = useState<PrintPrepareResult | null>(null)
   const [printPreflightBusy, setPrintPreflightBusy] = useState(false)
   const [printPreflightResult, setPrintPreflightResult] = useState<PrintExecuteResult | null>(null)
@@ -2686,7 +2696,7 @@ export default function App(): React.JSX.Element {
         reveal?: boolean
         bookmarkIndexPreviewId?: string
         accessible?: boolean
-        accessibleMeta?: { title?: string; lang?: string }
+        accessibleMeta?: AccessibleExportChoice
       } = {}
     ) => {
       const { flatten = false, reveal = false, bookmarkIndexPreviewId, accessible, accessibleMeta } = opts
@@ -2794,12 +2804,17 @@ export default function App(): React.JSX.Element {
   const sendDocument = liveDocumentId.current
   const sendToken = useMemo(() => Symbol(), [
     session, sendRevision, sendDocument, binderPath, pageCounts, includeTapeVariance, indexIncluded, activeIndexPreview,
-    accessibleExport, accessibleTitle, accessibleLang
+    accessibleExport, accessibleTitle, accessibleLang, accessibleStructure
   ])
+  // Page numbers typed into the preflight mean this order of these sources in this open binder.
+  const structureContext = useMemo(
+    () => structureContextFor(session, sendDocument, (index) => formatBinderPageLabel(session, index)),
+    [session, sendDocument]
+  )
   const sendAnywayArmed = confirmedSend === sendToken
   const chooseAndWriteRecipient = useCallback(async (
     indexChoice?: { key: string; previewId: string },
-    accessibleChoice?: { title?: string; lang?: string }
+    accessibleChoice?: AccessibleExportChoice
   ) => {
     if (!liveRefs.current.session.pages.length) return setStatus('Nothing to send yet — add some pages.')
     const stillReviewed = () => sendRevision === liveRevision.current && sendDocument === liveDocumentId.current &&
@@ -2846,7 +2861,7 @@ export default function App(): React.JSX.Element {
 
   const writeCopyToSendOut = useCallback(async (
     choice?: { key: string; previewId: string },
-    accessibleChoice?: { title?: string; lang?: string }
+    accessibleChoice?: AccessibleExportChoice
   ) => {
     if (saving.current || opening.current) return setStatus('Wait for the current open or save to finish, then try again.')
     saving.current = true
@@ -2868,6 +2883,7 @@ export default function App(): React.JSX.Element {
     setAccessibleExport(false)
     setAccessibleTitle('')
     setAccessibleLang('')
+    setAccessibleStructure(null)
     setSendPreflightOpen(true)
   }, [pages.length, clearIndexChoice])
 
@@ -5357,17 +5373,24 @@ export default function App(): React.JSX.Element {
           onAccessibleTitleChange={setAccessibleTitle}
           accessibleLang={accessibleLang}
           onAccessibleLangChange={setAccessibleLang}
+          structureContext={structureContext}
+          onAccessibleStructureChange={setAccessibleStructure}
           onPreviewIndex={() => { void previewBookmarkIndex() }}
           onIncludeIndex={(included) => setIndexIncluded(included && !!activeIndexPreview)}
           onArmAnyway={() => {
             if (!sendAnywayArmed) return setConfirmedSend(sendToken)
             const choice = indexIncluded && activeIndexPreview
               ? { key: indexPlanKey, previewId: activeIndexPreview.preview_id } : undefined
-            const aChoice = accessibleExport
-              ? accessibleExportMeta(accessibleTitle, accessibleLang) : undefined
+            const described = accessibleExport
+              ? accessibleChoiceWithStructure(accessibleExportMeta(accessibleTitle, accessibleLang),
+                  accessibleStructure, structureContext.key)
+              : undefined
+            if (described && !described.ok) { setConfirmedSend(null); return setStatus(described.message) }
+            const aChoice = described?.choice
             setSendPreflightOpen(false)
             setConfirmedSend(null)
             setAccessibleExport(false)
+            setAccessibleStructure(null)
             clearIndexChoice()
             void writeCopyToSendOut(choice, aChoice)
           }}
@@ -5375,6 +5398,7 @@ export default function App(): React.JSX.Element {
             setSendPreflightOpen(false)
             setConfirmedSend(null)
             setAccessibleExport(false)
+            setAccessibleStructure(null)
             clearIndexChoice()
             setReviewTab('attention')
             setReviewOpen(true)
@@ -5382,10 +5406,15 @@ export default function App(): React.JSX.Element {
           onContinue={() => {
             const choice = indexIncluded && activeIndexPreview
               ? { key: indexPlanKey, previewId: activeIndexPreview.preview_id } : undefined
-            const aChoice = accessibleExport
-              ? accessibleExportMeta(accessibleTitle, accessibleLang) : undefined
+            const described = accessibleExport
+              ? accessibleChoiceWithStructure(accessibleExportMeta(accessibleTitle, accessibleLang),
+                  accessibleStructure, structureContext.key)
+              : undefined
+            if (described && !described.ok) return setStatus(described.message)
+            const aChoice = described?.choice
             setSendPreflightOpen(false)
             setAccessibleExport(false)
+            setAccessibleStructure(null)
             clearIndexChoice()
             void writeCopyToSendOut(choice, aChoice)
           }}
@@ -5393,6 +5422,7 @@ export default function App(): React.JSX.Element {
             setSendPreflightOpen(false)
             setConfirmedSend(null)
             setAccessibleExport(false)
+            setAccessibleStructure(null)
             clearIndexChoice()
           }}
         />
