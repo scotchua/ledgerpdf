@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import re
 from decimal import ROUND_HALF_UP, Context, Decimal
+from unicodedata import category
 
 _CURRENCY = re.compile(r"\[\$([^\]-]*)(?:-[^\]]*)?\]")
 _COLOR = re.compile(r"\[(?:black|blue|cyan|green|magenta|red|white|yellow|color ?\d+)\]", re.I)
@@ -53,8 +54,8 @@ def _sections(fmt: str) -> list[str]:
 
 
 def _tokens(section: str) -> list[tuple[str, str]] | None:
-    """("text", shown) and ("digits", pattern) pieces, or None if not supported."""
-    section = _COLOR.sub("", _CURRENCY.sub(lambda m: f'"{m.group(1)}"', section))
+    """Display pieces and digit patterns, or None if the format is unsupported."""
+    section = _COLOR.sub("", section)
     out: list[tuple[str, str]] = []
     i = 0
     while i < len(section):
@@ -68,6 +69,12 @@ def _tokens(section: str) -> list[tuple[str, str]] | None:
         elif ch == "\\":
             out.append(("text", section[i + 1:i + 2]))
             i += 2
+        elif ch == "[":
+            currency = _CURRENCY.match(section, i)
+            if currency is None:
+                return None
+            out.append(("currency", currency[1]))
+            i = currency.end()
         elif ch in "_*":  # a space as wide as the next character, or a fill
             i += 2
         elif section[i:i + 7].lower() == "general":
@@ -146,8 +153,9 @@ def format_number(value: int | float, number_format: str | None) -> str:
 
     size = abs(number).scaleb(2 * sum(kind == "percent" for kind, _ in tokens), Context(prec=400))
     shown = ""
-    start = end = 0
-    for kind, piece in tokens:
+    start = end = number_at = 0
+    signs = []
+    for at, (kind, piece) in enumerate(tokens):
         if kind == "digits":
             text = _digits(size, piece)
             if text is None:
@@ -158,6 +166,9 @@ def format_number(value: int | float, number_format: str | None) -> str:
             text = piece
         if kind in ("digits", "general"):
             start, end = len(shown), len(shown) + len(text)
+            number_at = at
+        elif kind == "text" and piece in ("-", "−"):
+            signs.append(len(shown))
         shown += text
     if number < 0:
         # Some formats mark a negative only by color, which this page does not draw.
@@ -169,7 +180,15 @@ def format_number(value: int | float, number_format: str | None) -> str:
                 opened.append(pos)
             elif ch == ")" and opened:
                 wrapped |= opened.pop() < start and pos >= end
-        minus = re.search(r"[-−][\s$€£¥]*$", shown[:start]) or re.match(r"[\s$€£¥%]*[-−](?!\w)", shown[end:])
+        # A standalone sign can be next to a currency or a literal label.
+        minus = any(not (shown[pos - 1:pos].isalpha() and shown[pos + 1:pos + 2].isalpha()) for pos in signs)
+        if not minus:
+            # A quoted sign can share a piece with its currency or label.
+            prefix, suffix = (
+                "".join(ch for kind, piece in affix if kind != "currency" for ch in piece if category(ch) != "Sc")
+                for affix in (tokens[:number_at], tokens[number_at + 1:])
+            )
+            minus = re.search(r"^\s*[-−]|[-−]\s*$", prefix) or re.match(r"[\s%]*[-−](?!\w)", suffix)
         own, other = words(tokens), words(_tokens(sections[0]))
         marked = index == 1 and (minus or wrapped or bool(own and other and own != other))
         if not marked:

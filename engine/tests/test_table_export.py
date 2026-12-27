@@ -390,3 +390,43 @@ def test_workbook_preserves_amount_precision(tmp_path, printed, value, fmt):
 
     _, _, sheet = _export(tmp_path, draw)
     assert (sheet["B2"].value, sheet["B2"].number_format) == (value, fmt)
+
+
+@pytest.mark.parametrize("alignment", ["left", "right"])
+@pytest.mark.parametrize("zero", ["$-", "-$"])
+@pytest.mark.parametrize("next_cell,expected", [
+    ("1,200.00", 1200),
+    ("$1,200.00", 1200),
+    ("$ 1,200.00", 1200),
+    ("-$1,200.00", -1200),
+    ("(1,200.00)", -1200),
+    ("$-", "$-"),
+    ("-$", "-$"),
+])
+def test_printed_currency_zero_keeps_the_next_column_separate(tmp_path, alignment, zero, next_cell, expected):
+    def draw(c):
+        draw_amount = c.drawRightString if alignment == "right" else c.drawString
+        for i, (item, prior, current) in enumerate([
+            ("Item", "2025", "2026"),
+            ("Cash", "500.00", "900.00"),
+            ("Rent", zero, next_cell),
+            ("Fees", "75.00", "80.00"),
+        ]):
+            y = 700 - 18 * i
+            c.drawString(60, y, item)
+            draw_amount(300, y, prior)
+            draw_amount(450, y, current)
+
+    _, rows, _ = _export(tmp_path, draw)
+    assert rows == [["Item", "2025", "2026"], ["Cash", 500, 900],
+                    ["Rent", zero, expected], ["Fees", 75, 80]]
+
+
+def test_currency_minus_and_amount_drawn_as_one_string_stay_negative(tmp_path):
+    def draw(c):
+        for i, (item, amount) in enumerate([("Item", "2025"), ("Cash", "500.00"), ("Rent", "-$ 300.00")]):
+            c.drawString(60, 700 - 18 * i, item)
+            c.drawRightString(300, 700 - 18 * i, amount)
+
+    _, rows, _ = _export(tmp_path, draw)
+    assert rows == [["Item", "2025"], ["Cash", 500], ["Rent", -300]]

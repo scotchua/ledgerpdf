@@ -43,7 +43,7 @@ WORD_SPACE = 0.85
 _FIGURE = re.compile(r"(?P<before>[-$(]*)(?P<digits>\d{1,3}(?:,\d{3})+(?:\.\d*)?|\d+(?:\.\d*)?|\.\d+)(?P<after>[%)-]*)")
 _LEADER = re.compile(r"[._\u2026\u00b7]+")
 # A dash alone is how a printed schedule shows zero.
-_ZERO_DASH = re.compile(r"[$(]?\s*[-\u2012-\u2015\u2212]\s*\)?")
+_ZERO_DASH = re.compile(r"[$(]?\s*[-\u2012-\u2015\u2212]\s*\)?|-\$")
 
 
 def _figure(text: str) -> tuple[Decimal, str] | None:
@@ -135,6 +135,12 @@ def _dashes(parts: list[dict], elsewhere: list[dict], char: float, joined) -> li
 
     for i in range(len(parts) - 1, -1, -1):
         dash = parts[i]
+        if dash["text"] == "-$" and i + 1 < len(parts):
+            high = parts[i + 1]
+            if high["text"][0] in ".0123456789" and _figure(high["text"]) and \
+                    joined(dash, high) and close(dash, high, dash):
+                join(i, 2, " ")
+            continue
         if not re.fullmatch(r"[-\u2012-\u2015\u2212]", dash["text"]):
             continue
         low, high = parts[i - 1] if i else None, parts[i + 1] if i + 1 < len(parts) else None
@@ -157,11 +163,14 @@ def _dashes(parts: list[dict], elsewhere: list[dict], char: float, joined) -> li
             sure(dash, high)
             dash["text"] = "-"
             join(i, 2, "")
+            if high["text"] == "$":
+                parts[i]["dollar_x"] = high["x0"]
         elif before and low["text"] == "$" and right and high["text"][0] in ".0123456789" and \
                 not zero(dash, dash, high):
             sure(low, dash)
             dash["text"] = "-"
             join(i - 1, 2, "")
+            parts[i - 1]["dollar_x"] = low["x0"]
         elif before and left and left[1] != BARE_FMT and not after and low["text"][-1] in "0123456789.":
             sure(low, dash)
             dash["text"] = "-"
@@ -205,20 +214,35 @@ def _rows(words: list[dict]) -> list[list[dict]]:
         return a["last"] is not None and a["last"] == b["first"]
 
     split = [[measured(w) for w in sorted(line, key=lambda w: w["box"][0])] for line in lines]
+    accounting_columns = [
+        (line, sign["x0"], peer["x0"], peer["x1"])
+        for line in split for sign, peer in zip(line, line[1:])
+        if sign["text"] == "$" and _figure(peer["text"])
+    ]
     rows = []
-    for parts in split:
-        elsewhere = [other for line in split if line is not parts for other in line]
-        parts = _dashes(list(parts), elsewhere, char, joined)
+    for line in split:
+        elsewhere = [part for other in split if other is not line for part in other]
+        parts = _dashes(list(line), elsewhere, char, joined)
         row: list[dict] = []
         for part in parts:
             last = row[-1] if row else None
-            opens = part["text"] in ("$", "(", "$(", "($", "-$", "$-")
-            amount = "$" in part["text"] or (_figure(part["text"]) or (0, BARE_FMT))[1] != BARE_FMT
+            opens = part["text"] in ("$", "(", "$(", "($")
+            parsed = _figure(part["text"])
+            amount = "$" in part["text"] or (parsed is not None and parsed[1] != BARE_FMT)
             starts_figure = opens or figure(part["text"])
             # A currency sign is often printed at the far edge of its column.
             near = last is not None and part["x0"] - last["x1"] <= (
                 2 * char if joined(last, part) else WORD_SPACE * char if amount else gap)
-            if last and (last["text"] in ("$", "-$", "$-") or
+            accounting = False
+            if last and last["text"] in ("-$", "$-") and "dollar_x" in last and \
+                    parsed and part["text"][0] in ".0123456789":
+                # A distant amount needs another row showing the same accounting column.
+                accounting = near or any(
+                    other is not line and abs(dollar_x - last["dollar_x"]) <= WORD_SPACE * char and
+                    min(abs(left - part["x0"]), abs(right - part["x1"])) <= WORD_SPACE * char
+                    for other, dollar_x, left, right in accounting_columns
+                )
+            if last and (last["text"] == "$" or accounting or
                          (near and not (figure(last["text"]) and starts_figure))):
                 last["text"] += f" {part['text']}"
                 last["x1"] = max(last["x1"], part["x1"])
