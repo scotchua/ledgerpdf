@@ -725,7 +725,8 @@ export default function App(): React.JSX.Element {
     }
     return {
       redaction: report('redaction'), formCopy: report('formCopy'),
-      formAuthor: report('formAuthor'), tables: report('tables'), nativeEditor: report('nativeEditor')
+      formAuthor: report('formAuthor'), tables: report('tables'), nativeEditor: report('nativeEditor'),
+      editCopy: report('editCopy')
     }
   }, [])
   useLayoutEffect(() => {
@@ -5649,7 +5650,7 @@ export default function App(): React.JSX.Element {
       {locateChoices && <LocateOriginalDialog sources={locateChoices}
         onChoose={(id) => { setLocateChoices(null); void locateOriginal(id) }}
         onClose={() => setLocateChoices(null)} />}
-      {editCopyOpen && <EditCopyWorkspace onClose={() => setEditCopyOpen(false)}
+      {editCopyOpen && <EditCopyWorkspace onUnsavedChange={reportWorkspaceUnsaved.editCopy} onClose={() => setEditCopyOpen(false)}
         binderPage={binderPageOriginal(session, current?.id)}
         reboundPage={reboundPageChoice(session, current?.id)} />}
       {noteCopyPage && <NativeNoteWorkspace page={noteCopyPage} onClose={() => setNoteCopyPage(null)} />}

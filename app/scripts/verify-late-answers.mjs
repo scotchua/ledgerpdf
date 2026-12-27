@@ -698,6 +698,109 @@ const auditCases = {
     assert.equal(await closeMessage(true, false), 'The binder has unsaved changes.')
     assert.equal(await closeMessage(false, true), 'An open workspace has unsaved changes.')
   },
+  async 'CX52-4 Edit a copy'() {
+    const { EditCopyWorkspace } = load('EditCopyWorkspace.tsx')
+    const rect = [0.1, 0.1, 0.3, 0.2]
+    const page = (targets) => ({ sha256: 'shaA', pageIndex: 0, pageCount: 1, targets, targetCount: targets.length,
+      capped: false, nextOffset: null, pageImage: '' })
+    const preview = (request) => ({ previewId: 'p', sha256: 'shaA', pageIndex: 0, targetId: request.targetId,
+      before: 'Amount 100', after: request.replacement ?? '', affectedLinks: 0 })
+    let save
+    window.wpt = editorApi({
+      editCopyOpen: async () => ({ sourceId: 'A', name: 'A.pdf' }),
+      editCopyTargets: async () => page([{ id: 't', text: 'Amount 100', rect }]),
+      editCopyPreview: async (id, request) => preview(request),
+      editCopySave: () => save(),
+      editCopyContinue: async () => ({ sourceId: 'B', name: 'B.pdf', sha256: 'shaA' }),
+      imageCopyTargets: async () => page([{ id: 'i', rect, width: 10, height: 10 }]),
+      imageCopyChoose: async () => ({ replacementId: 'r', sha256: 'png', name: 'new.png' }),
+      imageCopyPreview: async () => ({ previewId: 'ip', sha256: 'shaA', pageIndex: 0, targetId: 'i',
+        replacementSha256: 'png', before: 'old', after: 'new', affectedLinks: 0 }),
+      imageCopySave: async () => ({ output: '/synthetic/image.pdf', outputSha256: 'out' })
+    })
+    let dirty
+    const onUnsavedChange = value => { dirty = value }
+    const open = async () => {
+      const view = mount(EditCopyWorkspace, { onClose, onUnsavedChange })
+      await view.click('Choose a PDF')
+      return view
+    }
+    const change = (view, id, value) => view.act(() => view.find(n => n.props?.id === id)[0].props.onChange({ target: { value } }))
+    const type = (view, value) => change(view, 'edit-copy-replacement', value)
+
+    const view = await open()
+    assert.equal(dirty, false)
+    await view.click('Run 1:')
+    assert.equal(dirty, false, 'choosing a run is not an edit')
+    await type(view, 'Amount 125')
+    assert.equal(dirty, true, 'a typed amount must reach the native close guard')
+    await type(view, '')
+    assert.equal(dirty, true, 'an invalid typed change is still unsaved')
+    await type(view, 'Amount 100')
+    assert.equal(dirty, false, 'typing the original back is a revert')
+    await type(view, 'Amount 125')
+    await view.click('Reset text')
+    assert.equal(dirty, false)
+    await view.click('Remove text run')
+    assert.equal(dirty, true, 'a pending removal is unsaved')
+    await view.click('Replace text')
+    assert.equal(dirty, false)
+    await type(view, 'Amount 125')
+    await view.click('Back to targets')
+    assert.equal(dirty, false, 'discarding the draft clears the flag')
+
+    await view.click('Run 1:')
+    await type(view, 'Amount 125')
+    await view.click('Preview edit')
+    assert.equal(dirty, true, 'a preview is not a save')
+    save = async () => null
+    await view.click('Save edited copy')
+    assert.equal(dirty, true, 'a cancelled save keeps the work')
+    save = async () => { throw new Error('The write stopped.') }
+    await view.click('Save edited copy')
+    assert.match(view.text(), /The write stopped/)
+    assert.equal(dirty, true, 'a failed save keeps the work')
+    save = async () => ({ output: '/synthetic/copy.pdf', outputSha256: 'shaA', continueId: 'c' })
+    await view.click('Save edited copy')
+    assert.equal(dirty, false, 'saving clears the flag')
+    await view.click('Continue editing this copy')
+    assert.equal(dirty, false)
+    await view.click('Run 1:')
+    await type(view, 'Amount 130')
+    assert.equal(dirty, true, 'an edit after a save is unsaved')
+    view.unmount()
+    assert.equal(dirty, false, 'closing clears the flag')
+
+    const images = await open()
+    await images.click('Image')
+    await images.click('Image use 1')
+    assert.equal(dirty, false)
+    await images.click('Move image')
+    await change(images, 'edit-copy-move-x', '36')
+    assert.equal(dirty, true)
+    await change(images, 'edit-copy-move-x', '0')
+    assert.equal(dirty, false, 'a zero move is a revert')
+    await change(images, 'edit-copy-move-y', 'abc')
+    assert.equal(dirty, true, 'an invalid distance is still unsaved')
+    await images.click('Resize image')
+    assert.equal(dirty, false, 'switching action drops the move')
+    await change(images, 'edit-copy-scale', '5')
+    assert.equal(dirty, true, 'an invalid percentage is still unsaved')
+    await change(images, 'edit-copy-scale', '100')
+    assert.equal(dirty, false, 'the current size is a revert')
+    await images.click('Replace image')
+    await images.click('Choose replacement PNG')
+    assert.equal(dirty, true, 'a chosen replacement is unsaved')
+    await images.click('Preview image replacement')
+    assert.equal(dirty, true)
+    await images.click('Save image edited copy')
+    assert.equal(dirty, false)
+    images.unmount()
+
+    const renderer = readFileSync(path.join(APP, 'src/renderer/src/App.tsx'), 'utf8')
+    assert.match(renderer, /<EditCopyWorkspace onUnsavedChange=\{reportWorkspaceUnsaved\.editCopy\}/)
+    assert.match(renderer, /editCopy: report\('editCopy'\)/)
+  },
   async 'CX52-3'() {
     const { DocumentIntelligenceWorkspace } = load('DocumentIntelligence/DocumentIntelligenceWorkspace.tsx')
     const slow = defer()
