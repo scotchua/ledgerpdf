@@ -903,8 +903,7 @@ def _fits_text(text: str, face: str, size: float, tx: float, ty: float,
 
 
 def _in_view(text: str, face: str, size: float, tx: float, ty: float, frame, *, unit: float = 1.0) -> None:
-    """Refuse saved text that a reader would not see. A short box may trim the space above and below
-    its letters, but nothing may be cut from either end, where it could take a digit with it."""
+    """Check saved text without requiring the padding used when writing a new value."""
     left, bottom, right, top, _, _ = frame
     ascent, descent = pdfmetrics.getAscentDescent(face, size)
     advance = pdfmetrics.stringWidth(text, face, size)
@@ -912,6 +911,12 @@ def _in_view(text: str, face: str, size: float, tx: float, ty: float, frame, *, 
     if not all(math.isfinite(v) for v in (size, tx, ty)) or size <= 0 or \
             tx < left - 1 / unit or tx + advance > right + 1 / unit or high < (ascent - descent) / 2:
         _refuse("FORM_INVALID_VALUE", "The complete text cannot be shown inside the saved appearance.")
+    if any(ch.isdigit() for ch in text):
+        # A digit needs the space from the baseline to cap height. A short box may
+        # still omit the padding or most of the descender space below that baseline.
+        if ty < bottom - 1e-4 or ty + max(ascent, 0.7 * size) > top + 1e-4 or \
+                tx < left - 1e-4 or tx + advance > right + 1e-4:
+            _refuse("FORM_INVALID_VALUE", "The complete text cannot be shown inside the saved appearance.")
 
 
 def _blank_text_ap(item, normal, instructions, resources, bbox, new_value, *, unit: float = 1.0):
@@ -996,6 +1001,13 @@ def _numbers(operands, count: int) -> list[float]:
 def _covers_box(background, x1: float, y1: float) -> bool:
     """Acrobat writes the box to two decimals and its background to four, so they can differ slightly."""
     return background[:2] == [0, 0] and abs(background[2] - x1) <= 1e-3 and abs(background[3] - y1) <= 1e-3
+
+
+def _check_ink(text: str, fill: list[float], ink: list[float]) -> None:
+    if any(not 0 <= channel <= 1 for channel in (*fill, *ink)):
+        _refuse("FORM_UNSUPPORTED_FIELD", "The saved text appearance has invalid colors.")
+    if text.strip() and all(round(255 * bg) == round(255 * fg) for bg, fg in zip(fill, ink)):
+        _refuse("FORM_INVALID_VALUE", "The text blends into the field background.")
 
 
 def _acrobat_resources_ok(resources) -> bool:
@@ -1091,6 +1103,7 @@ def _acrobat_text_ap(item, normal, instructions, resources, bbox, new_value, *, 
     fonts = resources.get(Name("/Font"))
     face, vector = _font_vector(fonts.get(font_op[0]))
     check = new_value if new_value is not None else current
+    _check_ink(current or check, fill, ink * 3)
     if any(vector[ord(c)] != _fontdata.WinAnsiEncoding[ord(c)] for c in check):
         _refuse("FORM_UNSUPPORTED_FIELD", "The saved font does not map text to standard visible glyphs.")
     # Acrobat starts a left-aligned dropdown run exactly at the left clip edge: no left padding is
@@ -1159,6 +1172,15 @@ def _text_ap_widget(item, widget, page_rotate: int, unit: float, new_value: str 
         _refuse("FORM_UNSUPPORTED_FIELD", "The saved text value uses unsupported characters.")
     if displayed != current:
         _refuse("FORM_UNSUPPORTED_FIELD", "The field value and saved appearance disagree.")
+    check = new_value if new_value is not None else current
+    if shows[0] == len(_FILLED_AP_OPS) - 4 and \
+            tuple(str(inst.operator) for inst in instructions[:7]) == _FILLED_AP_OPS[:7]:
+        try:
+            fill = _numbers(instructions[0].operands, 3)
+            ink = _numbers(instructions[shows[0] - 2].operands, 3)
+        except (ValueError, TypeError, OverflowError):
+            _refuse("FORM_UNSUPPORTED_FIELD", "The saved text appearance has invalid colors.")
+        _check_ink(current or check, fill, ink)
     font_op = fonts[0].operands
     matrix_op = matrices[0].operands
     if len(font_op) != 2 or not isinstance(font_op[0], Name) or len(matrix_op) != 6:
@@ -1166,7 +1188,6 @@ def _text_ap_widget(item, widget, page_rotate: int, unit: float, new_value: str 
     font_resources = resources.get(Name("/Font"))
     font = font_resources.get(font_op[0]) if isinstance(font_resources, Dictionary) else None
     face, vector = _font_vector(font)
-    check = new_value if new_value is not None else current
     if any(vector[ord(c)] != _fontdata.WinAnsiEncoding[ord(c)] for c in check):
         _refuse("FORM_UNSUPPORTED_FIELD", "The saved font does not map text to standard visible glyphs.")
     try:
@@ -1178,8 +1199,6 @@ def _text_ap_widget(item, widget, page_rotate: int, unit: float, new_value: str 
         _refuse("FORM_UNSUPPORTED_FIELD", "Transformed or scaled text is not supported.")
     _check_length(item, check)
     if new_value is None:
-        # Other programs let text touch or slightly pass the edge of a short box. It only has to
-        # be in view here; whether it fits matters for a value being written.
         _in_view(current, face, size, tm[4], tm[5], frame, unit=unit)
         return normal, instructions
     try:

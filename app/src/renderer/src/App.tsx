@@ -143,6 +143,7 @@ import {
   parseAmount,
   recoverBinderAutosave,
   rebindToBinder,
+  tapeFitError,
   tapeKeyPress,
   toTapeEntry,
   removeTapeEntry,
@@ -715,9 +716,22 @@ export default function App(): React.JSX.Element {
 
   // The main process owns the native close prompt. Keep it informed without
   // exposing any session contents beyond the renderer/main boundary.
-  useEffect(() => {
-    window.wpt.setDirty(dirty)
-  }, [dirty])
+  const [unsavedWorkspaces, setUnsavedWorkspaces] = useState<Record<string, boolean>>({})
+  const workspaceDirty = Object.values(unsavedWorkspaces).some(Boolean)
+  const reportWorkspaceUnsaved = useMemo(() => {
+    const report = (workspace: string) => (unsaved: boolean): void => {
+      setUnsavedWorkspaces(previous => Boolean(previous[workspace]) === unsaved
+        ? previous : { ...previous, [workspace]: unsaved })
+    }
+    return {
+      redaction: report('redaction'), formCopy: report('formCopy'),
+      formAuthor: report('formAuthor'), tables: report('tables'), nativeEditor: report('nativeEditor'),
+      editCopy: report('editCopy')
+    }
+  }, [])
+  useLayoutEffect(() => {
+    window.wpt.setDirty(dirty, workspaceDirty)
+  }, [dirty, workspaceDirty])
 
   /** Every mutation goes through here so undo/redo is never bypassed. */
   const apply = useCallback((next: Session, note?: string) => {
@@ -1602,6 +1616,9 @@ export default function App(): React.JSX.Element {
       }
       const entry: TapeEntry = { value: figure.value, op: figure.negative ? '-' : '+',
         source: { ...figure.source, context: figure.context } }
+      const fitError = tapeFitError({ ...tape, entries: [...tape.entries, entry] },
+        session.pages.find(page => page.id === tape.page))
+      if (fitError) { setFindTapeNotice(fitError); return }
       // React may already have queued a live agent update. Never replace it
       // with the session captured before verification.
       applyWith((previous) => previous === session ? pushTapeEntry(previous, tape.id, entry) : previous)
@@ -2099,6 +2116,10 @@ export default function App(): React.JSX.Element {
         return
       }
 
+      if (after.entries.length > before.entries.length) {
+        const error = tapeFitError({ ...tape, entries: after.entries }, session.pages.find(page => page.id === tape.page))
+        if (error) { setStatus(error); return }
+      }
       setTapeBuffer(after.buffer)
       setTapeOp(after.op)
       if (after.entries !== before.entries) {
@@ -2167,6 +2188,11 @@ export default function App(): React.JSX.Element {
       op: index === null ? (candidate.negative ? '-' : '+') : (tape.entries[index]?.op ?? '+'),
       source: candidate.source,
       ...(index === null ? { note: '' } : {})
+    }
+    if (index === null) {
+      const error = tapeFitError({ ...tape, entries: [...tape.entries, entry] },
+        session.pages.find(page => page.id === tape.page))
+      if (error) { setStatus(error); return }
     }
     const next = index === null
       ? pushTapeEntry(session, activeTapeId, entry)
@@ -5153,6 +5179,7 @@ export default function App(): React.JSX.Element {
           style={{ position: 'fixed', inset: 0, zIndex: 1200, overflow: 'auto', background: '#0f172a' }}
         >
           <DocumentIntelligenceWorkspace
+            onUnsavedChange={reportWorkspaceUnsaved.tables}
             client={docIntelClient}
             binderPage={binderPageOriginal(session, current?.id)}
             activeBinderPageId={current?.id ?? pages[0]?.id ?? null}
@@ -5623,16 +5650,16 @@ export default function App(): React.JSX.Element {
       {locateChoices && <LocateOriginalDialog sources={locateChoices}
         onChoose={(id) => { setLocateChoices(null); void locateOriginal(id) }}
         onClose={() => setLocateChoices(null)} />}
-      {editCopyOpen && <EditCopyWorkspace onClose={() => setEditCopyOpen(false)}
+      {editCopyOpen && <EditCopyWorkspace onUnsavedChange={reportWorkspaceUnsaved.editCopy} onClose={() => setEditCopyOpen(false)}
         binderPage={binderPageOriginal(session, current?.id)}
         reboundPage={reboundPageChoice(session, current?.id)} />}
       {noteCopyPage && <NativeNoteWorkspace page={noteCopyPage} onClose={() => setNoteCopyPage(null)} />}
       {highlightCopyPage && <TextHighlightWorkspace page={highlightCopyPage} onClose={() => setHighlightCopyPage(null)} />}
       {replyCopyTarget && <CommentReplyWorkspace target={replyCopyTarget} onClose={() => setReplyCopyTarget(null)} />}
-      {formCopyShown && <FormCopyWorkspace binderPage={binderPageOriginal(session, current?.id)} onClose={() => setFormCopyOpen(false)} />}
-      {formAuthorShown && <FormAuthorWorkspace adapter={formAuthorAdapter} binderPage={binderPageOriginal(session, current?.id)} onClose={() => setFormAuthorOpen(false)} />}
+      {formCopyShown && <FormCopyWorkspace onUnsavedChange={reportWorkspaceUnsaved.formCopy} binderPage={binderPageOriginal(session, current?.id)} onClose={() => setFormCopyOpen(false)} />}
+      {formAuthorShown && <FormAuthorWorkspace onUnsavedChange={reportWorkspaceUnsaved.formAuthor} adapter={formAuthorAdapter} binderPage={binderPageOriginal(session, current?.id)} onClose={() => setFormAuthorOpen(false)} />}
       {extractOpen && (extractMode === 'redact'
-        ? <RedactionCopyWorkspace binderPage={binderPageOriginal(session, current?.id)} onClose={() => setExtractOpen(false)} />
+        ? <RedactionCopyWorkspace onUnsavedChange={reportWorkspaceUnsaved.redaction} binderPage={binderPageOriginal(session, current?.id)} onClose={() => setExtractOpen(false)} />
         : extractMode === 'binder-crop'
         ? <CropPagesWorkspace session={session} ids={cropIds} currentId={current?.id ?? null}
             onApply={apply} onSaveCopy={() => setExtractMode('crop')} onClose={() => setExtractOpen(false)} />
@@ -5691,6 +5718,6 @@ export default function App(): React.JSX.Element {
         />
       )}
     </div>
-    {nativeEditorOpen && <NativeEditorWorkspace binderPage={binderPageOriginal(session, current?.id)} onClose={() => setNativeEditorOpen(false)} />}
+    {nativeEditorOpen && <NativeEditorWorkspace onUnsavedChange={reportWorkspaceUnsaved.nativeEditor} binderPage={binderPageOriginal(session, current?.id)} onClose={() => setNativeEditorOpen(false)} />}
   </>
 }

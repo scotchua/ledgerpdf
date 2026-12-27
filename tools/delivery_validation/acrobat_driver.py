@@ -30,33 +30,93 @@ def open_documents() -> int:
     return int(osascript(f'tell application "{ACROBAT_APP}" to count of documents', 20))
 
 
+def _script_string(text: str) -> str:
+    escaped = text.replace("\\", "\\\\").replace('"', '\\"').replace("\r", "\\r").replace("\n", "\\n")
+    return '"' + escaped + '"'
+
+
 def run(pdf: Path, code: str, save_as: Path | None = None):
     """Open one file out of view, run JavaScript in it, optionally save a copy, close it."""
     pdf = Path(pdf).resolve()
-    if open_documents():
-        raise RuntimeError("Acrobat has a document open. Close it and run this again.")
-    # AppleScript turns letters outside the Mac's own character set into dots, so text comes back escaped.
-    body = ("(function(){var r;try{r={ok:true,value:(function(){" + code + "}).call(this)};}"
-            "catch(e){r={ok:false,error:String(e)};}return escape(JSON.stringify(r));}).call(this);")
-    quoted = body.replace("\\", "\\\\").replace('"', '\\"')
+    source_path = _script_string(str(pdf))
+    body = (
+        '(function(expected,devicePath){'
+        'if(this.path!==expected && this.path!==devicePath)return "WRONG_DOCUMENT";'
+        'var r;try{r={ok:true,value:(function(){' + code + '}).call(this)};}'
+        'catch(e){r={ok:false,error:String(e)};}'
+        'return (r.ok?"OK:":"JS:")+escape(JSON.stringify(r));'
+        '}).call(this,' + json.dumps(str(pdf)) + ','
+    )
+    close_body = (
+        '(function(paths){'
+        'if(paths.indexOf(this.path)!==-1){this.closeDoc(true);return "CLOSED";}'
+        'var docs=app.activeDocs||[];'
+        'for(var i=0;i<docs.length;i++){'
+        'if(paths.indexOf(docs[i].path)!==-1){docs[i].closeDoc(true);return "CLOSED";}'
+        '}return "NOT_FOUND";'
+        '}).call(this,['
+    )
+    output_setup = ""
     save = ""
     if save_as is not None:
-        save_as = Path(save_as).resolve()
-        save = f'save document openName to (POSIX file "{save_as}")\n    set openName to "{save_as.name}"'
-    raw = osascript(f'''
-tell application "{ACROBAT_APP}"
-  set openName to "{pdf.name}"
-  open (POSIX file "{pdf}") invisible yes
+        output = Path(save_as).resolve()
+        output_setup = f'''set outputPath to {_script_string(str(output))}
+set outputDirAlias to (POSIX file {_script_string(str(output.parent))}) as alias
+set outputDevicePath to "/" & my replaceText(outputDirAlias as text, ":", "/") & {_script_string(output.name)}
+set closeAfterSaveScript to closePrefix & "," & my jsString(outputPath) & "," & my jsString(outputDevicePath) & "]);"
+'''
+        save = '''
+    if answer starts with "OK:" then
+      set activePath to do script "this.path"
+      considering case
+        if activePath is not sourcePath and activePath is not devicePath then error "Acrobat's source document changed."
+      end considering
+      set cleanupScript to closeAfterSaveScript
+      save active doc to (POSIX file outputPath)
+      set activePath to do script "this.path"
+      considering case
+        if activePath is not outputPath and activePath is not outputDevicePath then error "Acrobat did not save the requested PDF."
+      end considering
+    end if'''
+    raw = osascript(r'''
+on replaceText(valueText, beforeText, afterText)
+  set oldDelimiters to AppleScript's text item delimiters
+  set AppleScript's text item delimiters to beforeText
+  set pieces to text items of valueText
+  set AppleScript's text item delimiters to afterText
+  set joinedText to pieces as text
+  set AppleScript's text item delimiters to oldDelimiters
+  return joinedText
+end replaceText
+
+on jsString(valueText)
+  set escapedText to my replaceText(valueText, "\\", "\\\\")
+  set escapedText to my replaceText(escapedText, "\"", "\\\"")
+  set escapedText to my replaceText(escapedText, linefeed, "\\n")
+  set escapedText to my replaceText(escapedText, return, "\\r")
+  return "\"" & escapedText & "\""
+end jsString
+''' + f'''
+set sourcePath to {source_path}
+set sourceAlias to (POSIX file sourcePath) as alias
+set devicePath to "/" & my replaceText(sourceAlias as text, ":", "/")
+set javascript to {_script_string(body)} & my jsString(devicePath) & ");"
+set closePrefix to {_script_string(close_body)} & my jsString(sourcePath) & "," & my jsString(devicePath)
+set cleanupScript to closePrefix & "]);"
+{output_setup}tell application "{ACROBAT_APP}"
+  if (count of documents) is not 0 then error "Acrobat has a document open. Close it and run this again."
   try
-    set answer to do script "{quoted}"
+    open sourceAlias invisible yes
+    set answer to do script javascript
+    if answer does not start with "OK:" and answer does not start with "JS:" then error "Acrobat did not open the requested PDF."
     {save}
-    close (document openName) saving no
-    return answer
-  on error message number code
+    if (do script cleanupScript) is not "CLOSED" then error "Acrobat could not find the opened PDF to close it."
+    return text 4 thru -1 of answer
+  on error errorMessage number errorNumber
     try
-      close (document openName) saving no
+      if (count of documents) is not 0 then do script cleanupScript
     end try
-    error message number code
+    error errorMessage number errorNumber
   end try
 end tell''')
     answer = json.loads(re.sub(r"%u([0-9A-Fa-f]{4})|%([0-9A-Fa-f]{2})",

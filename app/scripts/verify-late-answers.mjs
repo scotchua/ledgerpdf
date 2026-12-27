@@ -4,13 +4,14 @@
  */
 import assert from 'node:assert/strict'
 import path from 'node:path'
+import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 
 const APP = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const req = createRequire(path.join(APP, 'package.json'))
 const React = req('react')
-const { buildSync } = req('esbuild')
+const { buildSync, transformSync } = req('esbuild')
 
 class HTMLElement {
   matches() { return false }
@@ -108,6 +109,7 @@ function mount(Component, props) {
   settle()
   return {
     act, find, button, text: () => text(tree),
+    unmount: () => slots.forEach(slot => slot?.clean?.()),
     click: (label) => act(() => {
       const target = button(label)
       assert.ok(target, `no button "${label}" in: ${text(tree)}`)
@@ -416,11 +418,15 @@ const asks = (view) => !!view.button('Keep working')
   const { FormAuthorWorkspace } = load('FormAuthorWorkspace.tsx')
   const slow = defer()
   let closed = 0
+  let unsaved = false
   const adapter = { openOriginal: async () => ({ sourceId: 'A', name: 'A.pdf', pageIndex: 0 }), closeSource: async () => {},
     preview: () => slow, inspectPage: async (id, index) => ({ source_token: id, page_index: index, page_count: 1, png: 'AA==', width_pt: 612, height_pt: 792 }) }
-  const view = mount(FormAuthorWorkspace, { adapter, binderPage: opened, onClose: () => { closed += 1 } })
+  const view = mount(FormAuthorWorkspace, { adapter, binderPage: opened, onClose: () => { closed += 1 },
+    onUnsavedChange: value => { unsaved = value } })
   await view.act()
+  assert.equal(unsaved, false)
   await view.act(() => view.find((n) => n.props?.id === 'form-author-add-text')[0].props.onClick())
+  assert.equal(unsaved, true, 'authoring publishes its unsaved fields for native close')
   await view.act(() => view.find((n) => n.type === 'button' && /^Preview/.test([n.props.children].flat(9).join('')))[0].props.onClick())
   await view.act(() => view.find((n) => n.props?.id === 'form-author-close')[0].props.onClick())
   assert.ok(asks(view), 'Close during a preview showed nothing')
@@ -457,15 +463,18 @@ const asks = (view) => !!view.button('Keep working')
 {
   const { FormCopyWorkspace } = load('FormCopyWorkspace.tsx')
   let closed = 0
+  let unsaved = false
   const total = { id: 'f', name: 'tot', label: 'Total', kind: 'text', value: '5', rect: [0, 0, 0.1, 0.1], allow_override: true,
     calculation: { kind: 'sum', operation: 'sum', sources: ['x'], dependencies: ['x'], fields: ['x'], allow_override: true } }
   window.wpt = editorApi({ formCopyOpenOriginal: async () => ({ sourceId: 'A', name: 'A.pdf', sha256: 'a', pageIndex: 0 }),
     formCopyFields: async () => ({ source_sha256: 'a', page_index: 0, page_count: 1, page_png: '', fields: [total] }) })
-  const view = mount(FormCopyWorkspace, { binderPage: opened, onClose: () => { closed += 1 } })
+  const view = mount(FormCopyWorkspace, { binderPage: opened, onClose: () => { closed += 1 },
+    onUnsavedChange: value => { unsaved = value } })
   await view.act()
   await view.click('Total')
   await view.act(() => view.find((n) => n.type === 'input' && !['number', 'checkbox'].includes(n.props.type)).at(-1)
     .props.onChange({ target: { value: '900' } }))
+  assert.equal(unsaved, true, 'fill form publishes its unsaved entry for native close')
   await view.click('Close form copy')
   assert.equal(closed, 0)
   assert.match(view.text(), /1 change is not saved in a copy yet/)
@@ -475,6 +484,7 @@ const asks = (view) => !!view.button('Keep working')
 {
   const { RedactionCopyWorkspace } = load('RedactionCopyWorkspace.tsx')
   let closed = 0
+  let unsaved = false
   const box = { getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 100 }), setPointerCapture() {}, releasePointerCapture() {} }
   const start = async () => {
     closed = 0
@@ -483,7 +493,8 @@ const asks = (view) => !!view.button('Keep working')
       redactionPage: async (id, index) => ({ before_png: 'AA==', page_index: index }),
       redactionBatchPreview: async (id, areas, index) => ({ page_index: index, before_png: 'a', after_png: 'b', batch_id: 'b1', page_preview_id: 'p1' }),
       redactionBatchSave: async () => ({ output: '/synthetic/x.pdf', output_path: '/synthetic/x.pdf' }) })
-    const view = mount(RedactionCopyWorkspace, { binderPage: opened, onClose: () => { closed += 1 } })
+    const view = mount(RedactionCopyWorkspace, { binderPage: opened, onClose: () => { closed += 1 },
+      onUnsavedChange: value => { unsaved = value } })
     await view.act()
     await view.act()
     return view
@@ -503,6 +514,7 @@ const asks = (view) => !!view.button('Keep working')
   await view.click('Close')
   assert.equal(closed, 0)
   assert.match(view.text(), /1 marked area is not saved/)
+  assert.equal(unsaved, true, 'redaction publishes its unsaved area for native close')
   await view.click('Keep working')
   await view.click('Add more areas')
   await view.click('Preview redacted physical page 1')
@@ -512,6 +524,7 @@ const asks = (view) => !!view.button('Keep working')
     : view.find((n) => n.type === 'input' && n.props.type === 'checkbox')[0].props.onChange({ target: { checked: true } }))
   await view.click('Save image-only redacted PDF')
   assert.match(view.text(), /Saved redacted copy to/)
+  assert.equal(unsaved, false, 'saved redaction clears native close protection')
   await drag(view, 60, 80)
   await view.click('Close')
   assert.equal(closed, 0, 'an area drawn after a save was dropped')
@@ -580,6 +593,619 @@ const asks = (view) => !!view.button('Keep working')
   assert.match(view.text(), /B\.pdf/)
   await view.click('Choose another PDF')
   assert.doesNotMatch(view.text(), /A\.pdf/)
+}
+
+async function startRedactionDrafts() {
+  const { RedactionCopyWorkspace } = load('RedactionCopyWorkspace.tsx')
+  const calls = []
+  window.wpt = editorApi({
+    extractPagesOpenOriginal: async () => ({ sourceId: 'A', name: 'A.pdf', pageIndex: 0, page_count: 2, labels: ['i', 'ii'] }),
+    redactionPage: async (id, index) => ({ before_png: 'AA==', page_index: index }),
+    redactionPreview: async (...args) => {
+      calls.push(['preview', ...args])
+      return { preview_id: `single-${args[1]}`, before_png: 'a', after_png: 'b', page_index: args[1] }
+    },
+    redactionSave: async (...args) => {
+      calls.push(['save', ...args])
+      return { output: '/synthetic/redacted.pdf' }
+    },
+    redactionBatchPreview: async (...args) => {
+      calls.push(['batch preview', ...args])
+      return { batch_id: 'batch', page_preview_id: `page-${args[2]}`, before_png: 'a', after_png: 'b', page_index: args[2] }
+    },
+    redactionBatchReview: async (...args) => { calls.push(['batch review', ...args]) },
+    redactionBatchSave: async (...args) => {
+      calls.push(['batch save', ...args])
+      return { output: '/synthetic/batch.pdf' }
+    }
+  })
+  const view = mount(RedactionCopyWorkspace, { binderPage: opened, onClose })
+  await view.act()
+  const box = { getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 100 }), setPointerCapture() {}, releasePointerCapture() {} }
+  const at = x => ({ isPrimary: true, button: 0, pointerId: 1, clientX: x, clientY: x, currentTarget: box })
+  const surface = () => view.find(n => n.props?.className === 'redaction-surface')[0].props
+  const draw = async (from, to) => {
+    await view.act(() => surface().onPointerDown(at(from)))
+    await view.act(() => surface().onPointerUp(at(to)))
+  }
+  const select = () => view.find(n => n.type === 'select')[0].props
+  const go = index => view.act(() => select().onChange({ target: { value: String(index) } }))
+  return { view, calls, draw, go, select }
+}
+
+const auditCases = {
+  async 'CX52-4 Edit PDF'() {
+    const { NativeEditorWorkspace } = load('NativeEditor/NativeEditorWorkspace.tsx')
+    const evidenceImpact = { hasBinderSession: false, pageLinkedCount: 0, invalidatedLinks: [], waiversPreserved: true }
+    window.wpt = editorApi({
+      nativeEditorOpenOriginal: async () => ({ sourceId: 'A', name: 'A.pdf', sha256: 'shaA', pageIndex: 0 }),
+      nativeEditorInspect: async (id, index) => inspection(id, index),
+      nativeEditorPreview: async () => ({ previewId: 'preview', evidenceImpact }),
+      nativeEditorApply: async () => ({ outputName: 'Copy.pdf', evidenceImpact })
+    })
+    let dirty
+    let closed = false
+    const view = mount(NativeEditorWorkspace, { binderPage: opened, onClose: () => { closed = true },
+      onUnsavedChange: value => { dirty = value } })
+    const call = (name, ...args) => view.act(() => view.find(n => typeof n.props?.[name] === 'function')[0].props[name](...args))
+    const edit = () => view.act(() => view.find(n => n.key === 'A-page1')[0].props.onClick({ stopPropagation() {}, preventDefault() {} }))
+    await view.act()
+    assert.equal(dirty, false)
+    await edit()
+    await call('onChangeParagraphDraft', 'Changed text')
+    assert.equal(dirty, true, 'a typed paragraph must reach the native close guard')
+    await call('onCommitParagraphEdit')
+    assert.equal(dirty, true, 'queued edits must still be reported')
+    await call('onPreview')
+    await call('onSaveCopy')
+    assert.match(view.text(), /Saved copy: Copy\.pdf/)
+    assert.equal(dirty, false, 'saving clears the dirty flag')
+    view.unmount()
+    assert.equal(dirty, false)
+
+    const discardView = mount(NativeEditorWorkspace, { binderPage: opened, onClose: () => { closed = true },
+      onUnsavedChange: value => { dirty = value } })
+    await discardView.act()
+    await discardView.act(() => discardView.find(n => n.key === 'A-page1')[0].props.onClick({ stopPropagation() {}, preventDefault() {} }))
+    await discardView.act(() => discardView.find(n => typeof n.props?.onChangeParagraphDraft === 'function')[0].props.onChangeParagraphDraft('Discard me'))
+    await discardView.click('Close')
+    assert.equal(dirty, true)
+    assert.equal(closed, false)
+    await discardView.click('Discard edits')
+    assert.equal(closed, true)
+    discardView.unmount()
+    assert.equal(dirty, false, 'closing clears the dirty flag')
+
+    const renderer = readFileSync(path.join(APP, 'src/renderer/src/App.tsx'), 'utf8')
+    assert.match(renderer, /<NativeEditorWorkspace onUnsavedChange=\{reportWorkspaceUnsaved\.nativeEditor\}/)
+    const main = readFileSync(path.join(APP, 'src/main/index.ts'), 'utf8')
+    const listener = main.slice(main.indexOf("  win.on('close', (event)"), main.indexOf("  win.on('closed', ()"))
+    const { code } = transformSync(listener, { loader: 'ts' })
+    const closeMessage = new Function('rendererDirty', 'rendererWorkspaceDirty', `
+      let allowWindowClose = false, closePromptOpen = false, liveWindowBlock = null, quitRequested = false
+      const isDev = false, packageUiSmoke = false
+      const rejectLiveRequests = () => {}, windowContentsId = 1
+      return new Promise(resolve => {
+        const dialog = { showMessageBox: async (_win, options) => {
+          resolve(options.message)
+          return { response: 0 }
+        } }
+        const win = { on: (_name, listen) => listen({ preventDefault() {} }) }
+        ${code}
+      })
+    `)
+    assert.equal(await closeMessage(true, true), 'The binder and an open workspace have unsaved changes.')
+    assert.equal(await closeMessage(true, false), 'The binder has unsaved changes.')
+    assert.equal(await closeMessage(false, true), 'An open workspace has unsaved changes.')
+  },
+  async 'CX52-4 Edit a copy'() {
+    const { EditCopyWorkspace } = load('EditCopyWorkspace.tsx')
+    const rect = [0.1, 0.1, 0.3, 0.2]
+    const page = (targets) => ({ sha256: 'shaA', pageIndex: 0, pageCount: 1, targets, targetCount: targets.length,
+      capped: false, nextOffset: null, pageImage: '' })
+    const preview = (request) => ({ previewId: 'p', sha256: 'shaA', pageIndex: 0, targetId: request.targetId,
+      before: 'Amount 100', after: request.replacement ?? '', affectedLinks: 0 })
+    let save
+    window.wpt = editorApi({
+      editCopyOpen: async () => ({ sourceId: 'A', name: 'A.pdf' }),
+      editCopyTargets: async () => page([{ id: 't', text: 'Amount 100', rect }]),
+      editCopyPreview: async (id, request) => preview(request),
+      editCopySave: () => save(),
+      editCopyContinue: async () => ({ sourceId: 'B', name: 'B.pdf', sha256: 'shaA' }),
+      imageCopyTargets: async () => page([{ id: 'i', rect, width: 10, height: 10 }]),
+      imageCopyChoose: async () => ({ replacementId: 'r', sha256: 'png', name: 'new.png' }),
+      imageCopyPreview: async () => ({ previewId: 'ip', sha256: 'shaA', pageIndex: 0, targetId: 'i',
+        replacementSha256: 'png', before: 'old', after: 'new', affectedLinks: 0 }),
+      imageCopySave: async () => ({ output: '/synthetic/image.pdf', outputSha256: 'out' })
+    })
+    let dirty
+    const onUnsavedChange = value => { dirty = value }
+    const open = async () => {
+      const view = mount(EditCopyWorkspace, { onClose, onUnsavedChange })
+      await view.click('Choose a PDF')
+      return view
+    }
+    const change = (view, id, value) => view.act(() => view.find(n => n.props?.id === id)[0].props.onChange({ target: { value } }))
+    const type = (view, value) => change(view, 'edit-copy-replacement', value)
+
+    const view = await open()
+    assert.equal(dirty, false)
+    await view.click('Run 1:')
+    assert.equal(dirty, false, 'choosing a run is not an edit')
+    await type(view, 'Amount 125')
+    assert.equal(dirty, true, 'a typed amount must reach the native close guard')
+    await type(view, '')
+    assert.equal(dirty, true, 'an invalid typed change is still unsaved')
+    await type(view, 'Amount 100')
+    assert.equal(dirty, false, 'typing the original back is a revert')
+    await type(view, 'Amount 125')
+    await view.click('Reset text')
+    assert.equal(dirty, false)
+    await view.click('Remove text run')
+    assert.equal(dirty, true, 'a pending removal is unsaved')
+    await view.click('Replace text')
+    assert.equal(dirty, false)
+    await type(view, 'Amount 125')
+    await view.click('Back to targets')
+    assert.equal(dirty, false, 'discarding the draft clears the flag')
+
+    await view.click('Run 1:')
+    await type(view, 'Amount 125')
+    await view.click('Preview edit')
+    assert.equal(dirty, true, 'a preview is not a save')
+    save = async () => null
+    await view.click('Save edited copy')
+    assert.equal(dirty, true, 'a cancelled save keeps the work')
+    save = async () => { throw new Error('The write stopped.') }
+    await view.click('Save edited copy')
+    assert.match(view.text(), /The write stopped/)
+    assert.equal(dirty, true, 'a failed save keeps the work')
+    save = async () => ({ output: '/synthetic/copy.pdf', outputSha256: 'shaA', continueId: 'c' })
+    await view.click('Save edited copy')
+    assert.equal(dirty, false, 'saving clears the flag')
+    await view.click('Continue editing this copy')
+    assert.equal(dirty, false)
+    await view.click('Run 1:')
+    await type(view, 'Amount 130')
+    assert.equal(dirty, true, 'an edit after a save is unsaved')
+    view.unmount()
+    assert.equal(dirty, false, 'closing clears the flag')
+
+    const images = await open()
+    await images.click('Image')
+    await images.click('Image use 1')
+    assert.equal(dirty, false)
+    await images.click('Move image')
+    await change(images, 'edit-copy-move-x', '36')
+    assert.equal(dirty, true)
+    await change(images, 'edit-copy-move-x', '0')
+    assert.equal(dirty, false, 'a zero move is a revert')
+    await change(images, 'edit-copy-move-y', 'abc')
+    assert.equal(dirty, true, 'an invalid distance is still unsaved')
+    await images.click('Resize image')
+    assert.equal(dirty, false, 'switching action drops the move')
+    await change(images, 'edit-copy-scale', '5')
+    assert.equal(dirty, true, 'an invalid percentage is still unsaved')
+    await change(images, 'edit-copy-scale', '100')
+    assert.equal(dirty, false, 'the current size is a revert')
+    await images.click('Replace image')
+    await images.click('Choose replacement PNG')
+    assert.equal(dirty, true, 'a chosen replacement is unsaved')
+    await images.click('Preview image replacement')
+    assert.equal(dirty, true)
+    await images.click('Save image edited copy')
+    assert.equal(dirty, false)
+    images.unmount()
+
+    const renderer = readFileSync(path.join(APP, 'src/renderer/src/App.tsx'), 'utf8')
+    assert.match(renderer, /<EditCopyWorkspace onUnsavedChange=\{reportWorkspaceUnsaved\.editCopy\}/)
+    assert.match(renderer, /editCopy: report\('editCopy'\)/)
+  },
+  async 'CX52-3'() {
+    const { DocumentIntelligenceWorkspace } = load('DocumentIntelligence/DocumentIntelligenceWorkspace.tsx')
+    const slow = defer()
+    const response = { ok: true, result: { tables: { items: [{ tableId: 't', pageIndex: 0,
+      matrix: [['Label', 'Amount'], ['Rent', '100']] }] } } }
+    let extracts = 0
+    const client = { renderPagePngDataUrl: async () => '', invokeTool: () => ++extracts === 1 ? response : slow }
+    const view = mount(DocumentIntelligenceWorkspace, { client, initialFilePath: '/synthetic/a.pdf', initialTab: 'tables' })
+    await view.click('Extract Tables')
+    const editor = () => view.find(n => typeof n.props?.onStateChange === 'function')[0]
+    await view.click('Extract Tables')
+    const corrected = { matrix: [['Label', 'Amount'], ['Rent', '125']] }
+    await view.act(() => editor().props.onStateChange({ config: corrected, undoStack: [{}], redoStack: [] }))
+    slow.resolve(response)
+    await view.act()
+    assert.deepEqual(editor().props.initialState?.config.matrix, corrected.matrix)
+  },
+  async 'CX52-11'() {
+    const { DocumentIntelligenceWorkspace } = load('DocumentIntelligence/DocumentIntelligenceWorkspace.tsx')
+    const { createInitialTableEditorState, editCellValue, undoTableEdit } =
+      load('DocumentIntelligence/InteractiveTableCorrector.tsx')
+    const response = { ok: true, result: { tables: { items: [{ tableId: 't', pageIndex: 0,
+      matrix: [['Label', 'Amount'], ['Rent', '100']] }] } } }
+    const client = { renderPagePngDataUrl: async () => '',
+      chooseSave: async () => ({ path: '/synthetic/out.xlsx', name: 'out.xlsx', exists: false }),
+      invokeTool: async (tool, args) => tool === 'document_tables_extract' ? response
+        : { ok: true, result: args.preview_only ? { confirmToken: 'token', plannedOutput: '/synthetic/out.xlsx' }
+          : { outputPath: '/synthetic/out.xlsx' } } }
+    let closed = 0
+    let unsaved = false
+    const view = mount(DocumentIntelligenceWorkspace, { client, initialFilePath: '/synthetic/a.pdf', initialTab: 'tables',
+      onClose: () => { closed++ }, onUnsavedChange: value => { unsaved = value } })
+    const editor = () => view.find(n => typeof n.props?.onStateChange === 'function')[0]
+    const state = createInitialTableEditorState(response.result.tables.items[0].matrix, { tableId: 't' })
+    const savedState = editCellValue(state, 1, 1, '125')
+    const change = state => view.act(() => editor().props.onStateChange(state))
+    await view.click('Extract Tables')
+    await change(savedState)
+    assert.equal(unsaved, true, 'table corrections protect native close')
+    await view.act(() => editor().props.onExportCorrectedTable(savedState.config))
+    await view.click('Choose Destination')
+    await view.click('Preview Export')
+    await view.click('Confirm & Write')
+    await view.click('Table Extraction')
+    const changed = editCellValue(savedState, 1, 1, '130')
+    await change(changed)
+    assert.equal(unsaved, true)
+    const undone = undoTableEdit(changed)
+    assert.notEqual(undone.config, savedState.config)
+    await change(undone)
+    assert.equal(unsaved, false, 'undo to the export clears native close protection')
+    await view.click('Close Document Intelligence')
+    assert.equal(closed, 1, 'undo restored the exported contents')
+  },
+  async 'CX52-9'() {
+    const { FormCopyWorkspace } = load('FormCopyWorkspace.tsx')
+    const ordinary = { id: 'x', name: 'x', label: 'Amount', kind: 'text', value: '5', rect: [0, 0, 0.1, 0.1] }
+    const total = { ...ordinary, id: 'f', name: 'tot', label: 'Total', allow_override: true,
+      calculation: { kind: 'sum', operation: 'sum', sources: ['x'], dependencies: ['x'], fields: ['x'], allow_override: true } }
+    let saves = 0
+    window.wpt = editorApi({
+      formCopyOpenOriginal: async () => ({ sourceId: 'A', name: 'A.pdf', sha256: 'a', pageIndex: 0 }),
+      formCopyFields: async () => ({ source_sha256: 'a', page_index: 0, page_count: 1, page_png: '', fields: [ordinary, total] }),
+      formCopyBatchPreview: async () => ({ source_sha256: 'a', preview_id: 'p', changes: [{
+        field_id: 'x', page_index: 0, label: 'Amount', kind: 'text', before: '5', after: '6', rect: ordinary.rect }] }),
+      formCopyBatchSave: async () => { saves++; return { output: '/synthetic/out.pdf' } }
+    })
+    const view = mount(FormCopyWorkspace, { binderPage: opened, onClose })
+    const type = (label, value) => view.act(() => view.find(n => n.type === 'input' && n.props['aria-label'] === label)[0]
+      .props.onChange({ target: { value } }))
+    await view.act()
+    await view.click('Amount')
+    await type('New text', '6')
+    await view.click('Add to queue')
+    await view.click('Total')
+    await view.click('Preview filled form')
+    await type('Override calculated value', '900')
+    await view.click('Save filled copy')
+    assert.equal(saves, 0, 'save omitted the typed override')
+    assert.match(view.text(), /Queue the override/)
+  },
+  async 'CX52-8'() {
+    const { RedactionCopyWorkspace } = load('RedactionCopyWorkspace.tsx')
+    window.wpt = editorApi({
+      extractPagesOpenOriginal: async () => ({ sourceId: 'A', name: 'A.pdf', pageIndex: 0, page_count: 2, labels: ['1', '2'] }),
+      redactionPage: async (id, index) => ({ before_png: 'AA==', page_index: index }),
+      redactionPreview: async () => ({ preview_id: 'p', before_png: 'a', after_png: 'b', page_index: 0 }),
+      redactionSave: async () => ({ output: '/synthetic/redacted.pdf' })
+    })
+    const view = mount(RedactionCopyWorkspace, { binderPage: opened, onClose })
+    const box = { getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 100 }), setPointerCapture() {}, releasePointerCapture() {} }
+    const at = x => ({ isPrimary: true, button: 0, pointerId: 1, clientX: x, clientY: x, currentTarget: box })
+    const surface = () => view.find(n => n.props?.className === 'redaction-surface')[0].props
+    const draw = async (from, to) => {
+      await view.act(() => surface().onPointerDown(at(from)))
+      await view.act(() => surface().onPointerUp(at(to)))
+    }
+    const page = value => view.act(() => view.find(n => n.type === 'select')[0].props.onChange({ target: { value } }))
+    await view.act()
+    await draw(20, 50)
+    await page('1')
+    await page('0')
+    await view.click('Preview redacted copy')
+    await view.click('Save image-only redacted PDF')
+    await draw(60, 80)
+    await page('1')
+    assert.ok(view.button('Preview redacted copy').props.disabled, 'page 1 draft appeared on page 2')
+    await page('0')
+    assert.equal(view.button('Preview redacted copy').props.disabled, false, 'new page 1 draft disappeared')
+    await view.click('Close')
+    assert.ok(asks(view))
+  },
+  async 'CX52-8 other pages block single-area preview and save'() {
+    const { view, calls, draw, go, select } = await startRedactionDrafts()
+    await draw(20, 50)
+    await go(1)
+    await draw(60, 80)
+    const preview = view.button('Preview redacted copy')
+    await view.act(() => preview.props.onClick())
+    const save = view.button('Save image-only redacted PDF')
+    if (save) await view.act(() => save.props.onClick())
+    assert.deepEqual(calls, [], 'single-area preview or save reached the engine with another page marked')
+    assert.equal(preview.props.disabled, true)
+    assert.ok(!save || save.props.disabled, 'save remained available')
+    assert.match(view.text(), /unsaved marks on page 1/)
+    await view.click('Go to draft on page 1')
+    assert.equal(select().value, 0)
+    assert.match(view.text(), /unsaved marks on page 2/)
+  },
+  async 'CX52-8 batch carries both drawn areas in page order'() {
+    const { view, calls, draw, go } = await startRedactionDrafts()
+    await go(1)
+    await draw(60, 80)
+    await go(0)
+    await draw(20, 50)
+    await view.click('Add more areas or pages')
+    const areas = [
+      { page_index: 0, rect: [0.2, 0.2, 0.5, 0.5] },
+      { page_index: 1, rect: [0.6, 0.6, 0.8, 0.8] }
+    ]
+    for (const page of [0, 1]) {
+      await view.click(`Preview redacted physical page ${page + 1}`)
+      assert.deepEqual(calls.at(-1), ['batch preview', 'A', areas, page])
+      await view.act(() => view.find(n => n.type === 'img' && n.props.onLoad)[0]
+        .props.onLoad({ currentTarget: { naturalWidth: 1 } }))
+      await view.click('Mark this page reviewed')
+      assert.deepEqual(calls.at(-1), ['batch review', 'A', 'batch', page, `page-${page}`])
+    }
+    await view.click('Save image-only redacted PDF')
+    assert.deepEqual(calls.at(-1), ['batch save', 'A', 'batch'])
+  },
+  async 'CX52-8 a full batch keeps an extra area as a draft'() {
+    const { view, calls, draw, go } = await startRedactionDrafts()
+    await draw(20, 50)
+    await go(1)
+    await draw(60, 80)
+    await view.click('Add more areas or pages')
+    for (let i = 0; i < 62; i++) {
+      await draw(10, 40)
+      await view.click('Add this area to batch')
+    }
+    await draw(5, 95)
+    assert.match(view.text(), /Batch: 64 of 64 areas/)
+    assert.match(view.text(), /The batch is full/)
+    assert.equal(view.button('Add this area to batch').props.disabled, true)
+    assert.equal(view.button('Save image-only redacted PDF').props.disabled, true)
+    await view.act(() => view.button('Preview redacted physical page 2').props.onClick())
+    assert.deepEqual(calls, [])
+    await view.click('Remove area 3')
+    await view.click('Add this area to batch')
+    await view.click('Preview redacted physical page 2')
+    const expected = [
+      { page_index: 0, rect: [0.2, 0.2, 0.5, 0.5] },
+      { page_index: 1, rect: [0.6, 0.6, 0.8, 0.8] },
+      ...Array.from({ length: 61 }, () => ({ page_index: 1, rect: [0.1, 0.1, 0.4, 0.4] })),
+      { page_index: 1, rect: [0.05, 0.05, 0.95, 0.95] }
+    ]
+    assert.deepEqual(calls, [['batch preview', 'A', expected, 1]])
+  },
+  async 'CX52-8 clearing another page allows a single-area save'() {
+    const { view, calls, draw, go, select } = await startRedactionDrafts()
+    await draw(20, 50)
+    await go(1)
+    await draw(60, 80)
+    await view.click('Clear draft on page 1')
+    assert.equal(select().value, 1)
+    await view.click('Preview redacted copy')
+    await view.click('Save image-only redacted PDF')
+    assert.deepEqual(calls, [['preview', 'A', 1, [0.6, 0.6, 0.8, 0.8]], ['save', 'A', 'single-1']])
+    await go(0)
+    assert.equal(view.find(n => n.type === 'input' && n.props.type === 'number')[0].props.value, '')
+  },
+  async 'CX52-8 a partial edge blocks single-area work and stays a batch draft'() {
+    const { view, calls, draw, go } = await startRedactionDrafts()
+    const left = () => view.find(n => n.type === 'input' && n.props.type === 'number')[0].props
+    await view.act(() => left().onChange({ target: { value: '20' } }))
+    await go(1)
+    await draw(60, 80)
+    const preview = view.button('Preview redacted copy')
+    await view.act(() => preview.props.onClick())
+    assert.deepEqual(calls, [], 'single-area preview ignored a partly typed edge on page 1')
+    assert.equal(preview.props.disabled, true)
+    assert.match(view.text(), /unsaved marks on page 1/)
+    await view.click('Add more areas or pages')
+    const batchPreview = view.button('Preview redacted physical page 2')
+    assert.equal(batchPreview.props.disabled, true)
+    assert.equal(view.button('Save image-only redacted PDF').props.disabled, true)
+    await view.act(() => batchPreview.props.onClick())
+    assert.deepEqual(calls, [], 'batch preview ignored a partly typed edge on page 1')
+    await view.click('Go to draft on page 1')
+    assert.equal(left().value, '20')
+    await view.click('Clear this page’s draft and masks')
+    await view.click('Preview redacted physical page 2')
+    assert.deepEqual(calls, [['batch preview', 'A', [{ page_index: 1, rect: [0.6, 0.6, 0.8, 0.8] }], 1]])
+  },
+  async 'CX52-8 already saved marks warn without blocking the next single-area save'() {
+    const { view, calls, draw, go } = await startRedactionDrafts()
+    await draw(20, 50)
+    await view.click('Preview redacted copy')
+    await view.click('Save image-only redacted PDF')
+    await go(1)
+    await draw(60, 80)
+    assert.match(view.text(), /This copy starts from the original\. Areas saved on page 1 will still be visible/)
+    await view.click('Preview redacted copy')
+    await view.click('Save image-only redacted PDF')
+    assert.deepEqual(calls, [
+      ['preview', 'A', 0, [0.2, 0.2, 0.5, 0.5]], ['save', 'A', 'single-0'],
+      ['preview', 'A', 1, [0.6, 0.6, 0.8, 0.8]], ['save', 'A', 'single-1']
+    ])
+    await view.click('Add more areas or pages')
+    await view.click('Preview redacted physical page 2')
+    assert.deepEqual(calls.at(-1), ['batch preview', 'A', [
+      { page_index: 0, rect: [0.2, 0.2, 0.5, 0.5] },
+      { page_index: 1, rect: [0.6, 0.6, 0.8, 0.8] }
+    ], 1])
+  },
+  'CX50-5'() {
+    const model = load('../session.ts')
+    const app = readFileSync(path.join(APP, 'src/renderer/src/App.tsx'), 'utf8')
+    const start = app.indexOf('  const tapeKey = useCallback(')
+    const end = app.indexOf('  const editTapeEntry', start)
+    const { code } = transformSync(app.slice(start, end), { loader: 'tsx' })
+    const entries = Array.from({ length: 68 }, () => model.toTapeEntry(1))
+    const page = { id: 'p', w: 612, h: 792, rotate: 0 }
+    const tape = { id: 't', page: 'p', entries, nx: 0.5, ny: 0.5 }
+    const session = { ...model.newSession(), pages: [page], tapes: [tape] }
+    let status = ''
+    let buffer = '1'
+    let applied = session
+    const run = new Function('model', 'session', 'setStatus', 'setTapeBuffer', 'apply', `
+      const { tapeKeyPress, tapeFitError, tapeTotal, formatAmount, updateTape } = model
+      const useCallback = fn => fn, tapeBuffer = '1', tapeOp = '+', activeTapeId = 't'
+      const setTapeOp = () => {}
+      ${code}
+      tapeKey('=')
+    `)
+    run(model, session, value => { status = value }, value => { buffer = value }, value => { applied = value })
+    assert.equal(applied, session, 'the keypad added a line that could not fit')
+    assert.equal(buffer, '1', 'the typed amount remains available')
+    assert.match(status, /This calculator tape is larger than the page/)
+  },
+  async 'CX50-5 refused keypad drafts'() {
+    const { Keypad } = load('Keypad.tsx')
+    const { newSession, toTapeEntry } = load('../session.ts')
+    const { commitTapePaste } = load('../tape-paste.ts')
+    const { commitTapeInsert } = load('../tape-insert.ts')
+    const tape = { id: 't', page: 'p', nx: 0.5, ny: 0.5,
+      entries: Array.from({ length: 68 }, () => toTapeEntry(1)) }
+    const session = { ...newSession(), pages: [{ id: 'p', w: 612, h: 792, rotate: 0 }], tapes: [tape] }
+    const stacks = { past: [], future: [] }
+    const view = mount(Keypad, {
+      tape, session, revision: 0, buffer: '', pendingOp: '+',
+      onPasteAmounts: preview => commitTapePaste(stacks, session, preview, { buffer: '', op: '+' }).outcome,
+      onInsertAmount: preview => commitTapeInsert(stacks, session, preview, { revision: 0, session }).outcome
+    })
+    const field = id => view.find(n => n.props?.id === id)[0]
+    const type = (id, value) => view.act(() => field(id).props.onChange({ target: { value } }))
+    await view.click('Paste amounts')
+    await type('kp-paste-text', '1.00\n2.00')
+    await view.click('Add 2 amounts to tape')
+    assert.equal(field('kp-paste-text')?.props.value, '1.00\n2.00')
+    await view.click('Paste amounts')
+    await view.click('Insert before')
+    await type('kp-insert-amount', '3.00')
+    await view.act(() => field('kp-insert-amount').props.onKeyDown({ key: 'Enter', preventDefault() {}, stopPropagation() {} }))
+    assert.equal(field('kp-insert-amount')?.props.value, '3.00')
+    assert.match(view.text(), /This calculator tape is larger than the page/)
+  },
+  async 'CX50-9'() {
+    const { DocumentIntelligenceWorkspace } = load('DocumentIntelligence/DocumentIntelligenceWorkspace.tsx')
+    const renders = []
+    const client = { renderPagePngDataUrl: () => { const next = defer(); renders.push(next); return next },
+      chooseFile: async () => ({ path: '/synthetic/a.pdf', name: 'a.pdf' }) }
+    const view = mount(DocumentIntelligenceWorkspace, { client, initialFilePath: '/synthetic/a.pdf' })
+    const image = () => view.find(n => n.type === 'img' && n.props.alt?.startsWith('PDF page'))[0]?.props.src
+    await view.click('Next')
+    renders[1].resolve('page-2')
+    await view.act()
+    renders[0].resolve('old-page-1')
+    await view.act()
+    const afterLatePage = image()
+    await view.click('Prev')
+    await view.click('Choose')
+    renders[3].resolve('new-selection')
+    await view.act()
+    renders[2].resolve('old-selection')
+    await view.act()
+    assert.deepEqual([afterLatePage, image()], ['page-2', 'new-selection'])
+  },
+  async 'CX50-10'() {
+    const { DocumentProductionWorkspace } = load('DocumentProductionWorkspace.tsx')
+    const file = name => ({ path: `/synthetic/${name}.pdf`, name: `${name}.pdf`, sha256: name })
+    const slow = defer()
+    const picks = [file('B'), file('C')]
+    let audits = 0
+    window.wpt = editorApi({ productionOpenOriginal: async () => file('A'),
+      productionChooseFile: async () => picks.shift(),
+      productionInspect: async op => op === 'production_space_analyze' && ++audits === 2 ? slow
+        : { ok: true, result: { pageCount: 123 } } })
+    const view = mount(DocumentProductionWorkspace, { binderPage: opened, onClose })
+    const hasReport = () => !!view.find(n => n.props?.['aria-label'] === 'Space usage breakdown')[0]
+    await view.act()
+    await view.click('Analyze Space Usage')
+    assert.ok(hasReport())
+    await view.click('Choose Source PDF')
+    const afterPick = hasReport()
+    await view.click('Analyze Space Usage')
+    await view.click('Choose Source PDF')
+    slow.resolve({ ok: true, result: { pageCount: 456 } })
+    await view.act()
+    assert.match(view.text(), /C\.pdf/)
+    assert.deepEqual([afterPick, hasReport()], [false, false])
+  },
+  async 'CX50-10 confirmed writes'() {
+    const { DocumentProductionWorkspace } = load('DocumentProductionWorkspace.tsx')
+    const file = name => ({ path: `/synthetic/${name}.pdf`, name: `${name}.pdf`, sha256: name })
+    const preview = []
+    const writes = []
+    let choice = 0
+    let dir = 0
+    window.wpt = editorApi({
+      productionOpenOriginal: async () => file('A'),
+      productionChooseFile: async () => file(['B', 'C', 'D', 'E'][choice++]),
+      productionChooseSave: async () => file('Output'),
+      productionChooseDir: async () => ({ path: `/synthetic/out-${++dir}`, name: `out-${dir}` }),
+      productionPreview: async (op, args) => {
+        preview.push({ op, args })
+        return { ok: true, result: { previewId: 'preview', destination: args.output, willChange: [], potentialLosses: [] } }
+      },
+      productionExecute: (op, args) => {
+        let reject
+        let resolve
+        const pending = new Promise((done, fail) => { resolve = done; reject = fail })
+        writes.push({ op, args, resolve, reject })
+        return pending
+      }
+    })
+    const view = mount(DocumentProductionWorkspace, { binderPage: opened, onClose })
+    const report = () => view.find(n => n.props?.['aria-label'] === 'Latest operation output')
+    await view.act()
+    await view.click('Choose Separate Output PDF')
+    await view.click('Optimize Separate Copy')
+    await view.click('Choose Source PDF')
+    writes[0].resolve({ ok: true, result: { oldResult: true } })
+    await view.act()
+    assert.match(view.text(), /Saved separate output.*A\.pdf/)
+    assert.equal(report().length, 0)
+
+    await view.click('Optimize Separate Copy')
+    await view.click('Choose Source PDF')
+    writes[1].resolve({ ok: false, error: 'Could not save the copy.' })
+    await view.act()
+    assert.match(view.text(), /Could not save the copy.*B\.pdf/)
+
+    await view.click('Optimize Separate Copy')
+    await view.click('Choose Source PDF')
+    writes[2].reject(new Error('The write stopped.'))
+    await view.act()
+    assert.match(view.text(), /The write stopped.*C\.pdf/)
+
+    await view.act(() => view.find(n => n.props?.['data-prod-tab'] === 'workflows')[0].props.onClick())
+    await view.click('Choose Output Folder')
+    await view.act(() => view.find(n => n.type === 'input' && n.props?.type === 'checkbox' && n.props.checked)[0].props.onChange({ target: { checked: false } }))
+    await view.click('Execute Workflow')
+    await view.click('Choose Source PDF')
+    await view.click('Choose Output Folder')
+    writes[3].resolve({ ok: false, error: 'Workflow timed out.' })
+    await view.act()
+    assert.match(view.text(), /Workflow timed out.*D\.pdf/)
+    await view.click('Resume Timed-Out Workflow for D.pdf')
+    assert.deepEqual(preview.at(-1).args, { ...preview.at(-2).args, resume: true, start_over: false })
+    writes[4].resolve({ ok: true, result: { oldResult: true } })
+    await view.act()
+    assert.equal(report().length, 0)
+  }
+}
+
+for (const [id, run] of Object.entries(auditCases)) {
+  try {
+    await run()
+    console.log(`${id}: PASS`)
+  } catch (error) {
+    console.error(id, error)
+    process.exitCode = 1
+  }
 }
 
 console.log('verify-late-answers: PASS (fill form, edit PDF, split, compare, Document Intelligence, cancelled pickers, unsaved work)')

@@ -312,6 +312,12 @@ export function Keypad({
       // Close the draft first so the append cannot read as a stale entry.
       setPaste(null)
       const outcome = onPasteAmounts(preview)
+      if (outcome === 'too-large') {
+        setPaste(paste)
+        setPasteNote(pasteOutcomeMessage(outcome))
+        requestAnimationFrame(() => pasteField.current?.focus())
+        return
+      }
       const count = preview.rows.length
       closePaste(outcome === 'appended'
         ? `Added ${count} amount${count === 1 ? '' : 's'}. Total ${preview.totalText}. One undo removes them all.`
@@ -359,6 +365,12 @@ export function Keypad({
     try {
       setInsert(null)
       const outcome = onInsertAmount(preview)
+      if (outcome === 'too-large') {
+        setInsert(insert)
+        setInsertNote(insertOutcomeMessage(outcome))
+        requestAnimationFrame(() => insertField.current?.focus())
+        return
+      }
       closeInsert(outcome === 'inserted'
         ? `Inserted ${insertText.trim()} before line ${section} - ${preview.index + 1}. Total ${preview.totalText}. One undo removes it.`
         : insertOutcomeMessage(outcome))

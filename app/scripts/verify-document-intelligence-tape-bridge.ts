@@ -25,12 +25,18 @@ import {
 import {
   addTape,
   compareTapeToStated,
+  removeTapeEntry,
+  tapeFitError,
   tapeSourceAvailable,
+  toTapeEntry,
+  updateTapeEntry,
   type Session,
   type SourceDoc,
   type Tape,
   type TapeSource
 } from '../src/renderer/src/session'
+import { commitTapeInsert, insertOutcomeMessage, planTapeInsert } from '../src/renderer/src/tape-insert'
+import { commitTapePaste, pasteOutcomeMessage, planTapePaste } from '../src/renderer/src/tape-paste'
 import { followUpFootingException, isFootingOpen } from '../src/renderer/src/footing-exceptions'
 import {
   baselineFromExtractedTable,
@@ -751,6 +757,54 @@ check('no table, a ragged table or a malformed extraction is refused or kept man
   assert.equal(at(conv.cells, 1, 1).sourceRef, null)
   assert.equal(at(conv.cells, 2, 1).sourceRef, null)
   assert.deepEqual(at(conv.cells, 3, 1).sourceRef?.box, BOX_3)
+})
+
+const oversizedMessage = 'This calculator tape is larger than the page, so amounts would be cut off. Split it into shorter tapes.'
+const amounts = (count: number) => Array.from({ length: count }, (_, row) => cell(row, 1, '1.00'))
+const tapeWithLines = (count: number) => addTape(baseSession(), {
+  page: 'pA0', nx: 0.5, ny: 0.5, entries: Array.from({ length: count }, () => toTapeEntry(1))
+})
+
+check('CX50-5 table append refuses all 20 cells when they overflow the destination page', () => {
+  const { session, id } = tapeWithLines(60)
+  assert.equal(tapeFitError(tapeOf(session, id), session.pages[0]), null)
+  const result = appendCellsToSessionTape(session, id, 'pB2', amounts(20))
+  assert.equal(result.session, session)
+  assert.deepEqual([result.addedEntries, result.linkedEntries, result.error], [0, 0, oversizedMessage])
+})
+
+check('CX50-5 creating a tape accounts for the title and comparison lines', () => {
+  assert.throws(() => createFrom(amounts(80), [1], baseSession()), { message: oversizedMessage })
+  const cells = amounts(67)
+  assert.equal(createFrom(cells, [1], baseSession()).addedEntries, 67)
+  assert.throws(() => createFrom([...cells, cell(67, 1, '67.00', undefined, { rowRole: 'grand_total' })],
+    [1], baseSession()), { message: oversizedMessage })
+})
+
+check('CX50-5 paste and insert refuse oversized tapes without changing the session or history', () => {
+  const { session, id } = tapeWithLines(68)
+  const tape = tapeOf(session, id)
+  assert.equal(tapeFitError(tape, session.pages[0]), null)
+  const stacks = { past: [], future: [] }
+  const paste = planTapePaste(tape, '1.00\n2.00')
+  const insert = planTapeInsert(tape, 0, '3.00', 0)
+  assert.ok(paste.ok && insert.ok)
+  const pasted = commitTapePaste(stacks, session, paste.preview, { buffer: '', op: '+' })
+  const inserted = commitTapeInsert(stacks, session, insert.preview, { revision: 0, session })
+  for (const [result, message] of [[pasted, pasteOutcomeMessage(pasted.outcome)], [inserted, insertOutcomeMessage(inserted.outcome)]] as const) {
+    assert.equal(result.session, session)
+    assert.equal(result.stacks, stacks)
+    assert.equal(message, oversizedMessage)
+  }
+})
+
+check('CX50-5 old oversized tapes can still be edited and shortened', () => {
+  const { session, id } = tapeWithLines(80)
+  const edited = updateTapeEntry(session, id, 0, { value: 2 })
+  const shortened = removeTapeEntry(edited, id, 1)
+  assert.equal(tapeOf(edited, id).entries[0].value, 2)
+  assert.equal(tapeOf(shortened, id).entries.length, 79)
+  assert.equal(tapeFitError(tapeOf(shortened, id), session.pages[0]), oversizedMessage)
 })
 
 if (failures) {

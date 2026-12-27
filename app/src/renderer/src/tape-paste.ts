@@ -1,6 +1,6 @@
 import { FIND_TAPE_LINE_LIMIT } from './printed-figures'
 import {
-  formatAmount, printedFigureCents, tapeRunning, tapeRunningCents, updateTape,
+  formatAmount, printedFigureCents, tapeFitError, tapeRunning, tapeRunningCents, TAPE_FIT_ERROR, updateTape,
   type Session, type Tape, type TapeEntry
 } from './session'
 import { HISTORY_LIMIT, type HistoryStacks } from './tape-history'
@@ -277,7 +277,7 @@ export function sameEntrySet(a: TapeEntry[], b: TapeEntry[]): boolean {
     a.every((entry, i) => entry === b[i] || (entry.value === b[i].value && entry.op === b[i].op)))
 }
 
-export type TapePasteOutcome = 'appended' | 'stale' | 'locked' | 'keypad' | 'refused'
+export type TapePasteOutcome = 'appended' | 'stale' | 'locked' | 'keypad' | 'refused' | 'too-large'
 
 export interface TapePasteResult {
   outcome: TapePasteOutcome
@@ -287,6 +287,7 @@ export interface TapePasteResult {
 
 export function pasteOutcomeMessage(outcome: TapePasteOutcome): string {
   switch (outcome) {
+    case 'too-large': return TAPE_FIT_ERROR
     case 'locked': return LOCKED
     case 'keypad': return 'Finish or clear the keypad entry first. Nothing was added.'
     case 'refused': return 'The amounts could not be added. Nothing was added.'
@@ -320,7 +321,9 @@ export function commitTapePaste(
   if (!chained.ok || chained.totalCents !== preview.totalCents || chained.beforeCents !== preview.beforeCents) {
     return refuse('stale')
   }
-  const next = updateTape(session, tape.id, { entries: [...tape.entries, ...chained.appended] })
+  const entries = [...tape.entries, ...chained.appended]
+  if (tapeFitError({ ...tape, entries }, session.pages.find(page => page.id === tape.page))) return refuse('too-large')
+  const next = updateTape(session, tape.id, { entries })
   if (next === session) return refuse('refused')
   return {
     outcome: 'appended',

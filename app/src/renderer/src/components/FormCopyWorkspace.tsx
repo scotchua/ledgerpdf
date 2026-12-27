@@ -41,7 +41,7 @@ function shown(value: string | boolean, options?: FormCopyField['options']): str
   return fieldValueText('text', value, options)
 }
 
-export function FormCopyWorkspace({ binderPage = null, onClose }: { binderPage?: BinderPageOriginal | null; onClose: () => void }): React.JSX.Element {
+export function FormCopyWorkspace({ binderPage = null, onClose, onUnsavedChange }: { binderPage?: BinderPageOriginal | null; onClose: () => void; onUnsavedChange?: (unsaved: boolean) => void }): React.JSX.Element {
   const dialog = useRef<HTMLElement>(null)
   const chooser = useRef<HTMLButtonElement>(null)
   const editor = useRef<HTMLInputElement | HTMLSelectElement>(null)
@@ -131,7 +131,7 @@ export function FormCopyWorkspace({ binderPage = null, onClose }: { binderPage?:
     (overridePending && !(selected.name! in overrides) ? 1 : 0)
   const lost = saved || !changeCount ? null
     : `${changeCount} ${changeCount === 1 ? 'change is' : 'changes are'} not saved in a copy yet.`
-  const discard = useDiscardGuard(saving, !!lost)
+  const discard = useDiscardGuard(saving, !!lost, onUnsavedChange)
 
   const close = (): void => {
     if (saveInFlight.current) return
@@ -497,6 +497,10 @@ export function FormCopyWorkspace({ binderPage = null, onClose }: { binderPage?:
 
   const save = async (): Promise<void> => {
     if (!source || !preview || working || saveInFlight.current) return
+    if (overridePending) {
+      setError('Queue the override before saving.')
+      return
+    }
     saveInFlight.current = true
     const snapshot = planFor(queue)
     if (!snapshot) { saveInFlight.current = false; return }

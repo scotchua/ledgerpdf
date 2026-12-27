@@ -404,6 +404,55 @@ async function main() {
     rmSync(moved, { recursive: true, force: true })
   }
 
+  check('CX52-4: native close and quit protect workspace edits in a saved binder')
+  {
+    const src = readFileSync(indexTsPath, 'utf8')
+    const start = src.indexOf('  let closePromptOpen = false')
+    const end = src.indexOf("  win.on('closed'", start)
+    const dirtyStart = src.indexOf("  ipcMain.on('session:setDirty'")
+    const dirtyEnd = src.indexOf("  ipcMain.handle('shell:reveal'", dirtyStart)
+    const { code } = esbuild.transformSync(src.slice(dirtyStart, dirtyEnd) + src.slice(start, end), { loader: 'ts' })
+    for (const quitting of [false, true]) {
+      let dialogs = 0
+      let choice = 0
+      let prevented = false
+      let finished = false
+      const listeners = {}
+      const win = {
+        on: (event, fn) => { listeners[event] = fn },
+        close() {
+          prevented = false
+          listeners.close({ preventDefault() { prevented = true } })
+          finished = !prevented
+        }
+      }
+      const app = {
+        on: (event, fn) => { listeners[event] = fn },
+        quit() { listeners['before-quit'](); win.close() }
+      }
+      const ipcMain = { on: (event, fn) => { listeners[event] = fn } }
+      new Function('app', 'win', 'dialog', 'liveApprovals', 'ipcMain', `
+        let liveWindowReady = true, liveWindowBlock, allowWindowClose = false
+        let rendererDirty = false, rendererWorkspaceDirty = false
+        const windowContentsId = 1, assertTrustedIpc = () => {}
+        const isDev = false, packageUiSmoke = false, rejectLiveRequests = () => {}
+        ${code}
+      `)(app, win, { showMessageBox: async () => { dialogs++; return { response: choice } } }, { close() {} }, ipcMain)
+      listeners['session:setDirty']({}, false, true)
+      const attempt = () => quitting ? app.quit() : win.close()
+      attempt()
+      assert.equal(prevented, true)
+      await Promise.resolve()
+      assert.equal(dialogs, 1)
+      assert.equal(finished, false)
+      choice = 1
+      attempt()
+      await Promise.resolve()
+      assert.equal(dialogs, 2)
+      assert.equal(finished, true)
+    }
+  }
+
   check('static guard: index.ts uses the exported handler and print.ts holds no quit hook')
   {
     const strip = (text) => text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')

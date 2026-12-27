@@ -139,3 +139,50 @@ def test_formatted_figures_still_align_and_mark_data_rows(figure):
     assert sheets._numeric_columns(rows, 2) == [False, True]
     if figure != "-":
         assert sheets._header_row([["Company", ""], ["Line", figure], ["Item", "Amount"]]) == 2
+
+
+def test_parentheses_around_a_suffix_do_not_mark_the_amount_negative(tmp_path):
+    path = _workbook(tmp_path / "estimates.xlsx", [
+        (-5, '0" (est.)";[Red]0" (est.)"'),
+        (-5, '0" (est.)";[Red](0)" (est.)"'),
+        (-5, '0" (est.)";[Red]"(est.) "0'),
+    ])
+    assert _column(path) == ["-5 (est.)", "(5) (est.)", "-(est.) 5"]
+
+
+@pytest.mark.parametrize("fmt,expected", [
+    ("[$USD] #,##0.00;-[$USD] #,##0.00", "-USD 5.00"),
+    ("[$CHF ]#,##0.00;[Red]-[$CHF ]#,##0.00", "-CHF 5.00"),
+    ("[$R$-416] #,##0.00;-[$R$-416] #,##0.00", "-R$ 5.00"),
+    ('"US"$#,##0;-"US"$#,##0', "-US$5"),
+])
+def test_negative_currency_format_keeps_one_sign(tmp_path, fmt, expected):
+    path = _workbook(tmp_path / "currency.xlsx", [(-5, fmt)])
+    assert _column(path) == [expected]
+
+
+def test_hyphen_in_a_literal_word_does_not_mark_the_amount_negative(tmp_path):
+    path = _workbook(tmp_path / "literal.xlsx", [
+        (-5, '0" co-op";0" co-op"'),
+        (-5, '0" co"-"op";0" co"-"op"'),
+    ])
+    assert _column(path) == ["-5 co-op", "-5 co-op"]
+
+
+@pytest.mark.parametrize("value,fmt,expected", [
+    (-5, '0;"(-) "0', "(-) 5"),
+    (-5, '0;"(-)" 0', "(-) 5"),
+    # A label in parentheses or with a hyphen is not a sign, and neither is color.
+    (-5, '0;"(est.) "0', "-(est.) 5"),
+    (-5, '0;"(pre-tax) "0', "-(pre-tax) 5"),
+    (-5, '0;"co-op "0', "-co-op 5"),
+    (-5, "0;[Red]0", "-5"),
+    # Ordinary controls.
+    (5, '0;"(-) "0', "5"),
+    (-5, "0;-0", "-5"),
+    (-5, "0;(0)", "(5)"),
+    (-5, "0", "-5"),
+])
+def test_a_parenthesized_sign_marks_the_negative_once(tmp_path, value, fmt, expected):
+    path = _workbook(tmp_path / "sign.xlsx", [(value, fmt)])
+    assert _column(path) == [expected]

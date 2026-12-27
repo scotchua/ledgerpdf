@@ -15,7 +15,7 @@ from pikepdf import Array, Dictionary, Name
 from PIL import Image, ImageChops, ImageFilter
 import pypdfium2 as pdfium
 
-from ..form_calc import shown_field_text
+from ..form_calc import AppearanceReadBudget, shown_field_text
 from ..geometry import PageGeom
 from ..pdf_snapshot import read_pdf_snapshot
 from .descriptors import RevisionInputError, _page_geometry
@@ -69,17 +69,22 @@ def _page_annotations_summary(page_obj: Any) -> list[dict[str, str]]:
     return out
 
 
-def _page_form_values(page_obj: Any) -> dict[str, str]:
+def _page_form_values(page_obj: Any, budget: AppearanceReadBudget | None = None) -> dict[str, str]:
     vals: dict[str, str] = {}
+    if budget is None:
+        budget = AppearanceReadBudget()
     annots = page_obj.get("/Annots")
     if not isinstance(annots, Array):
         return vals
     for a in annots:
         if isinstance(a, Dictionary) and a.get("/Subtype") == Name("/Widget"):
-            t = str(a.get("/T", "")) or str(a.get("/Parent", {}).get("/T", "") if isinstance(a.get("/Parent"), Dictionary) else "")
+            parent = a.get("/Parent")
+            if not isinstance(parent, Dictionary):
+                parent = {}
+            t = str(a.get("/T", "")) or str(parent.get("/T", ""))
             if t:
-                v = a.get("/V", "")
-                vals[t] = shown_field_text(a, v) if v is not None else ""
+                v = a.get("/V", parent.get("/V", ""))
+                vals[t] = shown_field_text(a, v, budget) if v is not None else ""
     return vals
 
 
@@ -208,6 +213,8 @@ def compare_aligned_pair(
     suppress_scan_noise: bool = True,
     suppress_background: bool = True,
     max_side: int = _MAX_DIFF_SIDE,
+    before_appearance_budget: AppearanceReadBudget | None = None,
+    after_appearance_budget: AppearanceReadBudget | None = None,
 ) -> dict[str, Any]:
     """Compute semantic, structural, raw visual, and filtered visual diffs for an aligned pair."""
     try:
@@ -227,8 +234,8 @@ def compare_aligned_pair(
         a_geo = _page_geometry(ap)
         b_annots = _page_annotations_summary(bp)
         a_annots = _page_annotations_summary(ap)
-        b_forms = _page_form_values(bp)
-        a_forms = _page_form_values(ap)
+        b_forms = _page_form_values(bp, before_appearance_budget)
+        a_forms = _page_form_values(ap, after_appearance_budget)
         b_vec = _vector_and_image_counts(bp)
         a_vec = _vector_and_image_counts(ap)
 

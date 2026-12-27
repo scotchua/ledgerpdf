@@ -102,7 +102,8 @@ function mountInteractive(Component, initialProps) {
       if (i >= hookStates.length) hookStates[i] = { current: init }
       return hookStates[i]
     },
-    useEffect: () => {}
+    useEffect: () => {},
+    useLayoutEffect: () => {}
   }
 
   function render() {
