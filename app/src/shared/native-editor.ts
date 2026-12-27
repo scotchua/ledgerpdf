@@ -305,6 +305,8 @@ export interface NativeEditorPreviewResult {
   sha256: string
   pageIndex: number
   previewId: string
+  /** SHA-256 of the edited bytes the engine produced for this preview, before provenance is added. */
+  editedSha256: string
   tagged: boolean
   results: Array<Record<string, unknown>>
   evidenceImpact: NativeEditorEvidenceImpact
@@ -354,9 +356,11 @@ export function nativeEditorFontQuestion(
 
 export function nativeEditorFontQuestionText({ parts, candidates }: NativeEditorFontQuestion): string {
   const reasons = parts.map(({ fontName, characters, wholeText }) => {
-    if (wholeText) return `LedgerPDF can't add to ${fontName}, the font this text uses, so all of that text would change font.`
     const shown = characters.map((ch) => `“${ch}”`).join(', ')
-    return `LedgerPDF can't add ${shown} in ${fontName}, the font this text uses.`
+    const reason = shown
+      ? `LedgerPDF can't add ${shown} in ${fontName}, the font this text uses.`
+      : `LedgerPDF can't edit text in ${fontName}.`
+    return wholeText ? `${reason} If you continue, all of that text would change font.` : reason
   })
   return `${reasons.join(' ')} Use ${candidates.join(' or ')} there instead? It may look slightly different.`
 }
@@ -365,6 +369,8 @@ export interface NativeEditorApplyResult {
   sha256: string
   output: string
   outputName: string
+  /** SHA-256 of the edited bytes before provenance. Distinct from outputSha256, the saved file's digest. */
+  editedSha256: string
   outputSha256: string
   continueId: string
   pageIndex: number

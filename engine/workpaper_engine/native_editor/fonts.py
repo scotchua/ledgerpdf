@@ -13,7 +13,7 @@ from pathlib import Path
 import re
 import struct
 import sys
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 import unicodedata
 import zlib
 
@@ -29,6 +29,9 @@ MAX_FONT_BYTES = 8_000_000
 MAX_REFERENCE_FONT_BYTES = 64_000_000
 # Charstring work allowed for one CFF font inside a PDF, about half a second.
 MAX_EMBEDDED_CFF_STEPS = 1_500_000
+# Allow many pages of glyphs from a large installed face, with a fixed cost per cached face.
+MAX_REFERENCE_CFF_STEPS = 12_000_000
+MAX_REFERENCE_CFF_CACHE_BYTES = 64_000_000
 # Glyph bytes and points looked at to tell which characters a PDF's TrueType font draws.
 MAX_INK_CHECK_WORK = 2_000_000
 MAX_REFERENCE_FILES = 3_000
@@ -699,7 +702,7 @@ class OpenTypeCffFace(TrueTypeFace):
         super().__init__(content, max_bytes)
         if self.upem != 1000:
             raise ValueError("Unsupported CFF scaling")
-        self.cff = CffFont(self.table_bytes(b"CFF ") or b"")
+        self.cff = CffFont(self.table_bytes(b"CFF ") or b"", MAX_REFERENCE_CFF_STEPS, MAX_REFERENCE_CFF_CACHE_BYTES)
         if not self.cff.standard_scaling:
             raise ValueError("Unsupported CFF scaling")
 
@@ -984,8 +987,17 @@ def build_cff_subset(
             )
         # One CID per character, even when two characters share a glyph, so extraction stays exact.
         gids = [0, *(ucmap[ord(ch)] for ch in chars)]
+        widths = {}
+        expanded_bytes = 0
+        for cid, gid in enumerate(gids):
+            glyph = face.cff.glyph(gid)
+            expanded_bytes += len(glyph.charstring)
+            if expanded_bytes > MAX_FONT_BYTES:
+                raise ValueError("Expanded CFF subset is too large")
+            widths[cid] = glyph.width
         data = build_cid_subset(face.cff, gids, font_name)
-        widths = {cid: float(face.cff.glyph(gid).width) for cid, gid in enumerate(gids)}
+        if len(data) > MAX_FONT_BYTES:
+            raise ValueError("Expanded CFF subset is too large")
     except (ValueError, OverflowError, struct.error) as exc:
         raise NativeEditRefusal("FONT_CORRUPT_SUBSET", f"The font could not be extended: {exc}") from exc
     return data, {ch: cid for cid, ch in enumerate(chars, start=1)}, widths
@@ -1399,6 +1411,62 @@ def _embedded_face(data: bytes) -> TrueTypeFace:
     return TrueTypeFace(data)
 
 
+class _TrueTypeInk:
+    """A bounded, reusable check of drawable outlines in one TrueType face."""
+
+    def __init__(self, face: TrueTypeFace) -> None:
+        self.face = face
+        self._ink: dict[tuple[int, int], bool] = {}
+        self._ink_work = 0
+        self._spaces: set[int | None] | None = None
+
+    def has_ink(
+        self, gid: int, depth: int = 0, *, find_spaces: Callable[[], set[int | None]] | None = None
+    ) -> bool:
+        """Each glyph is looked at once per level, however often others are built from it."""
+        known = self._ink.get((gid, depth))
+        if known is None:
+            data = self.face.glyph_bytes(gid)
+            self._ink_work += len(data)
+            contours = struct.unpack_from(">h", data)[0] if data else 0
+            if contours > 0:
+                # A few bytes can stand for many points.
+                self._ink_work += struct.unpack_from(">H", data, 8 + 2 * contours)[0]
+            if not data or depth > 5 or self._ink_work > MAX_INK_CHECK_WORK:
+                known = False
+            elif self.face.is_composite(gid):
+                known = self._composite_ink(gid, depth, find_spaces)
+            else:
+                ends, _on_curve, xs, ys = _simple_outline(data)
+                points = list(zip(xs, ys))
+                starts = [0, *(end + 1 for end in ends)]
+                # The renderer drops a glyph whose contours are out of order.
+                known = all(a < b for a, b in zip(ends, ends[1:])) and any(
+                    encloses_area(points[a:b]) for a, b in zip(starts, starts[1:])
+                )
+            self._ink[gid, depth] = known
+        return known
+
+    def _composite_ink(self, gid: int, depth: int, find_spaces: Callable[[], set[int | None]] | None) -> bool:
+        inked = False
+        flags = 0
+        for part, record in self.face.composite_records(gid):
+            flags = struct.unpack_from(">H", record)[0]
+            scale = [v[0] for v in struct.iter_unpack(">h", record[6 if flags & _ARG_1_AND_2_ARE_WORDS else 4 :])]
+            if len(scale) == 4:
+                scale = [scale[0] * scale[3] - scale[1] * scale[2]]
+            if all(scale) and self.has_ink(part, depth + 1, find_spaces=find_spaces):
+                inked = True
+            elif self.face.glyph_bytes(part) or part not in self._blank_spaces(find_spaces):
+                return False
+        return inked and not flags & _MORE_COMPONENTS
+
+    def _blank_spaces(self, find_spaces: Callable[[], set[int | None]] | None) -> set[int | None]:
+        if self._spaces is None:
+            self._spaces = find_spaces() if find_spaces else {self.face.unicode_cmap().get(32)}
+        return self._spaces
+
+
 class _EmbeddedProgram:
     """The font program inside the PDF, with the rules that lead from a character code to its glyph."""
 
@@ -1406,15 +1474,14 @@ class _EmbeddedProgram:
         self.info = info
         self.face: TrueTypeFace | None = None
         self.cff: CffFont | None = None
+        self.license_status = "unknown"
         self._cid_to_gid: dict[int, int] | None = None
         self._cmaps: tuple[dict[int, int], dict[int, int], dict[int, int]] = ({}, {}, {})
         self._chars: dict[int, str] = {}
         self._mapped = True
         self._names: dict[int, str] = {}
         self._builtin: dict[int, int] = {}
-        self._ink: dict[tuple[int, int], bool] = {}
-        self._ink_work = 0
-        self._spaces: set[int | None] | None = None
+        self._truetype_ink: _TrueTypeInk | None = None
         target = font_dict
         if info.is_cid:
             descs = font_dict.get(Name("/DescendantFonts"))
@@ -1435,6 +1502,8 @@ class _EmbeddedProgram:
         cff_stream = desc.get(Name("/FontFile3"))
         if isinstance(tt_stream, Stream):
             self.face = _embedded_face(_font_program_bytes(tt_stream))
+            self._truetype_ink = _TrueTypeInk(self.face)
+            self.license_status = self.face.license_status
             c2g = target.get(Name("/CIDToGIDMap"))
             if info.is_cid and isinstance(c2g, Stream):
                 raw = c2g.read_bytes()
@@ -1448,6 +1517,8 @@ class _EmbeddedProgram:
             if data[:4] == b"OTTO":
                 fh = BytesIO(data)
                 _version, tables = _sfnt_directory(fh, 0)
+                if b"OS/2" in tables:
+                    self.license_status = TrueTypeFace.license_from_os2(_read_at(fh, *tables[b"OS/2"]))[0]
                 data = _read_at(fh, *tables[b"CFF "])
             cff = CffFont(data, MAX_EMBEDDED_CFF_STEPS)
             if not info.is_cid and cff.is_cid:
@@ -1533,10 +1604,28 @@ class _EmbeddedProgram:
         gid, sure = self._lookup(code, ch)
         return gid if sure else None
 
-    def coded_glyphs(self) -> list[tuple[int, int]]:
-        """[(glyph, code point)] for every code the PDF gives a character and the font draws."""
-        found = ((self.gid(code, ch), ch) for code, ch in self.info.unicode_map.items() if len(ch) == 1)
-        return [(gid, ord(ch)) for gid, ch in found if gid and ch != "\ufffd"]
+    def coded_glyphs(self) -> list[tuple[int, int, int]]:
+        """[(PDF code, glyph, code point)] for every mapped glyph the PDF can draw."""
+        codes = set(self.info.unicode_map)
+        if self.cff is not None:
+            if self.info.is_cid:
+                encoded = self.cff.charset if self.cff.is_cid else range(self.cff.num_glyphs)
+            else:
+                encoded = self._names.keys() | self._builtin.keys()
+            codes.update(encoded)
+        found = []
+        for code in codes:
+            text = self.info.unicode_map.get(code, "\ufffd")
+            ch = _LIGATURES.get(text, text)
+            if len(ch) != 1:
+                raise ValueError(f"Cannot match the glyph for PDF code {code}")
+            gid, sure = self._lookup(code, ch)
+            if gid is None:
+                continue
+            if not sure or ch == "\ufffd":
+                raise ValueError(f"Cannot match the glyph for PDF code {code}")
+            found.append((code, gid, ord(ch)))
+        return found
 
     def has_ink(self, gid: int) -> bool:
         if self.cff is not None:
@@ -1546,56 +1635,14 @@ class _EmbeddedProgram:
                 # It can't be compared or copied, but it is drawn when both of its parts are.
                 gids = [self.cff.gid_for_standard_code(code) for code in accented.parts]
                 return all(part and self.cff.glyph(part).has_area for part in gids)
-        return self._truetype_ink(gid, 0)
-
-    def _truetype_ink(self, gid: int, depth: int) -> bool:
-        """Each glyph is looked at once per level, however often others are built from it."""
-        known = self._ink.get((gid, depth))
-        if known is None:
-            assert self.face is not None
-            data = self.face.glyph_bytes(gid)
-            self._ink_work += len(data)
-            contours = struct.unpack_from(">h", data)[0] if data else 0
-            if contours > 0:
-                # A few bytes can stand for many points.
-                self._ink_work += struct.unpack_from(">H", data, 8 + 2 * contours)[0]
-            if not data or depth > 5 or self._ink_work > MAX_INK_CHECK_WORK:
-                known = False
-            elif self.face.is_composite(gid):
-                known = self._composite_ink(gid, depth)
-            else:
-                ends, _on_curve, xs, ys = _simple_outline(data)
-                points = list(zip(xs, ys))
-                starts = [0, *(end + 1 for end in ends)]
-                # The renderer drops a glyph whose contours are out of order.
-                known = all(a < b for a, b in zip(ends, ends[1:])) and any(
-                    encloses_area(points[a:b]) for a, b in zip(starts, starts[1:])
-                )
-            self._ink[gid, depth] = known
-        return known
-
-    def _composite_ink(self, gid: int, depth: int) -> bool:
-        assert self.face is not None
-        inked = False
-        flags = 0
-        for part, record in self.face.composite_records(gid):
-            flags = struct.unpack_from(">H", record)[0]
-            scale = [v[0] for v in struct.iter_unpack(">h", record[6 if flags & _ARG_1_AND_2_ARE_WORDS else 4 :])]
-            if len(scale) == 4:
-                scale = [scale[0] * scale[3] - scale[1] * scale[2]]
-            if all(scale) and self._truetype_ink(part, depth + 1):
-                inked = True
-            elif self.face.glyph_bytes(part) or part not in self._space_glyphs():
-                return False
-        return inked and not flags & _MORE_COMPONENTS
+        return self._truetype_ink is not None and self._truetype_ink.has_ink(gid, find_spaces=self._space_glyphs)
 
     def _space_glyphs(self) -> set[int | None]:
         """Some fonts build a character from a drawn part and their blank space."""
-        if self._spaces is None:
-            assert self.face is not None
-            self._spaces = {table.get(32) for table in self.face.viewer_cmaps()[:2]}
-            self._spaces |= {self.gid(code, ch) for code, ch in self.info.unicode_map.items() if ch == " "}
-        return self._spaces
+        assert self.face is not None
+        return {table.get(32) for table in self.face.viewer_cmaps()[:2]} | {
+            self.gid(code, ch) for code, ch in self.info.unicode_map.items() if ch == " "
+        }
 
     def draws(self, code: int, ch: str) -> bool:
         """True only when the font is known to draw this character for this code."""
@@ -1694,14 +1741,60 @@ def _reference_pairs(pairs: list[tuple[int, int]], ref_ucmap: dict[int, int]) ->
     return known
 
 
-def _verify_cff_subset(program: _EmbeddedProgram, ref_face: OpenTypeCffFace) -> tuple[bool, str]:
+def _unused_simple_aliases(pdf: pikepdf.Pdf, font: Dictionary, candidates: set[int]) -> bool:
+    """Prove padded width slots unused. Count text in every font on pages sharing this one."""
+    if font.objgen == (0, 0) or len(pdf.pages) > 512:
+        return False
+    seen = False
+    try:
+        for page in pdf.pages:
+            if not any(f.objgen == font.objgen for _, f in _read_page_fonts(page.obj).values()):
+                continue
+            seen = True
+            for args, op in pikepdf.parse_content_stream(page):
+                name = str(op)
+                if name == "Do":  # A nested form may use inherited resources.
+                    return False
+                if name not in ("Tj", "TJ", "'", '"'):
+                    continue
+                items = args[0] if name == "TJ" else [args[-1]]
+                for item in items:
+                    if isinstance(item, String) and not candidates.isdisjoint(bytes(item)):
+                        return False
+    except (pikepdf.PdfError, ValueError, TypeError, IndexError, AttributeError):
+        return False
+    return seen
+
+
+def _verify_cff_subset(
+    program: _EmbeddedProgram, ref_face: OpenTypeCffFace, pdf: pikepdf.Pdf | None, font: Dictionary
+) -> tuple[bool, str]:
     """Every mapped glyph must have the reference glyph's advance and drawn outline."""
     assert program.cff is not None
     if not program.cff.standard_scaling:
         return False, "Unsupported CFF scaling"
     checked = inked = 0
     try:
-        for gid, ref_gid, cp in _reference_pairs(program.coded_glyphs(), ref_face.unicode_cmap()):
+        coded = program.coded_glyphs()
+        padded: set[int] = set()
+        for code, gid, _cp in coded:
+            # Simple font width arrays cover FirstChar through LastChar. Encoding aliases outside
+            # this range do not have their own entry. CID fonts can use DW for any mapped code.
+            if not program.info.is_cid and program.info.widths and code not in program.info.widths:
+                continue
+            pdf_width = program.info.widths.get(code, program.info.missing_width)
+            # PDF writers can round to whole units in 1000-unit text space.
+            if abs(pdf_width - program.cff.glyph(gid).width) > 0.5:
+                if not program.info.is_cid and pdf_width == 0 and any(
+                    other != code and other_gid == gid and program.info.widths.get(other, 0) > 0
+                    for other, other_gid, _ in coded
+                ):
+                    padded.add(code)
+                    continue
+                return False, f"PDF advance mismatch for code {code}"
+        if padded and (pdf is None or not _unused_simple_aliases(pdf, font, padded)):
+            return False, "Cannot verify zero-width PDF aliases"
+        for gid, ref_gid, cp in _reference_pairs([(gid, cp) for _code, gid, cp in coded], ref_face.unicode_cmap()):
             glyph = program.cff.glyph(gid)
             if not same_glyph(glyph, ref_face.cff.glyph(ref_gid)):
                 return False, f"Outline/advance mismatch for U+{cp:04X}"
@@ -1718,6 +1811,7 @@ def verify_subset_against_reference(
     font_dict: Dictionary,
     font_info: FontInfo,
     ref_face: TrueTypeFace,
+    *, pdf: pikepdf.Pdf | None = None,
 ) -> tuple[bool, str]:
     """Prove whether the subset in font_dict genuinely derives from ref_face.
 
@@ -1725,8 +1819,8 @@ def verify_subset_against_reference(
       1. Reference font license permits subsetting/embedding.
       2. Normalized PostScript/family name matches (ignoring 6-letter subset tag).
       3. unitsPerEm matches identically.
-      4. Every non-empty glyph in the embedded subset matches ref_face's hmtx advance
-         and its drawn outline. A CFF subset is compared by running both charstrings.
+      4. Every mapped glyph matches the reference advance. For visible TrueType glyphs, the
+         side bearing and outline must also match. A CFF subset is compared by running both charstrings.
     """
     if not _is_embeddable(ref_face):
         return False, f"Reference license is {ref_face.license_status}"
@@ -1738,7 +1832,9 @@ def verify_subset_against_reference(
         program = _open_embedded(font_dict, font_info)
         if program is None or program.cff is None:
             return False, "No readable CFF program"
-        return _verify_cff_subset(program, ref_face)
+        if program.license_status in _UNEMBEDDABLE_LICENSES:
+            return False, f"Embedded license is {program.license_status}"
+        return _verify_cff_subset(program, ref_face, pdf, font_dict)
 
     target_dict = font_dict
     if font_info.is_cid:
@@ -1765,15 +1861,16 @@ def verify_subset_against_reference(
     def _glyph_matches(sub_gid: int, ref_gid: int, depth: int = 0) -> tuple[bool, bool]:
         if depth > MAX_COMPOSITE_DEPTH:
             return False, False
-        s_adv, _ = sub_face.advance_and_lsb(sub_gid)
-        r_adv, _ = ref_face.advance_and_lsb(ref_gid)
+        s_adv, s_lsb = sub_face.advance_and_lsb(sub_gid)
+        r_adv, r_lsb = ref_face.advance_and_lsb(ref_gid)
         if s_adv != r_adv:
             return False, False
         s_bytes = sub_face.glyph_bytes(sub_gid)
         r_bytes = ref_face.glyph_bytes(ref_gid)
         if not s_bytes and not r_bytes:
             return True, False
-        if not s_bytes or not r_bytes:
+        # The bearing positions the ink even when the glyph outline and advance agree.
+        if not s_bytes or not r_bytes or s_lsb != r_lsb:
             return False, False
         if not sub_face.is_composite(sub_gid) and not ref_face.is_composite(ref_gid):
             # Ignore trailing zero-padding differences, and hinting a PDF writer removed
@@ -1804,7 +1901,7 @@ def verify_subset_against_reference(
         for sgid, rgid, cp in known:
             ok_g, has_out = _glyph_matches(sgid, rgid)
             if not ok_g:
-                return False, f"Outline/advance mismatch for U+{cp:04X}"
+                return False, f"Outline/metrics mismatch for U+{cp:04X}"
             checked += 1
             inked += has_out
         if not inked:
@@ -1817,7 +1914,7 @@ def verify_subset_against_reference(
         sub_ucmap = sub_face.unicode_cmap()
         listed = [(gid, cp) for cp, gid in sub_ucmap.items() if gid]
         program = _open_embedded(font_dict, font_info)
-        used = program.coded_glyphs() if program is not None else []
+        used = [(gid, cp) for _code, gid, cp in program.coded_glyphs()] if program is not None else []
         result = _check(listed) if listed else (False, "Subset has neither sfnt cmap nor CID mapping")
         if result[0]:
             # The font's own table can leave out glyphs the page uses, so those must match as well.
@@ -2062,12 +2159,16 @@ def inspect_font_capabilities(pdf: pikepdf.Pdf, page_index: int) -> list[dict[st
                     cff_info = inspect_cff_bytes(_font_program_bytes(ff3), ff3_sub)
                     cff_details = cff_info.to_dict()
                     info.notes.append(f"CFF/OpenType ({cff_info.num_glyphs} glyphs)")
+                    if cff_info.format_kind == "opentype-cff":
+                        program = _parse_embedded(fobj, info)
+                        if program is not None:
+                            info.license_status = program.license_status
                 except Exception as exc:
                     info.notes.append(f"CFF inspect note: {exc}")
 
         if info.embedded_format in ("truetype", *_CFF_FORMATS) and info.license_status not in _UNEMBEDDABLE_LICENSES:
             for ref_path, rface in _matching_references(info):
-                ok, reason = verify_subset_against_reference(fobj, info, rface)
+                ok, reason = verify_subset_against_reference(fobj, info, rface, pdf=pdf)
                 if ok:
                     info.reference_match = str(ref_path)
                     info.capability = "verified-subset-extension"
@@ -2099,6 +2200,7 @@ def resolve_font_plan(
     *,
     preserve_chars: str = "",
     approved_substitution: str | None = None,
+    require_substitution: bool = False,
 ) -> tuple[FontResolutionPlan, str | None]:
     """Resolve how required_text can be encoded on page_obj.
 
@@ -2120,6 +2222,7 @@ def resolve_font_plan(
     existing_char_to_code: dict[str, int] = {}
     program = _parse_embedded(font_dict, info)
     sub_face = program.face if program is not None else None
+    license_status = program.license_status if program is not None else None
     if program is not None and not program.readable:
         program = None
     # Nothing on the page can prove what an unreadable font holds, so every character counts as missing.
@@ -2171,20 +2274,26 @@ def resolve_font_plan(
             "substitutionScope": "all",
         }
 
+    if require_substitution and not approved_substitution:
+        raise NativeEditRefusal(
+            "FONT_GLYPH_UNAVAILABLE",
+            f"New text in the earlier substitute '{info.base_font}' needs font approval.",
+            {"fontBase": info.base_font, **_whole_text_substitution(), "substitutionScope": "missing"},
+        )
+
     # The bundled substitute's own license allows embedding, whatever its embedding flag says.
-    license_status = (
-        None if sub_face is None or _is_bundled_copy(font_dict, info, sub_face) else sub_face.license_status
-    )
+    if sub_face is not None and _is_bundled_copy(font_dict, info, sub_face):
+        license_status = None
     locked = license_status in ("restricted", "preview-print")
     if locked and not approved_substitution:
         raise NativeEditRefusal(
-            _license_error_code(sub_face.license_status),
-            f"Font '{info.base_font}' has license status '{sub_face.license_status}' and cannot be edited without approved substitution.",
-            {"fontBase": info.base_font, "licenseStatus": sub_face.license_status, "missingChars": missing, **_whole_text_substitution()},
+            _license_error_code(license_status),
+            f"Font '{info.base_font}' has license status '{license_status}' and cannot be edited without approved substitution.",
+            {"fontBase": info.base_font, "licenseStatus": license_status, "missingChars": missing, **_whole_text_substitution()},
         )
 
     # Tier 1: Exact preservation in existing font
-    if not missing and info.capability != "inspect-only" and uniform_encoding and not locked:
+    if not missing and info.capability != "inspect-only" and uniform_encoding and not locked and not require_substitution:
         return (
             FontResolutionPlan(
                 tier="exact-preservation",
@@ -2268,9 +2377,9 @@ def resolve_font_plan(
     if license_status in _UNEMBEDDABLE_LICENSES:
         if not approved_substitution:
             raise NativeEditRefusal(
-                _license_error_code(sub_face.license_status),
-                f"Font '{info.base_font}' has license status '{sub_face.license_status}' and cannot be extended.",
-                {"fontBase": info.base_font, "licenseStatus": sub_face.license_status, "missingChars": missing,
+                _license_error_code(license_status),
+                f"Font '{info.base_font}' has license status '{license_status}' and cannot be extended.",
+                {"fontBase": info.base_font, "licenseStatus": license_status, "missingChars": missing,
                  **_whole_text_substitution()},
             )
 
@@ -2281,20 +2390,22 @@ def resolve_font_plan(
     nfc_differs = unicodedata.normalize("NFC", required_text) != required_text
 
     # Tier 2: Verified subset extension from the same installed font
-    if info.embedded_format in ("truetype", *_CFF_FORMATS) and license_status not in _UNEMBEDDABLE_LICENSES:
+    if not require_substitution and info.embedded_format in ("truetype", *_CFF_FORMATS) and license_status not in _UNEMBEDDABLE_LICENSES:
         for ref_path, rface in _matching_references(info):
-            ok, reason = verify_subset_against_reference(font_dict, info, rface)
+            ok, reason = verify_subset_against_reference(font_dict, info, rface, pdf=pdf)
             if not ok:
                 continue
-            # Check if reference has all missing glyphs
-            still_missing = [ch for ch in sorted(needed) if not _can_supply(rface, ch)]
+            # The rebuilt subset draws every required character, including ones already in the PDF.
+            ink = None if isinstance(rface, OpenTypeCffFace) else _TrueTypeInk(rface)
+            cmap = rface.unicode_cmap()
+            still_missing = [ch for ch in sorted(needed) if not _can_supply(rface, cmap, ink, ch)]
             if still_missing:
                 verified_gaps.append(
                     {
                         "name": rface.ps_name or rface.family_name or Path(ref_path).stem,
                         "path": str(ref_path),
                         "unsupported": still_missing,
-                        "nfcHelps": bool(nfc_differs and all(_can_supply(rface, ch) for ch in nfc_needed)),
+                        "nfcHelps": bool(nfc_differs and all(_can_supply(rface, cmap, ink, ch) for ch in sorted(nfc_needed))),
                     }
                 )
                 continue
@@ -2333,7 +2444,8 @@ def resolve_font_plan(
         font_table = _ensure_own_font_table(page_obj)
         new_res = _next_font_resource_name(font_table, "FSUB")
         # A substitute's own substitute still stands in for the first font.
-        type0[Name(SUBSTITUTE_FOR_KEY)] = font_dict.get(Name(SUBSTITUTE_FOR_KEY)) or String(req_key)
+        if not require_substitution:
+            type0[Name(SUBSTITUTE_FOR_KEY)] = font_dict.get(Name(SUBSTITUTE_FOR_KEY)) or String(req_key)
         font_table[Name("/" + new_res)] = type0
         return (
             FontResolutionPlan(
@@ -2430,17 +2542,19 @@ def resolve_font_plan(
     )
 
 
-def _can_supply(face: TrueTypeFace, ch: str) -> bool:
-    """True when the installed font has this character and its glyph can be copied."""
-    gid = face.unicode_cmap().get(ord(ch)) if len(ch) == 1 else None
+def _can_supply(face: TrueTypeFace, cmap: dict[int, int], ink: _TrueTypeInk | None, ch: str) -> bool:
+    """Whether the reference can supply a drawable glyph, allowing blank whitespace."""
+    gid = cmap.get(ord(ch)) if len(ch) == 1 else None
     if not gid:
         return False
-    if isinstance(face, OpenTypeCffFace):
-        try:
-            face.cff.glyph(gid)
-        except ValueError:
-            return False
-    return True
+    try:
+        if isinstance(face, OpenTypeCffFace):
+            glyph = face.cff.glyph(gid)
+            return ch.isspace() or glyph.has_area
+        assert ink is not None
+        return ch.isspace() or ink.has_ink(gid)
+    except (ValueError, IndexError, struct.error):
+        return False
 
 
 def resolve_text_fonts(
@@ -2449,12 +2563,19 @@ def resolve_text_fonts(
     font_resource: str,
     text: str,
     approved_substitution: str | None = None,
+    *,
+    require_substitution: bool = False,
 ) -> tuple[FontResolutionPlan, FontResolutionPlan | None, frozenset[str]]:
     """Return (main plan, substitute plan or None, characters the substitute draws).
 
     The original font, or the same font from this computer, draws everything it can. Without an
     approval for this edit, a character neither has is refused rather than drawn in another font.
     """
+    if require_substitution:
+        plan, _ = resolve_font_plan(
+            pdf, page_obj, font_resource, text, approved_substitution=approved_substitution, require_substitution=True
+        )
+        return plan, None, frozenset()
     try:
         return resolve_font_plan(pdf, page_obj, font_resource, text)[0], None, frozenset()
     except NativeEditRefusal as exc:
@@ -2473,15 +2594,38 @@ def resolve_text_fonts(
     return main, substitute, chars
 
 
-def substitute_origins(page_obj: Dictionary) -> dict[str, str]:
-    """{substitute font resource: page font it stands in for}, for substitutes LedgerPDF added."""
+def substitute_origins(page_obj: Dictionary) -> dict[str, str | None]:
+    """Original resources for LedgerPDF substitutes. Earlier saves lack the original resource name."""
     fonts = _read_page_fonts(page_obj)
     origins = {
         res: str(fdict[Name(SUBSTITUTE_FOR_KEY)])
         for res, (_raw, fdict) in fonts.items()
         if isinstance(fdict.get(Name(SUBSTITUTE_FOR_KEY)), String)
     }
-    return {res: origin for res, origin in origins.items() if origin in fonts and origin not in origins}
+    result: dict[str, str | None] = {
+        res: origin for res, origin in origins.items() if origin in fonts and origin not in origins
+    }
+    for res, (_raw, font) in fonts.items():
+        if res in origins or not re.fullmatch(r"FSUB[1-9][0-9]*", res):
+            continue
+        info = inspect_font_resource(res, font)
+        if not (info.is_subset and info.is_cid and info.encoding_name == "Identity-H" and info.embedded_format == "truetype"):
+            continue
+        name = _norm_font_name(info.family)
+        for family, prefix in (("Liberation Sans", "liberationsans"), ("Bitstream Vera Sans", "bitstreamverasans")):
+            if not name.startswith(prefix):
+                continue
+            try:
+                bundled = get_bundled_font_face(family, bold=info.is_bold, italic=info.is_italic)
+            except NativeEditRefusal:
+                break
+            if verify_subset_against_reference(font, info, bundled)[0]:
+                result[res] = None
+            break
+    for res, origin in origins.items():
+        if origin != res and origin in result and result[origin] is None:
+            result[res] = None
+    return result
 
 
 def _approved_substitutes_supporting(needed: set[str], *, bold: bool, italic: bool) -> list[str]:

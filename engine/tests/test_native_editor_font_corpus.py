@@ -24,6 +24,7 @@ import pytest
 from workpaper_engine.native_editor import cff_fonts, fonts
 from workpaper_engine.native_editor.api import native_edit_apply, native_edit_inspect, native_edit_preview
 from workpaper_engine.native_editor.cff_fonts import _STD_STRINGS, CffFont, build_cid_subset, same_glyph
+from workpaper_engine.native_editor.content_parser import _build_simple_encoding
 from workpaper_engine.native_editor.fonts import OpenTypeCffFace, TrueTypeFace, get_bundled_font_face
 from workpaper_engine.native_editor.models import NativeEditRefusal
 
@@ -95,17 +96,18 @@ def _unicode_cmap(mapping: dict[int, int]) -> bytes:
     return struct.pack(">HHHHI", 0, 1, 3, 1, 12) + struct.pack(">HHH", 4, 6 + len(body), 0) + body
 
 
-def _open_type(cff: bytes, fs_type: int = 0) -> bytes:
+def _open_type(cff: bytes, fs_type: int = 0, cmap: dict[int, int] | None = None) -> bytes:
     """Wrap a bare CFF program as an installable OpenType font."""
     font = CffFont(cff)
     n = font.num_glyphs
     from workpaper_engine.native_editor.content_parser import _glyph_name_to_char
 
-    mapping: dict[int, int] = {}
-    for gid, sid in enumerate(font.charset):
-        ch = _glyph_name_to_char(font._string(sid))
-        if gid and ch and len(ch) == 1:
-            mapping.setdefault(ord(ch), gid)
+    if cmap is None:
+        cmap = {}
+        for gid, sid in enumerate(font.charset):
+            ch = _glyph_name_to_char(font._string(sid))
+            if gid and ch and len(ch) == 1:
+                cmap.setdefault(ord(ch), gid)
     advances = [round(font.glyph(g).width) for g in range(n)]
     os2 = bytearray(96)
     struct.pack_into(">HhHHH", os2, 0, 4, 500, 400, 5, fs_type)
@@ -114,7 +116,7 @@ def _open_type(cff: bytes, fs_type: int = 0) -> bytes:
         {
             b"CFF ": cff,
             b"OS/2": bytes(os2),
-            b"cmap": _unicode_cmap(mapping),
+            b"cmap": _unicode_cmap(cmap),
             b"head": struct.pack(
                 ">IIIIHHQQhhhhHHhhh", 0x10000, 0, 0, 0x5F0F3CF5, 0, 1000, 0, 0, -200, -250, 1200, 950, 0, 8, 2, 0, 0
             ),
@@ -628,25 +630,164 @@ def _composite(*parts: tuple[int, int, bytes]) -> bytes:
     )
 
 
+def _replace_glyf(face: TrueTypeFace, replacements: dict[int, bytes]) -> dict[bytes, bytes]:
+    tables = _tables(face)
+    glyphs = [replacements.get(gid, face.glyph_bytes(gid)) for gid in range(face.num_glyphs)]
+    glyphs = [data + b"\0" * (-len(data) % 4) for data in glyphs]
+    offsets = [0]
+    for data in glyphs:
+        offsets.append(offsets[-1] + len(data))
+    head = bytearray(tables[b"head"])
+    struct.pack_into(">h", head, 50, 1)
+    tables.update({
+        b"glyf": b"".join(glyphs),
+        b"head": bytes(head),
+        b"loca": struct.pack(f">{len(offsets)}I", *offsets),
+    })
+    return tables
+
+
 def _truetype_sample(change: Callable[[dict[str, int]], dict[int, bytes]]) -> bytes:
     """A font with a 7 the page doesn't use yet. change gets {character: glyph}."""
     face = get_bundled_font_face("Liberation Sans")
     subset = TrueTypeFace(fonts.build_truetype_subset(face, {*BEFORE, "7"})[0])
-    tables = _tables(subset)
-    glyphs = [subset.glyph_bytes(gid) for gid in range(subset.num_glyphs)]
-    for gid, data in change({chr(cp): gid for cp, gid in subset.unicode_cmap().items()}).items():
-        glyphs[gid] = data
-    glyphs = [data + b"\0" * (-len(data) % 4) for data in glyphs]
-    head = bytearray(tables[b"head"])
-    struct.pack_into(">h", head, 50, 1)
-    tables |= {
-        b"glyf": b"".join(glyphs), b"head": bytes(head),
-        b"loca": struct.pack(f">{len(glyphs) + 1}I", *(sum(map(len, glyphs[:i])) for i in range(len(glyphs) + 1))),
-    }
+    tables = _replace_glyf(subset, change({chr(cp): gid for cp, gid in subset.unicode_cmap().items()}))
     return _simple_pdf(
         BEFORE, "".join(sorted({*BEFORE, "7"})), name="AAAAAB+ClientSans", codec="cp1252", encoding="WinAnsiEncoding",
         subtype="/TrueType", key="/FontFile2", program=_sfnt(b"\0\1\0\0", tables), width_of=_truetype_width(face),
     )
+
+
+def _synthetic_cff_for_digits(*, blank_seven: bool = False) -> bytes:
+    """Small name-keyed CFF with an explicit width on every glyph, including space and seven."""
+    chars = sorted({*BEFORE, "7"})
+    header = b"\1\0\4\4" + _index([b"CorpusSerif"])
+    strings_and_subrs = _index([]) * 2
+    charset = b"\0" + b"".join(struct.pack(">H", _STD_STRINGS.index(_glyph_name(ch))) for ch in chars)
+    def operands(*values: int) -> bytes:
+        return b"".join(struct.pack(">Bh", 28, value) for value in values)
+
+    charstrings = [operands(600) + b"\x0e"]  # .notdef
+    for ch in chars:
+        program = operands(300 if ch == " " else 650)
+        if ch != " " and not (ch == "7" and blank_seven):
+            # rmoveto and rlineto draw a different solid contour for each character.
+            program += operands(40, 0) + b"\x15" + operands(400, 0, 0, 500 + ord(ch), -400, 0) + b"\x05"
+        charstrings.append(program + b"\x0e")
+
+    def top(charset_offset: int) -> bytes:
+        return _index([struct.pack(">BiBBiB", 29, charset_offset, 15, 29, charset_offset + len(charset), 17)])
+
+    charset_offset = len(header) + len(top(0)) + len(strings_and_subrs)
+    return header + top(charset_offset) + strings_and_subrs + charset + _index(charstrings)
+
+
+def _synthetic_truetype_for_digits(*extra: str) -> TrueTypeFace:
+    original = get_bundled_font_face("Bitstream Vera Sans")
+    tables = _tables(TrueTypeFace(fonts.build_truetype_subset(original, {*BEFORE, "7", *extra})[0]))
+    tables[b"name"] = _name_table("Corpus Sans", "Regular", "CorpusSans")
+    os2 = bytearray(tables[b"OS/2"])
+    struct.pack_into(">H", os2, 8, 0)  # Synthetic face explicitly allows embedding.
+    tables[b"OS/2"] = bytes(os2)
+    return TrueTypeFace(_sfnt(b"\0\1\0\0", tables))
+
+
+@pytest.mark.parametrize("kind", ["truetype", "cff"])
+def test_extension_requires_a_drawn_digit(kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    if kind == "truetype":
+        good = _synthetic_truetype_for_digits("ë")
+        seven = good.unicode_cmap()[ord("7")]
+        broken = _sfnt(b"\0\1\0\0", _replace_glyf(good, {seven: b""}))
+        bad = TrueTypeFace(broken)
+        assert bad.advance_and_lsb(seven) == good.advance_and_lsb(seven)
+        assert not bad.glyph_bytes(seven)
+        assert good.is_composite(good.unicode_cmap()[ord("ë")])
+    else:
+        good = OpenTypeCffFace(_open_type(_synthetic_cff_for_digits()))
+        broken = _open_type(_synthetic_cff_for_digits(blank_seven=True))
+        bad = OpenTypeCffFace(broken)
+        seven = bad.unicode_cmap()[ord("7")]
+        assert bad.cff.glyph(seven).width == good.cff.glyph(seven).width == 650
+        assert not bad.cff.glyph(seven).outline
+    source = _type0_pdf(good, BEFORE)
+    text = BEFORE.replace("125", "725")
+    control = _type0_pdf(good, text)
+    bad_path = tmp_path / f"a-bad-{kind}.font"
+    bad_path.write_bytes(broken)
+    _install(monkeypatch, bad_path)
+    with pytest.raises(NativeEditRefusal) as refused:
+        _edit(source, tmp_path, text)
+    assert refused.value.code == "FONT_GLYPH_UNAVAILABLE"
+    assert refused.value.details["substitutions"][0]["characters"] == ["7"]
+    assert not (tmp_path / "edited.pdf").exists()
+    assert (tmp_path / "source.pdf").read_bytes() == source
+
+    substituted, result = _edit(source, tmp_path, text, approvedSubstitution="Bitstream Vera Sans")
+    assert [entry["characters"] for entry in result["fontSubstitutions"]] == ["7"]
+    assert all(read == text for read in _read_back(substituted, tmp_path))
+    good_path = tmp_path / f"b-good-{kind}.font"
+    good_path.write_bytes(good.content)
+    later_bad = tmp_path / f"c-bad-{kind}.font"
+    later_bad.write_bytes(broken)
+    for installed in ((bad_path, good_path), (good_path, later_bad)):
+        _install(monkeypatch, *installed)
+        edited, result = _edit(source, tmp_path, text)
+        assert [plan["tier"] for plan in result["fontPlans"].values()] == ["verified-subset-extension"]
+        assert [plan["referencePath"] for plan in result["fontPlans"].values()] == [str(good_path)]
+        assert not result["fontSubstitutions"]
+        assert all(read == text for read in _read_back(edited, tmp_path))
+        _assert_same_look(edited, control)
+
+    if kind == "truetype":
+        combined = text.replace("due", "duë")
+        edited, result = _edit(source, tmp_path, combined)
+        assert [plan["tier"] for plan in result["fontPlans"].values()] == ["verified-subset-extension"]
+        _assert_same_look(edited, _type0_pdf(good, combined))
+
+
+@pytest.mark.parametrize("shared_advance", [False, True])
+def test_extension_checks_left_side_bearing_of_existing_ink(
+    shared_advance: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    face = _synthetic_truetype_for_digits()
+    tables = _tables(face)
+    head = bytearray(tables[b"head"])
+    struct.pack_into(">H", head, 16, struct.unpack_from(">H", head, 16)[0] & ~2)
+    tables[b"head"] = bytes(head)
+    gid = face.unicode_cmap()[ord("u")]
+    metrics = bytearray(tables[b"hmtx"])
+    advance, bearing = face.advance_and_lsb(gid)
+    if shared_advance:
+        assert gid == face.num_glyphs - 1
+        hhea = bytearray(tables[b"hhea"])
+        struct.pack_into(">H", hhea, 34, gid)
+        tables[b"hhea"] = bytes(hhea)
+        struct.pack_into(">H", metrics, 4 * (gid - 1), advance)
+        del metrics[4 * gid : 4 * gid + 2]
+    tables[b"hmtx"] = bytes(metrics)
+    good = TrueTypeFace(_sfnt(b"\0\1\0\0", tables))
+    struct.pack_into(">h", metrics, 4 * gid + (0 if shared_advance else 2), bearing + 200)
+    tables[b"hmtx"] = bytes(metrics)
+    broken = _sfnt(b"\0\1\0\0", tables)
+    bad = TrueTypeFace(broken)
+    assert good.advance_and_lsb(gid) == (advance, bearing)
+    assert bad.advance_and_lsb(gid) == (advance, bearing + 200)
+    assert bad.glyph_bytes(gid) == good.glyph_bytes(gid)
+    source = _type0_pdf(good, BEFORE)
+    bad_path = tmp_path / "a-shifted.ttf"
+    bad_path.write_bytes(broken)
+    _install(monkeypatch, bad_path)
+    text = BEFORE.replace("125", "725")
+    with pytest.raises(NativeEditRefusal) as refused:
+        _edit(source, tmp_path, text)
+    assert refused.value.code == "FONT_GLYPH_UNAVAILABLE"
+    assert not (tmp_path / "edited.pdf").exists()
+    good_path = tmp_path / "b-matching.ttf"
+    good_path.write_bytes(good.content)
+    _install(monkeypatch, bad_path, good_path)
+    edited, result = _edit(source, tmp_path, text)
+    assert [plan["tier"] for plan in result["fontPlans"].values()] == ["verified-subset-extension"]
+    _assert_same_look(edited, _type0_pdf(good, text))
 
 
 @pytest.mark.parametrize(
@@ -768,10 +909,11 @@ def test_a_few_bytes_that_stand_for_many_points_are_counted(monkeypatch: pytest.
         return expand(data)
 
     monkeypatch.setattr(fonts, "_simple_outline", counted)
+    ink = fonts._TrueTypeInk(program.face)
     for depth in range(6):
         for _ in range(20):
-            program._ink.clear()
-            program._truetype_ink(gid, depth)
+            ink._ink.clear()
+            ink.has_ink(gid, depth)
     assert 0 < expanded < 40
 
 
@@ -1060,3 +1202,205 @@ def test_a_later_edit_never_asks_about_a_blank_space(family: str, tmp_path: Path
     saved, _result = _edit(source, tmp_path, text, approvedSubstitution=family, allowExpandIntoClearSpace=True)
     later, _result = _edit(saved, tmp_path, text.replace("12", "2"), allowExpandIntoClearSpace=True)
     assert _read_back(later, tmp_path) == [text.replace("12", "2")] * 2
+
+
+@needs_cff
+def test_macroman_uses_pdf_glyph_names(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _install(monkeypatch)
+    _, table, names = _build_simple_encoding(Name.MacRomanEncoding, "CorpusSerif")
+    assert {code: (names[code], table[code]) for code in (0xCA, 0xDB, 0xDE, 0xDF)} == {
+        0xCA: ("space", " "), 0xDB: ("currency", "¤"), 0xDE: ("fi", "fi"), 0xDF: ("fl", "fl"),
+    }
+    raw, face, width = _cff_parts()
+    text = "Total 125¤"
+    pdf = pikepdf.Pdf.new()
+    encoded = text[:-1].encode() + b"\xdb"
+    widths = {code: width(ch) if ch != "¤" else face.glyph(face.gid_for_name("currency")).width
+              for code, ch in zip(encoded, text)}
+    stream = pdf.make_stream(raw)
+    stream.Subtype = Name.Type1C
+    font = _simple_font(pdf, "AAAAAB+CorpusSerif", "/Type1", "MacRomanEncoding", widths, "/FontFile3", stream)
+    _page(pdf, font, encoded)
+    assert _asked(_saved(pdf), tmp_path, "Total 125€")[0]["characters"] == ["€"]
+
+
+@needs_cff
+@pytest.mark.parametrize("outline_format", ["cff", "truetype"])
+def test_a_mapped_ligature_must_match(outline_format: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    if outline_format == "cff":
+        raw, cff, _ = _cff_parts()
+        cmap = OpenTypeCffFace(_open_type(raw)).unicode_cmap() | {0xFB01: cff.gid_for_name("fi")}
+        face = OpenTypeCffFace(_open_type(raw, cmap=cmap))
+        wrong = _open_type(raw, cmap=cmap | {0xFB01: cmap[ord("o")]})
+        path = tmp_path / "Serif.otf"
+    else:
+        face = get_bundled_font_face("Liberation Sans")
+        cmap = face.unicode_cmap()
+        wrong = _sfnt(b"\0\1\0\0", _tables(face) | {b"cmap": _unicode_cmap(cmap | {0xFB01: cmap[ord("o")]})})
+        path = tmp_path / "Sans.ttf"
+
+    text = "Total 125 ﬁ"
+    with pikepdf.open(BytesIO(_type0_pdf(face, text))) as pdf:
+        font = pdf.pages[0].Resources.Font.F1
+        cmap_bytes = font.ToUnicode.read_bytes()
+        assert b"<FB01>" in cmap_bytes
+        font.ToUnicode.write(cmap_bytes.replace(b"<FB01>", b"<00660069>"))
+        info = fonts.inspect_font_resource("F1", font)
+        assert "fi" in info.unicode_map.values()
+        assert fonts.verify_subset_against_reference(font, info, face)[0]
+        source = _saved(pdf)
+    path.write_bytes(wrong)
+    _install(monkeypatch, path)
+    assert _asked(source, tmp_path, "Total 725")[0]["characters"] == ["7"]
+
+
+@needs_cff
+@pytest.mark.parametrize("metric", ["Widths", "W", "DW"])
+def test_cff_extension_checks_pdf_advances(metric: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    source, _, path = _sample("cff-simple" if metric == "Widths" else "cff-type0", tmp_path)
+    _install(monkeypatch, path)
+    ref = OpenTypeCffFace(path.read_bytes())
+    with pikepdf.open(BytesIO(source)) as pdf:
+        font = pdf.pages[0].Resources.Font.F1
+        if metric == "Widths":
+            idx = ord("T") - int(font.FirstChar)
+            width = font.Widths[idx]
+            font.Widths[idx] = width + 0.5
+            assert fonts.verify_subset_against_reference(font, fonts.inspect_font_resource("F1", font), ref)[0]
+            font.Widths[idx] = width + 30
+        else:
+            info = fonts.inspect_font_resource("F1", font)
+            cid = next(cid for cid, ch in info.unicode_map.items() if ch == "T")
+            desc = font.DescendantFonts[0]
+            idx = list(desc.W).index(cid)
+            if metric == "W":
+                desc.W[idx + 1] = Array([info.widths[cid] + 30])
+            else:
+                desc.W = Array([v for i, v in enumerate(desc.W) if i not in (idx, idx + 1)])
+                desc.DW = info.widths[cid] + 30
+        source = _saved(pdf)
+    assert _asked(source, tmp_path, BEFORE.replace("1", "7"))[0]["characters"] == ["7"]
+
+
+@needs_cff
+@pytest.mark.parametrize(("flag", "status", "code"), [
+    (2, "restricted", "FONT_LICENSE_RESTRICTED"),
+    (4, "preview-print", "FONT_LICENSE_PREVIEW_PRINT"),
+    (0x100, "no-subsetting", "FONT_LICENSE_NO_SUBSETTING"),
+    (0x200, "bitmap-only", "FONT_LICENSE_BITMAP_ONLY"),
+])
+def test_embedded_opentype_cff_license_is_enforced(
+    flag: int, status: str, code: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source, _, path = _sample("cff-simple", tmp_path)
+    _install(monkeypatch, path)
+    with pikepdf.open(BytesIO(source)) as pdf:
+        font = pdf.pages[0].Resources.Font.F1
+        stream = font.FontDescriptor.FontFile3
+        stream.write(_open_type(stream.read_bytes(), flag))
+        stream.Subtype = Name.OpenType
+        assert fonts.inspect_font_capabilities(pdf, 0)[0]["licenseStatus"] == status
+        source = _saved(pdf)
+    with pytest.raises(NativeEditRefusal) as caught:
+        _edit(source, tmp_path, BEFORE.replace("1", "7"))
+    assert caught.value.code == code
+    assert caught.value.details["canSubstitute"]
+
+
+@pytest.mark.parametrize("family", ["Liberation Sans", "Bitstream Vera Sans"])
+def test_a_legacy_substitute_needs_approval_for_new_text(family: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _install(monkeypatch)
+    face = get_bundled_font_face(family)
+    with pikepdf.open(BytesIO(_type0_pdf(face, "Total 125"))) as pdf:
+        page = pdf.pages[0]
+        page.Resources.Font.FSUB1 = page.Resources.Font.F1
+        del page.Resources.Font[Name.F1]
+        page.Contents.write(page.Contents.read_bytes().replace(b"/F1 ", b"/FSUB1 "))
+        source = _saved(pdf)
+    assert _asked(source, tmp_path, "Total 1125", allowExpandIntoClearSpace=True)[0]["characters"] == ["1"]
+    out, result = _edit(source, tmp_path, "Total 1125", approvedSubstitution=family, allowExpandIntoClearSpace=True)
+    assert _read_back(out, tmp_path) == ["Total 1125"] * 2
+    assert result["fontPlans"]["FSUB1"]["tier"] == "exact-preservation"
+    assert result["fontSubstitutions"][0]["characters"] == "1"
+    unchanged = [{"text": "Total 125", "fontResource": "/FSUB1"}]
+    _, result = _edit(source, tmp_path, "", spans=unchanged)
+    assert result["fontPlans"]["FSUB1"]["tier"] == "exact-preservation"
+    changed = [{**unchanged[0], "text": "Total 1125"}]
+    assert _asked(source, tmp_path, "", spans=changed, allowExpandIntoClearSpace=True)[0]["characters"] == ["1"]
+
+
+def test_another_fonts_fsub_resource_is_not_a_legacy_substitute(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _install(monkeypatch)
+    bold = get_bundled_font_face("Liberation Sans", bold=True)
+    face = TrueTypeFace(_sfnt(b"\0\1\0\0", _tables(bold) | {
+        b"name": _name_table("Liberation Sans", "Regular", "LiberationSans"),
+    }))
+    with pikepdf.open(BytesIO(_type0_pdf(face, "Total 125"))) as pdf:
+        page = pdf.pages[0]
+        page.Resources.Font.FSUB1 = page.Resources.Font.F1
+        del page.Resources.Font[Name.F1]
+        page.Contents.write(page.Contents.read_bytes().replace(b"/F1 ", b"/FSUB1 "))
+        source = _saved(pdf)
+    out, result = _edit(source, tmp_path, "Total 152")
+    assert _read_back(out, tmp_path) == ["Total 152"] * 2
+    assert result["fontPlans"]["FSUB1"]["tier"] == "exact-preservation"
+
+
+@pytest.mark.parametrize("limit", ["steps", "cache"])
+def test_installed_cff_face_stays_bounded_across_edits(limit: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    lines = _hostile_cff(10, b"\x8c\x8c\x05" * 100 + b"\x0b", b"\x8b\x8b\x15\x20\x0a\x0e")
+    path = tmp_path / "Serif.otf"
+    cmap = {ord(ch): gid for gid, ch in enumerate("一二三四五六七八九", 1)}
+    path.write_bytes(_open_type(lines, cmap=cmap))
+    if limit == "steps":
+        monkeypatch.setattr(fonts, "MAX_REFERENCE_CFF_STEPS", 1_000, raising=False)
+    else:
+        monkeypatch.setattr(fonts, "MAX_REFERENCE_CFF_CACHE_BYTES", 80_000, raising=False)
+    fonts._load_face_cached.cache_clear()
+    try:
+        face = fonts._load_face_cached(str(path))
+        assert isinstance(face, OpenTypeCffFace)
+        fonts.build_cff_subset(face, {"一"}, "CorpusSerif")
+        assert fonts._load_face_cached(str(path)) is face
+        with pytest.raises(NativeEditRefusal) as caught:
+            fonts.build_cff_subset(face, {"二", "三"}, "CorpusSerif")
+        assert caught.value.code == "FONT_CORRUPT_SUBSET"
+        assert ("too complex" if limit == "steps" else "outline cache limit") in caught.value.message
+        assert len(face.cff._glyphs) <= 3
+        fonts.build_cff_subset(face, {"一"}, "CorpusSerif")
+    finally:
+        fonts._load_face_cached.cache_clear()
+
+
+def test_large_installed_cff_face_can_supply_cjk_text() -> None:
+    cff = _hostile_cff(20_000, b"\x8c\x8c\x05\x0b", b"\x8b\x8b\x15\x20\x0a\x0e")
+    chars = {"一": 1, "二": 10_000, "三": 19_999}
+    face = OpenTypeCffFace(_open_type(cff, cmap={ord(ch): gid for ch, gid in chars.items()}))
+    _, codes, _ = fonts.build_cff_subset(face, set(chars), "CorpusSerif")
+    assert codes.keys() == chars.keys()
+
+
+@needs_cff
+def test_winansi_unused_zero_width_alias(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    source, _, path = _sample("cff-simple", tmp_path)
+    _install(monkeypatch, path)
+    with pikepdf.open(BytesIO(source)) as pdf:
+        page = pdf.pages[0]
+        font = page.Resources.Font.F1
+        font.Encoding = Name.WinAnsiEncoding
+        while font.LastChar < 174:
+            font.Widths.append(0)
+            font.LastChar += 1
+        padded = _saved(pdf)
+        # The same zero-width alias for space now occurs in a TJ string.
+        page.Contents.write(page.Contents.read_bytes() + b" BT /F1 14 Tf 72 600 Td [<a0>] TJ ET")
+        drawn_alias = _saved(pdf)
+        page.Contents.write(page.Contents.read_bytes().split(b" BT /F1")[0])
+        font.Widths[ord("T") - int(font.FirstChar)] = 0
+        drawn_zero = _saved(pdf)
+    out, result = _edit(padded, tmp_path, AFTER)
+    assert result["fontPlans"]["F1"]["tier"] == "verified-subset-extension"
+    assert result["fontSubstitutions"] == []
+    assert _read_back(out, tmp_path) == [AFTER] * 2
+    for sample in (drawn_alias, drawn_zero):
+        assert _asked(sample, tmp_path, BEFORE.replace("1", "7"))[0]["characters"] == ["7"]

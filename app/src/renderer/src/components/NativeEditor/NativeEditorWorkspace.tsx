@@ -82,9 +82,39 @@ export function nativeEditorChangeErrorText(error: unknown): string {
   return message
 }
 
+/** The exact refusal the main process throws when the saved PDF would differ from the reviewed preview. */
+export const NATIVE_EDITOR_PREVIEW_MISMATCH =
+  'The saved PDF would not match the preview you reviewed (for example, installed fonts changed). ' +
+  'Nothing was saved. Preview again, review the result, then save.'
+
+const APPLY_REMOTE_PREFIX = "Error invoking remote method 'nativeEditor:apply': Error: "
+
+/** True only for that refusal, bare or with Electron's own nativeEditor:apply prefix. No substring matching. */
+export function isNativeEditorPreviewMismatch(error: unknown): boolean {
+  if (!(error instanceof Error)) return false
+  const message = error.message
+  return (
+    message === NATIVE_EDITOR_PREVIEW_MISMATCH ||
+    message === `${APPLY_REMOTE_PREFIX}${NATIVE_EDITOR_PREVIEW_MISMATCH}`
+  )
+}
+
 function cleanNativeEditorError(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error)
   return raw.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '').trim() || 'Could not open this PDF.'
+}
+
+export function queueNativeEditorOperation(
+  stack: NativeEditorUndoStack<NativeEditorOperation>,
+  op: NativeEditorOperation,
+  declinedEdits: WeakSet<NativeEditorOperation>
+): void {
+  const index = op.kind === 'replace_paragraph'
+    ? stack.items.findIndex((queued) => queued.kind === 'replace_paragraph' &&
+      queued.paragraphId === op.paragraphId && declinedEdits.has(queued))
+    : -1
+  if (index >= 0) stack.replaceAt(index, op)
+  else stack.push(op)
 }
 
 export interface NativeEditorWorkspaceProps {
@@ -127,6 +157,7 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
   } | null>(null)
 
   const undoStackRef = useRef(new NativeEditorUndoStack<NativeEditorOperation>())
+  const declinedEditsRef = useRef(new WeakSet<NativeEditorOperation>())
   const [opsVersion, setOpsVersion] = useState(0)
   const [preview, setPreview] = useState<NativeEditorPreviewResult | null>(null)
   const [previewOpsSnapshot, setPreviewOpsSnapshot] = useState<string | null>(null)
@@ -143,6 +174,8 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
   const [overflowWarning, setOverflowWarning] = useState<string | null>(null)
 
   const previewReqIdRef = useRef(0)
+  const previewRef = useRef<NativeEditorPreviewResult | null>(null)
+  previewRef.current = preview
   const selectedIdsRef = useRef<string[]>([])
   selectedIdsRef.current = selectedIds
   const inlineAbortRef = useRef(false)
@@ -206,8 +239,8 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
   }, [discardAction])
 
   useLayoutEffect(() => {
-    if (fontQuestion) keepFontButtonRef.current?.focus({ preventScroll: true })
-  }, [fontQuestion])
+    if (fontQuestion && !discardAction) keepFontButtonRef.current?.focus({ preventScroll: true })
+  }, [fontQuestion, discardAction])
 
   const operations = useMemo(() => {
     void opsVersion
@@ -453,7 +486,7 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
   const queueOp = useCallback((op: NativeEditorOperation) => {
     if (busy) return
     previewReqIdRef.current += 1
-    undoStackRef.current.push(op)
+    queueNativeEditorOperation(undoStackRef.current, op, declinedEditsRef.current)
     setOpsVersion((v) => v + 1)
     clearPreview()
     setStatusNotice(null)
@@ -675,11 +708,16 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
   }
 
   const declineFont = useCallback((): void => {
+    const queued = undoStackRef.current.items
+    if (fontQuestion && JSON.stringify(queued) === fontQuestion.opsSnapshot) {
+      const declined = queued[fontQuestion.operationIndex]
+      if (declined?.kind === 'replace_paragraph') declinedEditsRef.current.add(declined)
+    }
     setFontQuestion(null)
     setViewMode('edit')
-    setStatusNotice('The font was not changed. Your edit is still in the list: retype it without those characters, or undo it.')
+    setStatusNotice('The font was not changed. Correct the queued edit or undo it.')
     chooseButtonRef.current?.focus({ preventScroll: true })
-  }, [])
+  }, [fontQuestion])
 
   const handleCancelPreview = useCallback(async (): Promise<void> => {
     if (saveBusy) return
@@ -726,7 +764,19 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
         setSavedResult(saved)
       }
     } catch (err) {
-      setError(nativeEditorChangeErrorText(err))
+      if (isNativeEditorPreviewMismatch(err)) {
+        // Only the refused preview is stale. A newer preview, if any, stays. Queued edits stay too.
+        const stillSameSource = mountedRef.current && sourceRef.current?.sourceId === source.sourceId
+        if (stillSameSource && previewRef.current?.previewId === preview.previewId) {
+          setPreview(null)
+          setPreviewOpsSnapshot(null)
+          setEvidenceAcknowledged(false)
+          setViewMode('edit')
+        }
+        setError(NATIVE_EDITOR_PREVIEW_MISMATCH)
+      } else {
+        setError(nativeEditorChangeErrorText(err))
+      }
     } finally {
       setSaveBusy(false)
     }
@@ -858,9 +908,10 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
   useLayoutEffect(() => {
     const root = dialogRef.current
     if (!root) return
+    const fontPrompt = fontQuestion && !discardAction ? keepFontButtonRef.current?.parentElement : null
     const handleDialogKey = dialogKeyHandler({
       root: {
-        querySelectorAll: (selector) => root.querySelectorAll<HTMLElement>(selector),
+        querySelectorAll: (selector) => (fontPrompt ?? root).querySelectorAll<HTMLElement>(selector),
         focus: (options) => root.focus(options)
       },
       active: () => document.activeElement,
@@ -882,6 +933,14 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
     })
     const onKeyDown = (e: KeyboardEvent): void => {
       if (e.isComposing) return
+      if (fontPrompt && e.key !== 'Tab' && e.key !== 'Escape') {
+        // Keep the pending operation intact while the user chooses a font.
+        if ((e.metaKey || e.ctrlKey) && ['z', 'y'].includes(e.key.toLowerCase())) {
+          e.preventDefault()
+          e.stopPropagation()
+        }
+        return
+      }
       if (e.key === 'Tab' || e.key === 'Escape') {
         handleDialogKey(e)
         return
@@ -1678,6 +1737,8 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
             selectedVector={selectedVector}
             paragraphDraft={paragraphDraft}
             paragraphAlignment={alignment}
+            correctingDeclinedEdit={operations.some((op) => op.kind === 'replace_paragraph' &&
+              op.paragraphId === singleSelectedId && declinedEditsRef.current.has(op) && paragraphDraft !== op.text)}
             onChangeParagraphDraft={(nextText) => {
               dismissDiscard()
               setParagraphDraft(nextText)

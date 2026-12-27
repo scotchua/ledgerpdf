@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from math import isfinite
 from string import digits
 import struct
+from threading import Lock
 from typing import Any, Callable
 
 MAX_CFF_GLYPHS = 65_535
@@ -201,14 +202,18 @@ class CffGlyph:
 class CffFont:
     """A single-font CFF program.
 
-    max_steps limits the charstring work of the whole font, for a program that came inside a PDF.
+    max_steps limits the charstring work of the whole font. max_cache_bytes bounds the retained
+    outlines and expanded charstrings of a cached face.
     A font without standard_scaling can say which glyphs it has, but is never matched or copied.
     """
 
-    def __init__(self, data: bytes, max_steps: int | None = None) -> None:
+    def __init__(self, data: bytes, max_steps: int | None = None, max_cache_bytes: int | None = None) -> None:
         self.standard_scaling = True
         self._max_steps = max_steps
         self._steps = 0
+        self._max_cache_bytes = max_cache_bytes
+        self._cache_bytes = 0
+        self._glyph_lock = Lock()
         self._subr_tables: dict[int, tuple[bytes, ...]] = {}
         try:
             self._parse(data)
@@ -405,19 +410,28 @@ class CffFont:
     def glyph(self, gid: int) -> CffGlyph:
         if not 0 <= gid < self.num_glyphs:
             raise ValueError("CFF glyph out of range")
-        done = self._glyphs.get(gid)
-        if done is None:
-            if self._max_steps is not None and self._steps > self._max_steps:
+        with self._glyph_lock:
+            done = self._glyphs.get(gid)
+            if done is not None:
+                return done
+            remaining = MAX_CHARSTRING_STEPS if self._max_steps is None else self._max_steps - self._steps
+            if remaining <= 0:
                 raise ValueError("CFF font is too complex")
-            run = _Type2Run(self._fds[self._fd_select[gid]], self._gsubrs)
+            run = _Type2Run(self._fds[self._fd_select[gid]], self._gsubrs, min(remaining, MAX_CHARSTRING_STEPS))
             try:
                 done = run.run(self._charstrings[gid])
             except (IndexError, struct.error, ZeroDivisionError, OverflowError) as exc:
                 raise ValueError(f"Corrupt CFF glyph {gid}") from exc
             finally:
                 self._steps += run.steps
+            if self._max_cache_bytes is not None:
+                # Charge for Python objects as well as the expanded bytes. Curves hold six coordinates.
+                cost = 512 + len(done.charstring) + 256 * len(done.outline)
+                if self._cache_bytes + cost > self._max_cache_bytes:
+                    raise ValueError("CFF font outline cache limit exceeded")
+                self._cache_bytes += cost
             self._glyphs[gid] = done
-        return done
+            return done
 
     def font_dict_index(self, gid: int) -> int:
         return self._fd_select[gid]
@@ -454,7 +468,7 @@ class AccentedGlyph(ValueError):
 class _Type2Run:
     """Executes one Type 2 charstring, collecting its outline and an expanded copy."""
 
-    def __init__(self, fd: _FontDict, gsubrs: list[bytes]) -> None:
+    def __init__(self, fd: _FontDict, gsubrs: list[bytes], max_steps: int) -> None:
         self.fd = fd
         self.gsubrs = gsubrs
         self.stack: list[float] = []
@@ -466,6 +480,7 @@ class _Type2Run:
         self.width: float | None = None
         self.width_seen = False
         self.steps = 0
+        self.max_steps = max_steps
         self.ended = False
 
     def run(self, code: bytes) -> CffGlyph:
@@ -543,9 +558,9 @@ class _Type2Run:
         i = 0
         n = len(code)
         while i < n and not self.ended:
-            self.steps += 1
-            if self.steps > MAX_CHARSTRING_STEPS or len(self.stack) > MAX_STACK:
+            if self.steps >= self.max_steps or len(self.stack) > MAX_STACK:
                 raise ValueError("Charstring is too complex")
+            self.steps += 1
             b0 = code[i]
             i += 1
             if b0 >= 32:

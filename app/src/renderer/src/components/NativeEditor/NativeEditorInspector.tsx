@@ -21,6 +21,7 @@ export interface NativeEditorInspectorProps {
   selectedVector: NativeEditorVector | null
   paragraphDraft: string
   paragraphAlignment?: 'left' | 'center' | 'right' | 'justify'
+  correctingDeclinedEdit?: boolean
   onChangeParagraphDraft: (text: string) => void
   allowExpand: boolean
   onToggleAllowExpand: (val: boolean) => void
@@ -46,6 +47,7 @@ export function NativeEditorInspector(props: NativeEditorInspectorProps): React.
     selectedVector,
     paragraphDraft,
     paragraphAlignment,
+    correctingDeclinedEdit,
     onChangeParagraphDraft,
     allowExpand,
     onToggleAllowExpand,
@@ -81,7 +83,7 @@ export function NativeEditorInspector(props: NativeEditorInspectorProps): React.
     : ''
   const hasParagraphChanges = Boolean(
     selectedParagraph &&
-      (paragraphDraft !== selectedParagraphEditableText || effectiveParagraphAlignment !== selectedParagraph.alignment)
+      (correctingDeclinedEdit || paragraphDraft !== selectedParagraphEditableText || effectiveParagraphAlignment !== selectedParagraph.alignment)
   )
 
   return (

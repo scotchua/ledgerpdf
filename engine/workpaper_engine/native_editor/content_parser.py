@@ -424,27 +424,21 @@ def _build_simple_encoding(
         for idx, gname in enumerate(enc_seq):
             if gname:
                 glyph_names[idx] = str(gname)
-                if base_name == "MacRomanEncoding":
+                ch = _glyph_name_to_char(str(gname))
+                if ch != "\ufffd":
+                    table[idx] = ch
+                elif base_name in (None, "WinAnsiEncoding"):
                     try:
-                        table[idx] = bytes([idx]).decode("mac_roman")
+                        table[idx] = bytes([idx]).decode("cp1252")
                     except UnicodeDecodeError:
-                        table[idx] = _glyph_name_to_char(str(gname))
-                else:
-                    ch = _glyph_name_to_char(str(gname))
-                    if ch != "\ufffd":
-                        table[idx] = ch
-                    elif base_name in (None, "WinAnsiEncoding"):
-                        try:
-                            table[idx] = bytes([idx]).decode("cp1252")
-                        except UnicodeDecodeError:
-                            table[idx] = "\ufffd"
+                        table[idx] = "\ufffd"
     except Exception:
-        codec = "mac_roman" if base_name == "MacRomanEncoding" else "cp1252"
-        for b in range(256):
-            try:
-                table[b] = bytes([b]).decode(codec)
-            except UnicodeDecodeError:
-                pass
+        if base_name != "MacRomanEncoding":
+            for b in range(256):
+                try:
+                    table[b] = bytes([b]).decode("cp1252")
+                except UnicodeDecodeError:
+                    pass
 
     if diffs is not None:
         code = 0

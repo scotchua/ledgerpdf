@@ -238,8 +238,15 @@ interface PreviewPin {
   previewId: string
   pageIndex: number
   expectedSha256: string
+  /** Engine-reported digest of the previewed edited bytes (lowercase hex). Never taken from the renderer. */
+  editedSha256: string
   operationsJson: string
   requiresEvidenceAcknowledgment: boolean
+}
+
+/** Returns the lowercase digest when the engine reply carries a strict 64-hex SHA-256 string, else null. */
+function pinnableEditedSha256(value: unknown): string | null {
+  return typeof value === 'string' && /^[0-9a-f]{64}$/i.test(value) ? value.toLowerCase() : null
 }
 
 interface SourceSession extends PickedFile {
@@ -405,7 +412,7 @@ export function registerNativeEditorIpc(deps: NativeEditorDeps): void {
       return res.result as Record<string, unknown>
     }
     const msg = res.error || 'The native PDF editing operation could not be completed.'
-    throw Object.assign(new Error(msg), { details: res.details })
+    throw Object.assign(new Error(msg), { details: res.details, code: res.code })
   }
 
   ipcMain.handle('nativeEditor:choosePdf', async (event): Promise<{ sourceId: string; name: string } | null> => {
@@ -640,10 +647,17 @@ export function registerNativeEditorIpc(deps: NativeEditorDeps): void {
     if (session.previewSeq !== seq) {
       throw new Error('Preview cancelled.')
     }
+    const editedSha256 = pinnableEditedSha256((result as { editedSha256?: unknown }).editedSha256)
+    if (!editedSha256) {
+      // Without the engine's digest the save cannot be bound to what was previewed, so nothing may be saved from it.
+      session.preview = undefined
+      throw new Error('The editor returned a preview that cannot be verified for saving. Preview again.')
+    }
     session.preview = {
       previewId: result.previewId,
       pageIndex: safePage,
       expectedSha256: safeSha,
+      editedSha256,
       operationsJson: opsSnapshot,
       requiresEvidenceAcknowledgment: result.evidenceImpact.invalidatedLinks.length > 0
     }
@@ -729,17 +743,30 @@ export function registerNativeEditorIpc(deps: NativeEditorDeps): void {
       throw new Error('Edit operations changed before save.')
     }
     assertCurrentPreview()
-    const result = await callEngine({
-      cmd: 'native_edit_apply',
-      path: session.canonical,
-      pageIndex: safePage,
-      expectedSha256: safeSha,
-      operations: freshResolved.engineOps,
-      previewId: pin.previewId,
-      output: canonOut,
-      actor: 'user',
-      ...(pin.requiresEvidenceAcknowledgment ? { acknowledgeEvidenceImpact: true } : {})
-    })
+    let result: Record<string, unknown>
+    try {
+      result = await callEngine({
+        cmd: 'native_edit_apply',
+        path: session.canonical,
+        pageIndex: safePage,
+        expectedSha256: safeSha,
+        operations: freshResolved.engineOps,
+        previewId: pin.previewId,
+        expectedEditedSha256: pin.editedSha256,
+        output: canonOut,
+        actor: 'user',
+        ...(pin.requiresEvidenceAcknowledgment ? { acknowledgeEvidenceImpact: true } : {})
+      })
+    } catch (error) {
+      if ((error as { code?: unknown }).code === 'PREVIEW_MISMATCH') {
+        // Drop only the preview that was refused. A newer preview may already have replaced it.
+        if (session.preview === pin) session.preview = undefined
+        throw new Error(
+          'The saved PDF would not match the preview you reviewed (for example, installed fonts changed). Nothing was saved. Preview again, review the result, then save.'
+        )
+      }
+      throw error
+    }
 
     const savedCanon = await realpath(String(result.output || ''))
     if (!samePath(savedCanon, canonOut)) {

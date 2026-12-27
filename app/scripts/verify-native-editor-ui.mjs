@@ -28,7 +28,10 @@ try {
     build({
       stdin: {
         contents: `
-          export { NativeEditorWorkspace, nativeEditorChangeErrorText } from './NativeEditorWorkspace'
+          export {
+            NativeEditorWorkspace, nativeEditorChangeErrorText, queueNativeEditorOperation, isNativeEditorPreviewMismatch,
+            NATIVE_EDITOR_PREVIEW_MISMATCH
+          } from './NativeEditorWorkspace'
           export { NativeEditorInspector } from './NativeEditorInspector'
         `,
         resolveDir: fileURLToPath(new URL('../src/renderer/src/components/NativeEditor/', import.meta.url))
@@ -71,7 +74,7 @@ try {
       'Use Liberation Sans or Bitstream Vera Sans there instead? It may look slightly different.'
   )
   const wholeText = nativeEditorFontQuestion(
-    { ...refusalDetails, substitutions: [{ fontBase: 'Locked', characters: ['9'], scope: 'all' }] }, [replaceOp]
+    { ...refusalDetails, substitutions: [{ fontBase: 'Locked', characters: ['9', '€'], scope: 'all' }] }, [replaceOp]
   )
   const many = Array.from('абвгдежзийклмноп')
   const long = nativeEditorFontQuestion(
@@ -79,6 +82,7 @@ try {
   )
   for (const ch of many) assert.ok(nativeEditorFontQuestionText(long).includes(`“${ch}”`), 'every character is named')
   assert.match(nativeEditorFontQuestionText(wholeText), /all of that text would change font/)
+  assert.match(nativeEditorFontQuestionText(wholeText), /can't add “9”, “€” in Locked/)
   for (const [details, ops] of [
     [undefined, [replaceOp]],
     [{ ...refusalDetails, canSubstitute: false }, [replaceOp]],
@@ -107,7 +111,50 @@ try {
   globalThis.document = { activeElement: null }
   const React = require('react')
   const { renderToStaticMarkup } = require('react-dom/server')
-  const { NativeEditorWorkspace, NativeEditorInspector, nativeEditorChangeErrorText } = require(uiBundle)
+  const {
+    NativeEditorWorkspace, NativeEditorInspector, nativeEditorChangeErrorText, queueNativeEditorOperation, isNativeEditorPreviewMismatch,
+    NATIVE_EDITOR_PREVIEW_MISMATCH
+  } = require(uiBundle)
+
+  // Only the exact preview-mismatch refusal, bare or with the apply channel prefix, forces a new preview.
+  const mismatchText = 'The saved PDF would not match the preview you reviewed (for example, installed fonts changed). ' +
+    'Nothing was saved. Preview again, review the result, then save.'
+  assert.equal(NATIVE_EDITOR_PREVIEW_MISMATCH, mismatchText)
+  const applyPrefix = "Error invoking remote method 'nativeEditor:apply': Error: "
+  assert.equal(isNativeEditorPreviewMismatch(new Error(mismatchText)), true)
+  assert.equal(isNativeEditorPreviewMismatch(new Error(`${applyPrefix}${mismatchText}`)), true)
+  for (const other of [
+    `Error invoking remote method 'nativeEditor:preview': Error: ${mismatchText}`,
+    `Error invoking remote method 'nativeEditor:inspect': Error: ${mismatchText}`,
+    `${applyPrefix}Received: ${mismatchText}`,
+    `${applyPrefix}${mismatchText} Extra detail.`,
+    `Note: ${mismatchText}`,
+    `${mismatchText}\n`,
+    mismatchText.toLowerCase(),
+    'The saved PDF would not match the preview you reviewed.',
+    'Save cancelled.',
+    `${applyPrefix}EACCES: permission denied, open '/tmp/out.pdf'`,
+    ''
+  ]) assert.equal(isNativeEditorPreviewMismatch(new Error(other)), false, other)
+  assert.equal(isNativeEditorPreviewMismatch(mismatchText), false, 'not an Error')
+  assert.equal(isNativeEditorPreviewMismatch(null), false)
+
+  const first = { kind: 'replace_paragraph', paragraphId: 'other', text: 'An earlier edit' }
+  const last = { kind: 'delete_textbox', objectId: 'tb' }
+  const corrected = { ...replaceOp, text: 'Total 12' }
+  const edits = new NativeEditorUndoStack([first, replaceOp, last])
+  const declined = new WeakSet([replaceOp])
+  queueNativeEditorOperation(edits, corrected, declined)
+  assert.deepEqual(edits.items, [first, corrected, last])
+  assert.equal(edits.undo(), last)
+  assert.equal(edits.undo(), corrected)
+  assert.deepEqual(edits.items, [first])
+  assert.equal(edits.redo(), corrected)
+  assert.equal(edits.redo(), last)
+  assert.deepEqual(edits.items, [first, corrected, last])
+  const next = { ...corrected, text: 'Total 21' }
+  queueNativeEditorOperation(edits, next, declined)
+  assert.deepEqual(edits.items, [first, corrected, last, next])
 
   const languageCode = 'TAGGED_LANGUAGE_CONFLICT'
   const languageExplanation = 'The paragraph was left unchanged because its language settings are mixed, invalid, or unclear.'
@@ -172,13 +219,14 @@ try {
     mcids: []
   }
   const refusal = 'This paragraph uses an unsupported font.'
-  const inspectorHtml = (editable) => renderToStaticMarkup(React.createElement(NativeEditorInspector, {
+  const inspectorHtml = (editable, props = {}) => renderToStaticMarkup(React.createElement(NativeEditorInspector, {
     selectedCount: 1,
     selectedParagraph: { ...paragraph, editable, refusalReason: editable ? null : refusal },
     paragraphDraft: 'Edited paragraph text',
     onChangeParagraphDraft: () => {},
     allowExpand: false,
-    onToggleAllowExpand: () => {}
+    onToggleAllowExpand: () => {},
+    ...props
   }))
   const readOnlyInspector = inspectorHtml(false)
   const readOnlyTextArea = readOnlyInspector.match(/<textarea[^>]+>/)?.[0] ?? ''
@@ -197,6 +245,10 @@ try {
   assert.doesNotMatch(editableInspector, /\b(?:readonly|disabled|aria-describedby)=/i)
   assert.match(editableInspector, /textarea[^>]*>Edited paragraph text<\/textarea>/)
   assert.ok(!editableInspector.includes(refusal))
+  const originalDraft = { paragraphDraft: paragraph.text }
+  assert.match(inspectorHtml(true, originalDraft), /<button[^>]*disabled=""[^>]*>Queue Reflow Edit/)
+  assert.doesNotMatch(inspectorHtml(true, { ...originalDraft, correctingDeclinedEdit: true }),
+    /<button[^>]*disabled=""[^>]*>Queue Reflow Edit/)
   console.log('verify-native-editor-ui: PASS')
 } finally {
   await Promise.all([rm(sharedBundle, { force: true }), rm(uiBundle, { force: true })])

@@ -251,6 +251,7 @@ async function run(win, hooks) {
     Enter: { code: 'Enter', windowsVirtualKeyCode: 13 },
     Escape: { code: 'Escape', windowsVirtualKeyCode: 27 },
     Tab: { code: 'Tab', windowsVirtualKeyCode: 9 },
+    z: { code: 'KeyZ', windowsVirtualKeyCode: 90 },
     b: { code: 'KeyB', windowsVirtualKeyCode: 66 }
   }
   async function pressKey(key, modifiers = 0) {
@@ -467,6 +468,15 @@ async function run(win, hooks) {
     await clickButtonByText('Preview Changes')
     await until(`${fontQuestion}?.textContent.includes("LedgerPDF can't add “→” in Helvetica")`, 'font question')
     await until(`document.activeElement.textContent.trim() === "Don't change the font"`, 'the safe answer has focus')
+    await pressKey('Tab')
+    assert.equal(await evaluate(`document.activeElement === ${fontQuestion}?.querySelector('button')`), true,
+      'Tab wraps to the first font choice')
+    await pressKey('Tab', shift)
+    assert.equal(await evaluate(`document.activeElement.textContent.trim()`), "Don't change the font",
+      'Shift+Tab wraps to the safe answer')
+    await pressKey('z', primary)
+    assert.equal(await evaluate(`!!${fontQuestion} && document.body.innerText.includes('1 pending operation(s) queued')`), true,
+      'Undo cannot remove the edit while the font choice is pending')
   }
   await typeParagraph('Electron → done.')
   await expectFontQuestion()
@@ -489,6 +499,12 @@ async function run(win, hooks) {
   process.env.WPT_TEST_NATIVE_EDIT_SAVE_AS = process.env.WPT_TEST_ALIGN_SAVE_AS
   await clickButtonByText('Open Another PDF')
   await until(`document.body.innerText.includes('Discard them to open align_source.pdf?')`, 'unsaved edit warns')
+  await pressKey('Escape')
+  await until(`!!${fontQuestion}`, 'restored pending font question')
+  assert.equal(await evaluate(`document.activeElement.textContent.trim()`), "Don't change the font",
+    'dismissing the file change restores the safe font answer')
+  await clickButtonByText('Open Another PDF')
+  await until(`document.body.innerText.includes('Discard them to open align_source.pdf?')`, 'second source choice warns')
   await clickEditorButton('Discard edits')
   await until(
     `document.querySelector('.ne-file-badge')?.textContent?.includes('align_source.pdf') && document.querySelectorAll('.ne-obj-para').length === 2`,
