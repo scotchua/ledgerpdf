@@ -17,7 +17,7 @@ import pytest
 from reportlab.pdfgen.canvas import Canvas
 
 from workpaper_engine.form_author import form_author_apply, form_author_preview
-from workpaper_engine.form_calc import acrobat_raw_chain_fields, evaluate_form
+from workpaper_engine.form_calc import acrobat_raw_chain_fields, evaluate_form, parse_numeric
 from workpaper_engine.form_copy import (
     FormCopyRefusal,
     form_batch_apply,
@@ -196,8 +196,8 @@ PUBLISHED = {
     },
     # Opposite signs: negative income against a positive supplies figure that hides 0.004.
     "negative_supplies_offset": {
-        "saved": {**_NEG, "supplies": ("345.496", "$345.50"), "total_expenses": ("-1104.496", "($1,104.50)"),
-                  "combined_total": ("-53405.254", "-$53,405.25")},
+        "saved": {**_NEG, "supplies": ("345.496", "$345.50"), "total_expenses": ("-1104.504", "($1,104.50)"),
+                  "combined_total": ("-53405.262", "-$53,405.26")},
         "stored": {"rent": "-1300", "total_expenses": "-1204.504", "combined_total": "-53505.262"},
         "shown": {"total_expenses": "($1,204.50)", "combined_total": "-$53,505.26"},
         "second": ("-53405.262", "-$53,405.26"),
@@ -212,6 +212,16 @@ def test_published_totals_keep_the_exact_number_acrobat_would_store(case_name, t
     external = _external_save(CORPUS, tmp_path / "external.pdf", case["saved"])
     source_bytes = external.read_bytes()
     stored_before, drawn_before = _stored(external), _drawn(external)
+
+    # The fixture starts from totals its own inputs add up to, as an Acrobat save would.
+    start = {name: parse_numeric(text, allow_extra_frac=True) or Decimal(0) for name, text in stored_before.items()
+             if name in ("wages", "interest", "gross_income", "rent", "supplies", "neg_adj",
+                         "total_expenses", "opt_credit", "combined_total")}
+    assert start["gross_income"] == start["wages"] + start["interest"]
+    assert start["total_expenses"] == start["rent"] + start["supplies"] + start["neg_adj"]
+    assert start["combined_total"] == start["gross_income"] + start["total_expenses"] + start["opt_credit"]
+    assert all(not row["changed"] for row in
+               form_calc_preview({"path": str(external), "source_sha256": _sha(external)})["recalculated"])
 
     out = tmp_path / "filled.pdf"
     _batch(external, out, {"rent": "-1300.00"})
@@ -547,6 +557,106 @@ def test_override_and_reset_use_the_actions_that_will_be_saved(tmp_path):
         assert str(pdf.Root.AcroForm.CO[0].AA.C.JS) == 'AFSimple_Calculate("SUM", new Array("a", "b"));'
     _save_and_read_precision(_precision_command(reset, {"note": "3.00"}), tmp_path / "next.pdf",
                              {"tot": ("30.005", "$30.01")})
+
+
+HELD = "Manual overrides saved with more decimal places than they show: "
+
+
+def _saved_override(folder, tot, nxt):
+    """tot = a + b, overridden to 1.23, feeds nxt = tot + note; then another program saves both boxes."""
+    form = _author(folder, [
+        {"name": "a", "default_value": "10.00"}, {"name": "b", "default_value": "20.00"},
+        {"name": "note", "default_value": "1.00"}, _locked("tot", {"op": "sum", "fields": ["a", "b"]}),
+        _locked("nxt", {"op": "sum", "fields": ["tot", "note"]}),
+    ])
+    source = _rewrite_precision_fixture(form, folder / "overridable.pdf", overridable=True)
+    overridden = folder / "overridden.pdf"
+    _save_and_read_precision(_precision_command(source, overrides={"tot": "1.23"}), overridden,
+                             {"tot": ("1.23", "$1.23"), "nxt": ("2.23", "$2.23")})
+    return _external_save(overridden, folder / "held.pdf", {"tot": tot, "nxt": nxt})
+
+
+HELD_OVERRIDES = {
+    "extra-digit": (("1.234", "$1.23"), ("2.234", "$2.23")),
+    "signed-zero": (("-0.004", "-$0.00"), ("0.996", "$1.00")),
+}
+
+
+@pytest.mark.parametrize("preserve", [False, True], ids=["default", "opt-in"])
+@pytest.mark.parametrize("case", sorted(HELD_OVERRIDES))
+def test_override_with_hidden_digits_refuses_other_edits(tmp_path, case, preserve):
+    held = _saved_override(tmp_path, *HELD_OVERRIDES[case])
+    assert _values(held)["tot"] == HELD_OVERRIDES[case][0][1]  # it can still be listed and inspected
+    command = _precision_command(held, {"note": "2.00"}, preserve_input_precision=preserve)
+    _refuse_precision(command, tmp_path / "out.pdf", HELD + "'tot'. Replace or reset each one by name")
+
+    single = {"path": command["path"], "source_sha256": command["source_sha256"], **command["changes"][0],
+              "output_path": str(tmp_path / "out.pdf")}
+    for invoke in (form_fill_preview, form_fill_apply):
+        with pytest.raises(FormCopyRefusal, match=HELD):
+            invoke(single)
+    assert not (tmp_path / "out.pdf").exists()
+
+
+@pytest.mark.parametrize("preserve", [False, True], ids=["default", "opt-in"])
+@pytest.mark.parametrize(("case", "options", "tot", "nxt", "later"), [
+    ("extra-digit", {"overrides": {"tot": "1.24"}}, ("1.24", "$1.24"), ("3.24", "$3.24"), ("4.24", "$4.24")),
+    ("extra-digit", {"overrides": {"tot": "1.23"}}, ("1.23", "$1.23"), ("3.23", "$3.23"), ("4.23", "$4.23")),
+    ("extra-digit", {"reset_overrides": ["tot"]}, ("30", "$30.00"), ("32", "$32.00"), ("33", "$33.00")),
+    ("signed-zero", {"overrides": {"tot": "0"}}, ("0", "$0.00"), ("2", "$2.00"), ("3", "$3.00")),
+    ("signed-zero", {"reset_overrides": ["tot"]}, ("30", "$30.00"), ("32", "$32.00"), ("33", "$33.00")),
+], ids=["replace", "replace-same-display", "reset", "replace-signed-zero", "reset-signed-zero"])
+def test_replacing_or_resetting_the_override_unblocks_the_form(tmp_path, preserve, case, options, tot, nxt, later):
+    held = _saved_override(tmp_path, *HELD_OVERRIDES[case])
+    resolved = tmp_path / "resolved.pdf"
+    _save_and_read_precision(_precision_command(held, {"note": "2.00"}, preserve_input_precision=preserve, **options),
+                             resolved, {"tot": tot, "nxt": nxt})
+    # The reopened copy takes ordinary edits again, and the resolved total and its dependent stay exact.
+    _save_and_read_precision(_precision_command(resolved, {"note": "3.00"}, preserve_input_precision=preserve),
+                             tmp_path / "later.pdf", {"tot": tot, "nxt": later})
+
+
+@pytest.mark.parametrize(("case", "value", "tot", "nxt"), [
+    ("extra-digit", "1.23", ("1.23", "$1.23"), ("2.23", "$2.23")),
+    ("signed-zero", "0", ("0", "$0.00"), ("1", "$1.00")),
+])
+def test_replacing_only_the_override_also_updates_its_dependents_stored_number(tmp_path, case, value, tot, nxt):
+    held = _saved_override(tmp_path, *HELD_OVERRIDES[case])
+    # nxt prints the same text before and after, but its stored number still included the hidden digits.
+    _save_and_read_precision(_precision_command(held, overrides={"tot": value}), tmp_path / "out.pdf",
+                             {"tot": tot, "nxt": nxt})
+
+
+@pytest.mark.parametrize("preserve", [False, True], ids=["default", "opt-in"])
+def test_every_override_with_hidden_digits_must_be_resolved(tmp_path, preserve):
+    def overridable(name, fields):
+        return {**_locked(name, {"op": "sum", "fields": fields}), "allow_override": True}
+
+    form = _author(tmp_path, [
+        {"name": "a", "default_value": "10.00"}, {"name": "b", "default_value": "20.00"},
+        {"name": "note", "default_value": "1.00"}, overridable("tot", ["a", "b"]), overridable("alt", ["b", "note"]),
+        _locked("nxt", {"op": "sum", "fields": ["tot", "alt"]}),
+    ])
+    overridden = tmp_path / "overridden.pdf"
+    _save_and_read_precision(_precision_command(form, overrides={"tot": "1.23", "alt": "2.50"}), overridden,
+                             {"tot": ("1.23", "$1.23"), "alt": ("2.5", "$2.50"), "nxt": ("3.73", "$3.73")})
+    held = _external_save(overridden, tmp_path / "held.pdf", {"tot": ("1.234", "$1.23"), "alt": ("2.504", "$2.50")})
+
+    out = tmp_path / "out.pdf"
+    for options, names in (({}, "'tot', 'alt'"), ({"overrides": {"tot": "1.24"}}, "'alt'"),
+                           ({"reset_overrides": ["tot"]}, "'alt'"), ({"reset_overrides": ["alt"]}, "'tot'")):
+        command = _precision_command(held, {"a": "11.00"}, preserve_input_precision=preserve, **options)
+        _refuse_precision(command, out, HELD + names + r"\. ")
+    _save_and_read_precision(
+        _precision_command(held, {"a": "11.00"}, preserve_input_precision=preserve,
+                           overrides={"tot": "1.24"}, reset_overrides=["alt"]),
+        out, {"tot": ("1.24", "$1.24"), "alt": ("21", "$21.00"), "nxt": ("22.24", "$22.24")})
+
+
+def test_override_whose_extra_digits_are_only_zeros_is_still_kept(tmp_path):
+    saved = _saved_override(tmp_path, ("1.230", "$1.23"), ("2.23", "$2.23"))
+    _save_and_read_precision(_precision_command(saved, {"note": "2.00"}), tmp_path / "out.pdf",
+                             {"tot": ("1.230", "$1.23"), "nxt": ("3.23", "$3.23")})
 
 
 @pytest.mark.parametrize("stale", [("pending", "pending"), ("6000000000000", "$6,000,000,000,000.00")],

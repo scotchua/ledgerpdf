@@ -1535,6 +1535,14 @@ def _signed_input_display(item: dict) -> str | None:
     return None
 
 
+def _clears_signed_zero(item: dict, requested: str) -> bool:
+    """A typed zero is a real edit of a box that prints -0.00; typing the same small negative is not."""
+    if _signed_input_display(item) is None:
+        return False
+    number = parse_numeric(requested, currency_symbol=item["meta"]["format"].get("currency_symbol", "$"))
+    return number is not None and not number.is_signed()
+
+
 def _public(item: dict, page_index: int) -> dict:
     # Keep legacy fields completely minimal when no FORM-04/FORM-05 metadata is present.
     rect = item["rect"]
@@ -1810,7 +1818,7 @@ def _choose(command: dict, fields: list[dict], page_index: int, *, preserve_inpu
     elif type(wanted) is not bool:
         _refuse("FORM_INVALID_VALUE", "A checkbox requires a true or false value.")
     if typed_number is None:
-        unchanged = wanted == item["value"]
+        unchanged = wanted == item["value"] and not _clears_signed_zero(item, command["value"])
     else:
         unchanged = wanted == item.get("display_value", item["value"]) and _stored_matches(
             item["raw_value"], typed_number, currency_symbol=currency_symbol,
@@ -2047,10 +2055,32 @@ def _validate_override_requests(
     return norm_ov, norm_rst
 
 
+def _refuse_overprecise_overrides(fields: list[dict], overrides: dict[str, str], resets: list[str]) -> None:
+    """Refuse to recalculate while a kept manual override holds digits its format does not show.
+
+    Another program can save such a number. Keeping the override would round it, so the person must
+    replace or reset each one by name. The desktop reads the field names from this message.
+    """
+    held = []
+    for item in fields:
+        meta = item.get("meta") or {}
+        if meta.get("calculation") is not None and meta.get("overridden") and \
+                item["name"] not in overrides and item["name"] not in resets and \
+                _holds_hidden_precision(meta, item.get("raw_value", "")):
+            held.append(f"'{item['name']}'")
+    if held:
+        _refuse(
+            "FORM_UNSUPPORTED_FIELD",
+            f"Manual overrides saved with more decimal places than they show: {', '.join(held)}. "
+            "Replace or reset each one by name, then preview again. No copy was written.",
+        )
+
+
 def _run_document_calcs(pdf, fields: list[dict], proposed_values: dict[str, object],
                         overrides: object, reset_overrides: object,
                         typed_numbers: dict[str, str]) -> dict | None:
     norm_ov, norm_rst = _validate_override_requests(fields, overrides, reset_overrides)
+    _refuse_overprecise_overrides(fields, norm_ov, norm_rst)
     has_calcs = any((f.get("meta") or {}).get("calculation") is not None for f in fields)
     if not has_calcs and not norm_ov and not norm_rst and not typed_numbers:
         return None
@@ -2166,7 +2196,8 @@ def _apply_saved_precision(fields: list[dict], calc_inputs: list[dict], proposed
                         f"Field '{name}' has more decimal places than it shows. Enter a rounded value "
                         "or use a supported Acrobat calculation chain.",
                     )
-                if proposed_values[name] == by_name[name]["value"]:
+                # Only an exact zero can match a signed zero's logical value here, and it changes what is printed.
+                if proposed_values[name] == by_name[name]["value"] and _signed_input_display(by_name[name]) is None:
                     _refuse("FORM_INVALID_VALUE", "The form field already has that value.")
         if name in chain:
             entry["trust_raw"] = True
@@ -2383,8 +2414,12 @@ def _edited(command: dict, *, apply: bool, batch: bool = False) -> dict:
         typed_storage = calc_res["typed_storage"] if calc_res is not None else {}
         saved_c_actions: dict[str, str] = {}
         cleared_c_actions: set[str] = set()
+        # Replaced overrides, and every total computed from one (records come in dependency order).
+        replaced = set(norm_ov)
         if calc_res is not None:
             for rec in calc_res["calculated"]:
+                if not replaced.isdisjoint(rec["dependencies"]):
+                    replaced.add(rec["name"])
                 c_item = by_name[rec["name"]]
                 new_val = _ascii(rec["formatted_value"])
                 displayed = c_item.get("display_value", c_item["value"])
@@ -2428,7 +2463,7 @@ def _edited(command: dict, *, apply: bool, batch: bool = False) -> dict:
                 # raw precision itself. Save the number used by the evaluator even if its /AP is unchanged.
                 name = rec["name"]
                 save_value = exact
-                if save_value is None and (name in calc_res["external_operands"] or name in norm_ov):
+                if save_value is None and (name in calc_res["external_operands"] or name in replaced):
                     save_value = stored_number_text(new_val, fmeta.get("format"))
                 if save_value is not None:
                     calc_storage[name] = save_value

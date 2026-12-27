@@ -20,6 +20,7 @@ from reportlab.pdfgen.canvas import Canvas
 from workpaper_engine.form_author import form_author_apply, form_author_preview
 from workpaper_engine.form_calc import evaluate_form, format_decimal, signed_zero_text
 from workpaper_engine.form_copy import (
+    FormCopyRefusal,
     form_batch_apply,
     form_batch_preview,
     form_calc_preview,
@@ -205,6 +206,18 @@ def test_total_saved_unsigned_by_an_earlier_version_is_repaired_on_recalculation
     assert row["combined_total"]["before"] == "$0.00" and row["combined_total"]["after"] == "-$0.00"
     assert row["combined_total"]["changed"]
 
+    # Save a recalculated copy, then read the repaired box back from the file.
+    out = tmp_path / "repaired.pdf"
+    _, applied = _batch(external, out, {"opt_credit": "0.00"})
+    saved_row = {r["name"]: r for r in applied["recalculated"]}["combined_total"]
+    assert (saved_row["before"], saved_row["after"]) == ("$0.00", "-$0.00")
+    assert _stored(out)["combined_total"] == "-0.004"
+    assert _painted(out, "combined_total") == _painted_raw(out, "combined_total") == "-$0.00"
+    assert _values(out)["combined_total"] == "-$0.00"
+    quiet = form_calc_preview({"path": str(out), "source_sha256": _sha(out)})["recalculated"]
+    assert all(not r["changed"] for r in quiet)
+    assert _stored(external)["combined_total"] == "-0.004" and _painted(external, "combined_total") == "$0.00"
+
 
 def test_total_without_its_calculation_script_keeps_the_rounding_contract(tmp_path):
     saved = {key: value for key, value in ACROBAT_SAVED.items() if key != "total_expenses"}
@@ -213,7 +226,7 @@ def test_total_without_its_calculation_script_keeps_the_rounding_contract(tmp_pa
     _batch(external, out, {"rent": "-1250"})
     # Nothing vouches for the saved precision, so wages count as $1,845.50 and the total is a true zero.
     assert _painted(out, "combined_total") == "$0.00" == _values(out)["combined_total"]
-    assert Decimal(_stored(out)["combined_total"]) == 0
+    assert _stored(out)["combined_total"] == "0"  # raw text: Decimal would also accept "-0"
 
 
 def _three(folder: Path, style: str) -> Path:
@@ -252,7 +265,7 @@ def test_controls_around_zero_in_both_negative_styles(tmp_path, style, b_stored,
     expected = total_text[1 if style == "parens" else 0]
     assert {row["name"]: row for row in preview["recalculated"]}["tot"]["after"] == expected
     assert _painted(out, "tot") == expected == _values(out)["tot"]
-    assert Decimal(_stored(out)["tot"]) == Decimal(total_stored)
+    assert _stored(out)["tot"] == total_stored
     assert _stored(out)["b"] == b_stored  # the untouched input keeps its saved number
     again = {row["name"]: row for row in form_calc_preview({"path": str(out), "source_sha256": _sha(out)})["recalculated"]}
     assert again["tot"]["before"] == again["tot"]["after"] == expected and not again["tot"]["changed"]
@@ -287,8 +300,45 @@ def test_typed_and_saved_inputs_keep_their_unsigned_text(tmp_path):
     assert all("display_before" not in reply["changes"][0] for reply in (preview, applied))
     assert _painted(out, "a") == "$0.00" == _values(out)["a"]
     assert "display_value" not in _listing(out)["a"]
-    assert Decimal(_stored(out)["a"]) == 0
-    assert _painted(out, "tot") == "$0.00" and Decimal(_stored(out)["tot"]) == 0
+    assert _stored(out)["a"] == "0"
+    assert _painted(out, "tot") == "$0.00" and _stored(out)["tot"] == "0"
+
+
+@pytest.mark.parametrize("style", ["minus", "parens"])
+@pytest.mark.parametrize("exact", [False, True], ids=["default", "opt-in"])
+@pytest.mark.parametrize("chained", [False, True], ids=["alone", "in-chain"])
+def test_typing_zero_over_a_printed_signed_zero_is_a_real_edit(tmp_path, style, exact, chained):
+    fmt = CUR2_PARENS if style == "parens" else CUR2
+    form = _author(tmp_path, [{"name": "a", "default_value": "1.00", "format": fmt}] + (
+        [{"name": "b", "default_value": "2.00"}, _locked("tot", {"op": "sum", "fields": ["a", "b"]})] if chained else []))
+    signed = _neg(style, "$0.00")
+    external = _external_save(form, tmp_path / "external.pdf", {"a": ("-0.004", signed)})
+    source_bytes = external.read_bytes()
+    listed = _listing(external)["a"]
+    assert (listed["value"], listed["display_value"]) == ("$0.00", signed)
+
+    command = {"path": str(external), "source_sha256": _sha(external), "include_images": False,
+               "preserve_input_precision": exact, "changes": [{"page_index": 0, "field_id": listed["id"], "value": "0.00"}]}
+    form_calc_preview(command)
+    preview = form_batch_preview(command)
+    out = tmp_path / "zero.pdf"
+    applied = form_batch_apply({**command, "preview_id": preview["preview_id"], "output_path": str(out)})
+    for reply in (preview, applied):
+        row = reply["changes"][0]
+        assert (row["before"], row["display_before"], row["after"]) == ("$0.00", signed, "$0.00")
+    assert _stored(out)["a"] == "0" and _painted(out, "a") == "$0.00"
+    assert "display_value" not in _listing(out)["a"]
+    if chained:
+        assert _stored(out)["tot"] == "2" and _painted(out, "tot") == "$2.00"
+    assert external.read_bytes() == source_bytes
+
+    # Zero over a true zero is still no change, and so is the same small negative.
+    again = {**command, "path": str(out), "source_sha256": _sha(out),
+             "changes": [{"page_index": 0, "field_id": _listing(out)["a"]["id"], "value": "0.00"}]}
+    same = {**command, "changes": [{**command["changes"][0], "value": "-0.004"}]}
+    for unchanged in (again, same):
+        with pytest.raises(FormCopyRefusal, match="already has that value"):
+            form_batch_preview(unchanged)
 
 
 def _chain_fields(fmt: dict, a: str, b: str, **extra) -> list[dict]:

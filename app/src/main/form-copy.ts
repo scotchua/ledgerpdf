@@ -92,10 +92,14 @@ function formError(reason: string | undefined): Error {
       return new Error('This PDF is protected or has forms this editor cannot safely change. The original was not modified.')
     case 'FORM_PROTECTED_FIELD':
       return new Error('This form contains a protected field. Its value was not read or changed.')
-    case 'FORM_UNSUPPORTED_FIELD':
+    case 'FORM_UNSUPPORTED_FIELD': {
+      const held = /Manual overrides saved with more decimal places than they show: (.+)\. Replace or reset each one/.exec(reason ?? '')?.[1]
+      if (held) return new Error(`These manual overrides are saved with more decimal places than they show: ${held}. ` +
+        'Open each one and choose Queue override or Reset to calculated, then preview again. No copy was written.')
       if (/no ordinary AcroForm/i.test(reason ?? '')) return new Error('This PDF has no ordinary native form fields to fill.')
       if (/grouped widget/i.test(reason ?? '')) return new Error('This form groups several widgets under one field; exact single-widget editing is unavailable.')
       return new Error('This form has a field that cannot be read or filled safely here, so nothing was filled. The original was not changed.')
+    }
     case 'FORM_SOURCE_CHANGED':
       return new Error('The saved PDF changed. Choose it again before filling a form.')
     case 'FORM_INVALID_VALUE':
@@ -178,7 +182,8 @@ function batchPlan(raw: unknown, source: SourceGrant, allowEmpty = false): FormB
     const original = listing?.fields.find(field => field.id === item.field_id)
     if (!listing || listing.source_sha256 !== plan.source_sha256 || !original ||
         typeof original.value !== typeof item.value ||
-        (original.value === item.value && !(plan.preserve_input_precision && original.display_value !== undefined)))
+        // Like the workspace, compare with what the box shows: 0.00 is a real edit of a printed -0.00.
+        (original.display_value ?? original.value) === item.value)
       throw new Error('The form field queue changed. Read the page and queue it again.')
   }
   const listedFields = [...source.listings.values()].flatMap(l => l.fields)

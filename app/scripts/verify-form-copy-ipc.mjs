@@ -31,6 +31,9 @@ const preview = { source_sha256: sha, page_count: 2, page_index: 0,
   field_id: field.id, before: 'DRAFT', after: 'FINAL', rect,
   preview_id: 'preview-1', before_png: png, after_png: png,
   privatePath: '/secret/source.pdf' }
+// The exact refusal text from _refuse_overprecise_overrides in engine/workpaper_engine/form_copy.py.
+const heldOverrides = "FORM_UNSUPPORTED_FIELD: Manual overrides saved with more decimal places than they show: 'tot', 'alt'. " +
+  'Replace or reset each one by name, then preview again. No copy was written.'
 const source = path.join(root, 'source.pdf')
 const output = path.join(root, 'filled.pdf')
 let mode = ''
@@ -60,6 +63,7 @@ try {
       showSaveDialog: async () => cancelSave ? { canceled: true, filePath: '' } : (() => { throw Error('unexpected dialog') })() },
     runEngine: async command => {
       lastCommand = command
+      if (mode === 'override' && command.cmd !== 'form_fields') return { ok: false, error: heldOverrides }
       if (command.cmd === 'form_calc_preview')
         return { ok: true, result: { source_sha256: sha, page_count: 2, order: [], recalculated: [] } }
       if (command.cmd === 'form_fields' && mode === 'signed')
@@ -309,6 +313,56 @@ try {
   assert.equal(clearPreview.changes[0].after, '')
   assert.deepEqual(await call('batchSave', id, clearSigned, clearPreview.preview_id),
     { output, outputSha256: outputSha })
+
+  // Zero over a printed -0.00 is a real edit in the default mode too, not a stale queue.
+  for (const flag of [{}, { preserve_input_precision: false }]) {
+    const zeroEdit = { source_sha256: sha, changes: unsignedEdit.changes, ...flag }
+    await call('calcPreview', id, zeroEdit)
+    assert.equal(lastCommand.cmd, 'form_calc_preview')
+    const zeroPreview = await call('batchPreview', id, zeroEdit)
+    assert.equal(lastCommand.preserve_input_precision, flag.preserve_input_precision)
+    assert.equal(zeroPreview.changes[0].display_before, '-0.00')
+    assert.equal(zeroPreview.changes[0].after, '0.00')
+    assert.deepEqual(await call('batchSave', id, zeroEdit, zeroPreview.preview_id),
+      { output, outputSha256: outputSha })
+  }
+  // Retyping the printed text is no change, and a stale revision is still refused, in every mode.
+  for (const flag of [{}, { preserve_input_precision: false }, { preserve_input_precision: true }]) {
+    const beforeRefusal = lastCommand
+    const printed = { ...flag, source_sha256: sha, changes: [{ ...unsignedEdit.changes[0], value: '-0.00' }] }
+    const stale = { ...flag, source_sha256: 'c'.repeat(64), changes: unsignedEdit.changes }
+    for (const name of ['calcPreview', 'batchPreview', 'batchSave']) {
+      await assert.rejects(call(name, id, printed, 'batch-1'), /queue changed/)
+      await assert.rejects(call(name, id, stale, 'batch-1'), /saved PDF changed/)
+    }
+    assert.equal(lastCommand, beforeRefusal, 'a refused signed zero queue reached engine')
+  }
+  mode = 'precision'
+  id = await choose()
+  await call('fields', id, 0)
+  for (const preserve_input_precision of [false, true])
+    await assert.rejects(call('batchPreview', id, { source_sha256: sha, preserve_input_precision,
+      changes: [{ page_index: 0, field_id: field.id, value: '200.00' }] }), /queue changed/,
+    'an unchanged ordinary number entered the queue')
+
+  // An override with hidden digits names each field and the two controls that resolve it.
+  mode = ''
+  id = await choose()
+  await call('fields', id, 0)
+  await call('fields', id, 1)
+  const beforeHeld = applyCalls
+  const heldMessage = /: 'tot', 'alt'\. Open each one and choose Queue override or Reset to calculated/
+  for (const preserve_input_precision of [false, true]) {
+    const plan = { ...packet, preserve_input_precision }
+    mode = ''
+    const pinned = await call('batchPreview', id, plan)
+    mode = 'override'
+    await assert.rejects(call('batchSave', id, plan, pinned.preview_id), heldMessage)
+    await assert.rejects(call('calcPreview', id, plan), heldMessage)
+    await assert.rejects(call('batchPreview', id, plan), heldMessage)
+  }
+  await assert.rejects(call('preview', id, { ...change, page_index: 1, field_id: second.id }), heldMessage)
+  assert.equal(applyCalls, beforeHeld, 'a refused override was published')
   mode = ''
 
   const huge = path.join(root, 'huge.pdf')
@@ -316,7 +370,7 @@ try {
   await truncate(huge, 128 * 1024 * 1024 + 1)
   process.env.WPT_DEV_FORM_COPY_SOURCE = huge
   await assert.rejects(call('open'), /128 MiB/)
-  console.log('PASS form copy IPC: reply whitelist, batch plan, precision and signed display binding, cancel/retry, size and stale guards')
+  console.log('PASS form copy IPC: reply whitelist, batch plan, precision and signed display binding, override refusal, cancel/retry, size and stale guards')
 } finally {
   delete process.env.WPT_DEV_FORM_COPY_SOURCE
   delete process.env.WPT_DEV_FORM_COPY_SAVE
