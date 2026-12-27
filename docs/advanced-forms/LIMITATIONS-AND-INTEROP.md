@@ -65,6 +65,7 @@ LedgerPDF emits `AFSimple_Calculate("SUM", …)` only when **all** of the follow
 
 - The third-pass `/AA /C` gate changes authoring only (`form_author.py`, `form_calc.py`). Its separate MCP reply guard changes (`FM3-1`, `FM3-2`) do not alter engine fill or copy.
 - Fill and copy (`form_copy.py`) never generate new `/AA /C`. On override they strip `/AA /C` and store it as `saved_c_action` in `/LedgerCalc`. On `reset_overrides` they restore the saved script if it still matches the script allowlist (`test_override_and_reset_restores_aa_c_byte_identically`). Fill does not re-run the authoring eligibility graph or the magnitude bound.
+- If another program saves an active manual override with more decimal places than its format shows, fill, calculation preview and save refuse the form until each such override is explicitly replaced or reset (`test_override_with_hidden_digits_refuses_other_edits`).
 - PDFs authored before this patch may carry `/AA /C` on fields this patch would now suppress (products, upstream sums more than one level from a LedgerPDF-only calculation). They are not rewritten.
 
 ### External Calculation Gate Tests

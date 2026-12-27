@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 from hashlib import sha256
+from itertools import permutations
 import json
 from pathlib import Path
 import shutil
@@ -31,10 +33,12 @@ def _fields(path: Path) -> dict:
     return {f.get("name", f["label"]): f for f in form_fields({"path": str(path), "page_index": 0})["fields"]}
 
 
-def _fill(src: Path, out: Path, values: dict) -> None:
+def _fill(src: Path, out: Path, values: dict, *, keep_precision: bool = False) -> None:
     ids = _fields(src)
     base = {"path": str(src), "source_sha256": _sha(src),
             "changes": [{"page_index": 0, "field_id": ids[k]["id"], "value": v} for k, v in values.items()]}
+    if keep_precision:
+        base["preserve_input_precision"] = True
     preview = form_batch_preview(base)
     form_batch_apply({**base, "preview_id": preview["preview_id"], "output_path": str(out)})
 
@@ -120,6 +124,62 @@ def form04_signature_box_signed_in_acrobat():
         return seen
 
 
+def _numeric_boxes(path: Path) -> dict:
+    """Read the fixed corpus directly. Do not infer an appearance by reformatting /V."""
+    boxes = {}
+    with pikepdf.open(path) as pdf:
+        for field in pdf.Root.AcroForm.Fields:
+            name = str(field.T)
+            assert name not in boxes, name
+            raw = str(field.get("/V", ""))
+            painted = []
+            for args, op in pikepdf.parse_content_stream(field.AP.N):
+                assert str(op) not in ("TJ", "'", '"'), (name, str(op))
+                if str(op) == "Tj":
+                    painted.append(str(args[0]))
+            boxes[name] = (Decimal(raw) if raw else None, "".join(painted))
+    return boxes
+
+
+def _check_cross_saves(captures: list[tuple[str, Path]]) -> None:
+    """Use each Acrobat save as both a starting point and an independent target."""
+    # Only change inputs. Copying calculated fields would hide a broken calculation chain.
+    inputs = {
+        "01_schedule_c_chained_sums": ("wages",),
+        "02_invoice_exact_product_and_total": ("qty_1", "price_1"),
+        "03_percent_rounding_and_cap": ("base_amt", "carryover", "statutory_cap", "tentative_ded"),
+    }
+    references = {path: _numeric_boxes(path) for _, path in captures}
+    original = {path: _sha(path) for path in references}
+    with tempfile.TemporaryDirectory(prefix="lpdf-resave-") as directory:
+        for name, keys in inputs.items():
+            variants = [path for form, path in captures if form == name]
+            assert len(set(variants)) >= 2, (name, "need distinct Acrobat saves")
+            for start, end in permutations(variants, 2):
+                changed = [key for key in keys if references[start][key][0] != references[end][key][0]]
+                assert changed, (name, start.name, end.name, "no input change")
+                source = start
+                for step, target in enumerate((end, start)):
+                    expected = references[target]
+                    edits = {key: "" if expected[key][0] is None else str(expected[key][0]) for key in changed}
+                    out = Path(directory) / f"{start.stem}-{end.stem}-{step}.pdf"
+                    before = _sha(source)
+                    _fill(source, out, edits, keep_precision=True)
+                    context = (name, start.name, end.name, step)
+                    assert _sha(source) == before, (context, "source changed")
+                    saved = _numeric_boxes(out)
+                    assert saved.keys() == expected.keys(), (context, "saved field set changed")
+                    for key, value in saved.items():
+                        assert value == expected[key], (context, key, value, expected[key])
+                    fields = _fields(out)
+                    assert fields.keys() == expected.keys(), (context, "listed field set changed")
+                    for key, field in fields.items():
+                        displayed = field.get("display_value", field["value"])
+                        assert displayed == expected[key][1], (context, key, displayed, expected[key][1])
+                    source = out
+    assert all(_sha(path) == digest for path, digest in original.items()), "Acrobat capture changed"
+
+
 def form05_same_results_on_the_fixed_forms():
     cases = [("01_schedule_c_chained_sums", {}), ("01_schedule_c_chained_sums", {"wages": "51000.00"}),
              ("02_invoice_exact_product_and_total", {}), ("02_invoice_exact_product_and_total", {"qty_1": "15"}),
@@ -127,31 +187,59 @@ def form05_same_results_on_the_fixed_forms():
              ("03_percent_rounding_and_cap", {"tentative_ded": "12000.00"}),
              ("03_percent_rounding_and_cap", {"statutory_cap": ""}),
              ("03_percent_rounding_and_cap", {"base_amt": "200.554"}),
+             ("03_percent_rounding_and_cap", {"base_amt": "200.554", "carryover": "0.004"}),
+             ("03_percent_rounding_and_cap", {"base_amt": "-0.004", "carryover": "-0.004"}),
+             ("03_percent_rounding_and_cap", {"base_amt": "0.004", "carryover": "-0.004"}),
+             ("03_percent_rounding_and_cap", {"base_amt": "100.554", "carryover": "0.004"}),
+             ("03_percent_rounding_and_cap", {"base_amt": "1.995", "carryover": "-0.005"}),
              ("04_ledgerpdf_only_tax_worksheet", {}),
+             ("04_ledgerpdf_only_tax_worksheet", {"opt_credit": "625.00"}),
              ("04_ledgerpdf_only_tax_worksheet", {"gross_income": "120000.00"})]
     seen, wrong = [], []
+    captures = []
     with tempfile.TemporaryDirectory(prefix="lpdf-form05-") as folder:
         for index, (name, edits) in enumerate(cases):
             src, theirs, ours = (Path(folder) / f"{kind}{index}.pdf" for kind in ("case", "acrobat", "ledger"))
             shutil.copy2(CORPUS / f"{name}.pdf", src)
             run(src, f"var e={json.dumps(edits)};for(var k in e)this.getField(k).value=e[k];this.calculateNow();", theirs)
+            if not name.startswith("04"):
+                captures.append((name, theirs))
+            keep_precision = "base_amt" in edits
             if edits:
-                _fill(src, ours, edits)
+                _fill(src, ours, edits, keep_precision=keep_precision)
             else:
                 ours = src
-            pair = [{k: f["value"] for k, f in _fields(path).items()} for path in (ours, theirs)]
+            listings = [_fields(path) for path in (ours, theirs)]
+            pair = [{k: f["value"] for k, f in listing.items()} for listing in listings]
+            local, adobe = _numeric_boxes(ours), _numeric_boxes(theirs)
+            assert local.keys() == adobe.keys() == _numeric_boxes(src).keys() == pair[0].keys() == pair[1].keys()
+            # Logical values can agree even if both listings hide a painted minus.
+            # Check each listing independently against its own appearance stream.
+            for listing, boxes in zip(listings, (local, adobe)):
+                for key, field in listing.items():
+                    displayed = field.get("display_value", field["value"])
+                    assert displayed == boxes[key][1], (name, key, displayed, boxes[key][1])
+            if "carryover" in edits and edits["base_amt"] == "200.554":
+                assert local["ded_total"] == (Decimal("15200.558"), "$15,200.56"), local
             if name.startswith("04") and edits:
                 # Acrobat has no built-in subtraction, percentage or fallback, so these boxes are labeled
                 # "LedgerPDF only": Acrobat leaves them alone and LedgerPDF works them out on reopening.
                 stale = [k for k in pair[0] if pair[0][k] != pair[1][k]]
                 redone = form_calc_preview({"path": str(theirs), "source_sha256": _sha(theirs)})["recalculated"]
-                assert stale == ["net_income", "tax_due", "eff_rate"], stale
-                assert {r["name"]: r["after"] for r in redone}.items() <= pair[0].items(), redone
+                expected = {"eff_credit"} if "opt_credit" in edits else {"net_income", "tax_due", "eff_rate"}
+                assert set(stale) == {k for k in local if local[k] != adobe[k]} == expected, stale
+                calculated = {"net_income", "tax_due", "eff_rate", "eff_credit"}
+                assert len(redone) == len(calculated)
+                assert {r["name"]: r["after"] for r in redone} == {k: pair[0][k] for k in calculated}, redone
+                if "opt_credit" in edits:
+                    assert local["eff_credit"] == (Decimal("625"), "$625.00")
                 seen.append({"form": name, "edit": edits, "ledgerpdf_only": stale})
                 continue
-            row = {"form": name, "edit": edits, "different": {k: [pair[0][k], pair[1][k]] for k in pair[0] if pair[0][k] != pair[1][k]}}
+            assert local == adobe, {k: (local[k], adobe[k]) for k in local if local[k] != adobe[k]}
+            row = {"form": name, "edit": edits, "preserve_input_precision": keep_precision, "different": {k: [pair[0][k], pair[1][k]] for k in pair[0] if pair[0][k] != pair[1][k]}}
             seen.append(row)
             wrong += [row] if row["different"] else []
+        _check_cross_saves(captures)
     assert not wrong, wrong
     return seen
 

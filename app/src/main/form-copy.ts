@@ -92,10 +92,14 @@ function formError(reason: string | undefined): Error {
       return new Error('This PDF is protected or has forms this editor cannot safely change. The original was not modified.')
     case 'FORM_PROTECTED_FIELD':
       return new Error('This form contains a protected field. Its value was not read or changed.')
-    case 'FORM_UNSUPPORTED_FIELD':
+    case 'FORM_UNSUPPORTED_FIELD': {
+      const held = /Manual overrides saved with more decimal places than they show: (.+)\. Replace or reset each one/.exec(reason ?? '')?.[1]
+      if (held) return new Error(`These manual overrides are saved with more decimal places than they show: ${held}. ` +
+        'Open each one and choose Queue override or Reset to calculated, then preview again. No copy was written.')
       if (/no ordinary AcroForm/i.test(reason ?? '')) return new Error('This PDF has no ordinary native form fields to fill.')
       if (/grouped widget/i.test(reason ?? '')) return new Error('This form groups several widgets under one field; exact single-widget editing is unavailable.')
       return new Error('This form has a field that cannot be read or filled safely here, so nothing was filled. The original was not changed.')
+    }
     case 'FORM_SOURCE_CHANGED':
       return new Error('The saved PDF changed. Choose it again before filling a form.')
     case 'FORM_INVALID_VALUE':
@@ -177,7 +181,9 @@ function batchPlan(raw: unknown, source: SourceGrant, allowEmpty = false): FormB
     const listing = source.listings.get(item.page_index)
     const original = listing?.fields.find(field => field.id === item.field_id)
     if (!listing || listing.source_sha256 !== plan.source_sha256 || !original ||
-        typeof original.value !== typeof item.value || original.value === item.value)
+        typeof original.value !== typeof item.value ||
+        // Like the workspace, compare with what the box shows: 0.00 is a real edit of a printed -0.00.
+        (original.display_value ?? original.value) === item.value)
       throw new Error('The form field queue changed. Read the page and queue it again.')
   }
   const listedFields = [...source.listings.values()].flatMap(l => l.fields)
@@ -241,6 +247,7 @@ function sameResets(a?: string[], b?: string[]): boolean {
 
 function sameBatch(a: FormBatchPlan, b: FormBatchPlan): boolean {
   return a.source_sha256 === b.source_sha256 &&
+    (a.preserve_input_precision ?? false) === (b.preserve_input_precision ?? false) &&
     a.changes.length === b.changes.length &&
     a.changes.every((item, index) =>
       item.page_index === b.changes[index].page_index &&
@@ -272,9 +279,10 @@ function nativeBatch(raw: unknown, plan: FormBatchPlan, source: SourceGrant): Fo
     if (!original || listing?.page_count !== result.page_count ||
         actual.page_index !== requested.page_index || actual.field_id !== requested.field_id ||
         actual.kind !== original.kind || actual.label !== original.label ||
-        actual.before !== original.value ||
+        actual.before !== original.value || actual.display_before !== original.display_value ||
         !valuesMatchFormRequest(original.kind, requested.value, actual.after, {
           format: original.format,
+          preserve_input_precision: plan.preserve_input_precision,
           date_format: original.date_format
         }) ||
         actual.rect.some((value, rectIndex) => value !== original.rect[rectIndex]))
@@ -295,7 +303,8 @@ function nativeBatchApply(raw: unknown, pin: NonNullable<SourceGrant['batchPrevi
         const original = pin.result.changes[index]
         return item.page_index !== original.page_index || item.field_id !== original.field_id ||
           item.label !== original.label || item.kind !== original.kind ||
-          item.before !== original.before || item.after !== original.after ||
+          item.before !== original.before || item.display_before !== original.display_before ||
+          item.after !== original.after ||
           item.rect.some((value, rectIndex) => value !== original.rect[rectIndex])
       }))
     throw new Error('The engine reported a save, but the new PDF could not be verified. Check the destination before trying again.')
@@ -547,6 +556,7 @@ export function registerFormCopyIpc({ assertTrusted, runEngine, dialog, hiddenDe
       path: source.canonical,
       source_sha256: knownSha,
       changes: plan.changes,
+      preserve_input_precision: plan.preserve_input_precision,
       ...(plan.overrides ? { overrides: plan.overrides } : {}),
       ...(plan.reset_overrides ? { reset_overrides: plan.reset_overrides } : {})
     })
@@ -572,12 +582,14 @@ export function registerFormCopyIpc({ assertTrusted, runEngine, dialog, hiddenDe
     const rawResult = await engine<unknown>({ cmd: 'form_batch_preview', path: source.canonical,
       source_sha256: plan.source_sha256, changes: plan.changes,
       include_images: true, preview_field_id: plan.preview_field_id,
+      preserve_input_precision: plan.preserve_input_precision,
       ...(plan.overrides ? { overrides: plan.overrides } : {}),
       ...(plan.reset_overrides ? { reset_overrides: plan.reset_overrides } : {}) })
     if (await sourceFor(event, id) !== source || source.generation !== generation)
       throw new Error('The form packet preview changed. Preview the queue again.')
     const result = nativeBatch(rawResult, plan, source)
     source.batchPreview = { plan: { source_sha256: plan.source_sha256, changes: plan.changes,
+      preserve_input_precision: plan.preserve_input_precision,
       ...(plan.overrides ? { overrides: plan.overrides } : {}),
       ...(plan.reset_overrides ? { reset_overrides: plan.reset_overrides } : {}) }, result }
     return result
@@ -612,6 +624,7 @@ export function registerFormCopyIpc({ assertTrusted, runEngine, dialog, hiddenDe
       const result = await engine<unknown>({ cmd: 'form_batch_apply', path: source.canonical,
         source_sha256: plan.source_sha256, changes: plan.changes,
         preview_id: pin.result.preview_id, output_path: output, include_images: false,
+        preserve_input_precision: plan.preserve_input_precision,
         ...(plan.overrides ? { overrides: plan.overrides } : {}),
         ...(plan.reset_overrides ? { reset_overrides: plan.reset_overrides } : {}) })
       const saved: FormCopySaved = { output, outputSha256: nativeBatchApply(result, pin, output) }
