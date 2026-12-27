@@ -11,6 +11,8 @@ import io
 import os
 import re
 import statistics
+import sys
+from decimal import Decimal
 from pathlib import Path
 
 import pikepdf
@@ -33,8 +35,6 @@ def _refuse(code: str, message: str) -> None:
     raise TableExportRefusal(code, message)
 
 
-NUMBER_FMT = '#,##0.00;(#,##0.00)'
-PERCENT_FMT = '0.00%'
 BARE_FMT = '0'
 
 # The widest ordinary space between two words, in average letter widths.
@@ -46,8 +46,8 @@ _LEADER = re.compile(r"[._\u2026\u00b7]+")
 _ZERO_DASH = re.compile(r"[$(]?\s*[-\u2012-\u2015\u2212]\s*\)?")
 
 
-def _number(text: str) -> tuple[int | float, str] | None:
-    """(value, cell format) for a figure, or None when the text is not one.
+def _figure(text: str) -> tuple[Decimal, str] | None:
+    """Exact value and cell format for a printed figure.
 
     Digits with no comma, decimal, currency or sign are more often an account
     number or a count than an amount, so they keep their printed form. A space
@@ -55,7 +55,7 @@ def _number(text: str) -> tuple[int | float, str] | None:
     digits, or beside a dash, may be the gap between two columns.
     """
     text = text.strip().replace("\u2212", "-")
-    if re.search(r"[\d.,]\s+[\d.,]|-\s|\s-$", text):
+    if re.search(r"[\d.,]\s+[\d.,]|(?<!\$)-\s|\s-$", text):
         return None
     compact = text.replace(" ", "")
     match = _FIGURE.fullmatch(compact)
@@ -70,13 +70,33 @@ def _number(text: str) -> tuple[int | float, str] | None:
         # Excel would drop leading zeros and anything past 15 digits.
         if len(digits) > 15 or (len(digits) > 1 and digits[0] == "0"):
             return None
-        return int(digits), BARE_FMT
-    value = float(digits.replace(",", ""))
-    if "%" in after:
-        value /= 100
-    if "-" in before or "(" in before or after == "-":
-        value = -value
-    return value, PERCENT_FMT if "%" in after else NUMBER_FMT
+        return Decimal(digits), BARE_FMT
+    negative = "-" in before or "(" in before or after == "-"
+    percent = "%" in after
+    value = Decimal(("-" if negative else "") + digits.replace(",", "") + ("e-2" if percent else ""))
+    places = max(2, len(digits.partition(".")[2]))
+    fraction = "." + "0" * places
+    if percent:
+        return value, f"0{fraction}%"
+    pattern = f"#,##0{fraction}"
+    return value, f"{pattern};({pattern})"
+
+
+def _number(text: str) -> tuple[int | float, str] | None:
+    parsed = _figure(text)
+    if parsed is None:
+        return None
+    value, cell_format = parsed
+    if cell_format == BARE_FMT:
+        return int(value), cell_format
+    as_float = float(value)
+    # A decimal must survive Excel's 15 significant digits and normal float range.
+    if (value and abs(as_float) < sys.float_info.min) or Decimal(format(as_float, ".15g")) != value:
+        return None
+    # Excel limits custom format strings to 255 characters.
+    if len(cell_format) > 255:
+        return None
+    return as_float, cell_format
 
 
 def _dashes(parts: list[dict], elsewhere: list[dict], char: float, joined) -> list[dict]:
@@ -93,7 +113,7 @@ def _dashes(parts: list[dict], elsewhere: list[dict], char: float, joined) -> li
                 continue
             if (other["x1"] < b["x0"] if a is dash else other["x0"] > a["x1"]):
                 # Words of one string share a column unless the dash lines up with an amount.
-                if not joined(a, b) or (_number(other["text"]) and abs(other["x1"] - dash["x1"]) < 0.6 * char):
+                if not joined(a, b) or (_figure(other["text"]) and abs(other["x1"] - dash["x1"]) < 0.6 * char):
                     return True
         return False
 
@@ -118,9 +138,10 @@ def _dashes(parts: list[dict], elsewhere: list[dict], char: float, joined) -> li
         if not re.fullmatch(r"[-\u2012-\u2015\u2212]", dash["text"]):
             continue
         low, high = parts[i - 1] if i else None, parts[i + 1] if i + 1 < len(parts) else None
-        left = low and _number(low["text"])
-        right = high and _number(high["text"])
-        after = high and close(dash, high, dash)
+        left = low and _figure(low["text"])
+        right = high and _figure(high["text"])
+        after = high and (close(dash, high, dash) or (
+            high["text"].startswith("$") and joined(dash, high) and not zero(dash, dash, high)))
         before = low and close(low, dash, dash)
         if left and right:
             # An aging heading such as 31 - 60 is one label.
@@ -136,10 +157,17 @@ def _dashes(parts: list[dict], elsewhere: list[dict], char: float, joined) -> li
             sure(dash, high)
             dash["text"] = "-"
             join(i, 2, "")
+        elif before and low["text"] == "$" and right and high["text"][0] in ".0123456789" and \
+                not zero(dash, dash, high):
+            sure(low, dash)
+            dash["text"] = "-"
+            join(i - 1, 2, "")
         elif before and left and left[1] != BARE_FMT and not after and low["text"][-1] in "0123456789.":
             sure(low, dash)
             dash["text"] = "-"
             join(i - 1, 2, "")
+        elif high and high["text"].startswith("$") and not zero(dash, dash, high):
+            sure(dash, high)
     return parts
 
 
@@ -157,7 +185,7 @@ def _rows(words: list[dict]) -> list[list[dict]]:
     gap = 1.5 * char
 
     def figure(text: str) -> bool:
-        return _number(text) is not None or _ZERO_DASH.fullmatch(text) is not None
+        return _figure(text) is not None or _ZERO_DASH.fullmatch(text) is not None
 
     lines: list[list[dict]] = []
     anchor = None
@@ -184,13 +212,14 @@ def _rows(words: list[dict]) -> list[list[dict]]:
         row: list[dict] = []
         for part in parts:
             last = row[-1] if row else None
-            opens = part["text"] in ("$", "(", "$(", "($", "-$")
-            amount = "$" in part["text"] or (_number(part["text"]) or (0, BARE_FMT))[1] != BARE_FMT
+            opens = part["text"] in ("$", "(", "$(", "($", "-$", "$-")
+            amount = "$" in part["text"] or (_figure(part["text"]) or (0, BARE_FMT))[1] != BARE_FMT
             starts_figure = opens or figure(part["text"])
             # A currency sign is often printed at the far edge of its column.
             near = last is not None and part["x0"] - last["x1"] <= (
                 2 * char if joined(last, part) else WORD_SPACE * char if amount else gap)
-            if last and (last["text"] == "$" or (near and not (figure(last["text"]) and starts_figure))):
+            if last and (last["text"] in ("$", "-$", "$-") or
+                         (near and not (figure(last["text"]) and starts_figure))):
                 last["text"] += f" {part['text']}"
                 last["x1"] = max(last["x1"], part["x1"])
                 last["last"] = part["last"]
@@ -237,7 +266,7 @@ def _grid(rows: list[list[dict]]) -> list[list[str | None]]:
                 at = max(range(len(columns)), key=lambda i: _overlap(cell, columns[i]))
             if out[at] is None:
                 out[at] = cell["text"]
-            elif _number(cell["text"]) or _number(out[at]):
+            elif _figure(cell["text"]) or _figure(out[at]):
                 # Two cells in one place would run a figure into its neighbor.
                 _refuse("NO_TABLE", "The columns on this page could not be told apart. No workbook was written.")
             else:
@@ -316,7 +345,7 @@ def table_export(command: dict) -> dict:
     grid = _grid(rows)
     n_rows = len(grid)
     n_cols = len(grid[0])
-    formatted = [any((_number(text) or (0, BARE_FMT))[1] != BARE_FMT for text in row if text)
+    formatted = [any((_figure(text) or (0, BARE_FMT))[1] != BARE_FMT for text in row if text)
                  for row in grid]
 
     def year(value) -> bool:

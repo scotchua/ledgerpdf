@@ -40,6 +40,7 @@ from decimal import (
 )
 import json
 import re
+import zlib
 from typing import Any
 
 
@@ -50,6 +51,8 @@ MAX_FORMULA_CHARS = 512
 MAX_AST_NODES = 128
 MAX_AST_DEPTH = 16
 MAX_LEDGER_META_BYTES = 65536
+MAX_REPORT_AP_BYTES = 64 * 1024
+MAX_REPORT_AP_TOTAL_BYTES = 8 * 1024 * 1024
 LEDGER_CALC_VERSION = 1
 
 _ENGLISH_MONTHS = (
@@ -1358,7 +1361,8 @@ def shown_number_text(stored: str, fmt: dict[str, Any] | None) -> str:
 
 
 _RE_SAVED_FORMAT = re.compile(
-    r'AF(?:Number_Format\(([0-6]), ([01]), ([02]), 0, "([^"]*)", true|Percent_Format\(([0-6]), ([01]))\);')
+    r'AF(?:Number_Format\(([0-6]),\s*([01]),\s*([02]),\s*0,\s*"([^"]*)",\s*true'
+    r'|Percent_Format\(([0-6]),\s*([01]))\);')
 
 
 def _entry(node: Any, key: str | int) -> Any:
@@ -1372,10 +1376,12 @@ def _entry(node: Any, key: str | int) -> Any:
 def format_from_actions(field: Any) -> dict[str, Any] | None:
     """The number or percent format a box's own Acrobat action states, for files without /LedgerCalc.
 
-    Flattened exports, assembled packages and other programs keep the box and drop that record. Only a
-    script this module would write itself is recognized."""
+    Flattened exports, assembled packages and other programs keep the box and drop that record.
+    Recognizes the supported allowlisted number and percent formats with their permitted spacing."""
     code = str(_entry(_entry(_entry(field, "/AA"), "/F"), "/JS"))
-    match = _RE_SAVED_FORMAT.fullmatch(code)
+    if not is_allowlisted_action_script("F", code):
+        return None
+    match = _RE_SAVED_FORMAT.fullmatch(code.strip())
     if match is None:
         return None
     decimals, separator, negative, symbol, pct_decimals, pct_separator = match.groups()
@@ -1384,35 +1390,95 @@ def format_from_actions(field: Any) -> dict[str, Any] | None:
            {"kind": "currency" if symbol else "number", "decimals": int(decimals), "thousands_sep": separator == "0",
             "negative_style": "parens" if negative == "2" else "minus", **({"currency_symbol": symbol} if symbol else {})})
     try:
-        fmt = normalize_format_spec(raw)
+        return normalize_format_spec(raw)
     except FormCalcError:
         return None
-    return fmt if _format_actions("text", fmt).get("F") == code else None
 
 
 _RE_SHOWN_RUN = re.compile(rb"\(((?:\\.|[^\\()])*)\)\s*Tj", re.DOTALL)
 
 
-def _printed_text(field: Any) -> str | None:
+class AppearanceReadBudget:
+    """Bound the decoded field appearances used for reporting one file."""
+
+    def __init__(self) -> None:
+        self.remaining = MAX_REPORT_AP_TOTAL_BYTES
+
+    def read(self, normal: Any) -> bytes | None:
+        from pikepdf import Array, Stream
+        from pypdf.generic import ArrayObject, StreamObject
+
+        limit = min(MAX_REPORT_AP_BYTES, self.remaining)
+        if limit <= 0:
+            return None
+        filters = _entry(normal, "/Filter")
+        if isinstance(filters, (Array, ArrayObject)):
+            if len(filters) != 1:
+                return None
+            filters = filters[0]
+        if filters is not None and (str(filters) != "/FlateDecode" or "/DecodeParms" in normal):
+            return None
+        # Raw bytes are already decoded for an unfiltered stream. Check their size before copying.
+        raw_limit = limit if filters is None else MAX_REPORT_AP_BYTES
+        if isinstance(normal, Stream):
+            length = _entry(normal, "/Length")
+            if type(length) is not int or not 0 <= length <= raw_limit:
+                return None
+            raw = normal.read_raw_bytes()
+        elif isinstance(normal, StreamObject):
+            # pypdf's public get_data() decodes the whole stream and caches the result.
+            raw = normal._data
+        else:
+            return None
+        if len(raw) > raw_limit:
+            return None
+        if filters is None:
+            self.remaining -= len(raw)
+            return raw
+        decoder = zlib.decompressobj()
+        try:
+            decoded = decoder.decompress(raw, limit)
+        except zlib.error:
+            self.remaining -= limit
+            return None
+        self.remaining -= len(decoded)
+        if decoder.eof and not decoder.unused_data:
+            return decoded
+        return None
+
+
+def _printed_text(field: Any, budget: AppearanceReadBudget) -> str | None:
     """The plain text a box's own appearance prints, or None when it cannot be read simply."""
     box = field if _entry(field, "/AP") is not None else _entry(_entry(field, "/Kids"), 0)
     normal = _entry(_entry(box, "/AP"), "/N")
     try:
         if hasattr(normal, "get_object"):
             normal = normal.get_object()
-        read = getattr(normal, "read_bytes", None) or getattr(normal, "get_data", None)
-        text = b"".join(_RE_SHOWN_RUN.findall(read()))
+        decoded = budget.read(normal)
+        if decoded is None:
+            return None
+        text = b"".join(_RE_SHOWN_RUN.findall(decoded))
     except Exception:  # noqa: BLE001 - a damaged appearance only means the saved value is reported as is
         return None
     text = text.replace(b"\\050", b"(").replace(b"\\051", b")")
     return re.sub(rb"\\([()\\])", rb"\1", text).decode("latin-1")
 
 
-def shown_field_text(field: Any, value: object) -> str:
+def shown_field_text(field: Any, value: object, budget: AppearanceReadBudget | None = None) -> str:
     """The saved value as the box prints it (0.21 as 21.00%), or as saved when it prints something else."""
     text = str(value)
-    shown = shown_number_text(text, format_from_actions(field) or format_from_actions(_entry(field, "/Parent")))
-    return shown if shown != text and _printed_text(field) == shown else text
+    fmt = format_from_actions(field) or format_from_actions(_entry(field, "/Parent"))
+    shown = shown_number_text(text, fmt)
+    if shown == text:
+        return text
+    printed = _printed_text(field, budget if budget is not None else AppearanceReadBudget())
+    if printed == shown:
+        return printed
+    if fmt and text.startswith("-") and shown == format_decimal(Decimal(0), fmt):
+        signed_zero = f"({shown})" if fmt["negative_style"] == "parens" else f"-{shown}"
+        if printed == signed_zero:
+            return printed
+    return text
 
 
 def _external_number_decimals(fmt: dict[str, Any] | None) -> int | None:

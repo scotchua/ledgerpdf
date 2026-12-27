@@ -7,6 +7,8 @@ tools/delivery_validation/verify_acrobat_forms.py.
 from hashlib import sha256
 from pathlib import Path
 import re
+from types import SimpleNamespace
+import zlib
 
 import pikepdf
 from pikepdf import Array, Name, String
@@ -267,3 +269,144 @@ def test_a_damaged_box_drawing_does_not_stop_the_other_readers(tmp_path, broken)
         pdf.save(damaged)
     (box,) = (a.get_object() for a in pypdf.PdfReader(str(damaged)).pages[0]["/Annots"])
     assert shown_field_text(box, box["/V"]) == "0.21"
+
+
+def test_a_copy_refuses_to_carry_through_clipped_digits(tmp_path):
+    form = _author(tmp_path, [{"name": "wages", "default_value": "125.00"}, {"name": "note"}])
+    with pikepdf.open(form, allow_overwriting_input=True) as pdf:
+        normal = pdf.Root.AcroForm.Fields[0].AP.N
+        data = re.sub(rb"(?m)/([A-Za-z0-9]+) [\d.]+ Tf", rb"/\1 12 Tf", normal.read_bytes())
+        data, placed = re.subn(rb"1 0 0 1 [\d.]+ [\d.]+ Tm", b"1 0 0 1 4 14 Tm", data)
+        data, clipped = re.subn(rb"1 1 ([\d.]+) [\d.]+ re\s+W\s+n", rb"1 1 \1 18 re W n", data)
+        assert (placed, clipped) == (1, 1)
+        normal.write(data)
+        pdf.save(form)
+    out = tmp_path / "next.pdf"
+    with pytest.raises(FormCopyRefusal, match="complete text"):
+        _fill(form, out, {"note": "Changed here"})
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("acrobat", [True, False])
+def test_an_amount_with_ink_matching_its_background_is_refused(tmp_path, acrobat):
+    if acrobat:
+        form = _author(tmp_path, [{"name": "wages", "format": MONEY, "default_value": "1"}])
+        saved = _acrobat_saved(form, "wages", "1250.75", "($1,250.75) Tj")
+        background, before, after = b"0.960999 0.968994 1 rg", b"\n0 g\n", b"\n1 g\n"
+    else:
+        saved = _author(tmp_path, [{"name": "wages", "default_value": "125.00"}])
+        background, before, after = b"0.961 0.969 1 rg", b"\n0 0 0 rg\n", b"\n1 1 1 rg\n"
+    with pikepdf.open(saved, allow_overwriting_input=True) as pdf:
+        normal = pdf.Root.AcroForm.Fields[0].AP.N
+        data = normal.read_bytes()
+        assert background in data and before in data
+        normal.write(data.replace(background, b"1 1 1 rg").replace(before, after))
+        pdf.save(saved)
+    with pytest.raises(FormCopyRefusal):
+        _values(saved)
+
+
+@pytest.mark.parametrize("library", ["pikepdf", "pypdf"])
+def test_reporting_caps_decoded_bytes_per_field(tmp_path, monkeypatch, library):
+    from workpaper_engine import form_calc
+
+    limits = []
+
+    class TrackingDecoder:
+        def __init__(self):
+            self.decoder = zlib.decompressobj()
+
+        def decompress(self, data, max_length=0):
+            limits.append(max_length)
+            return self.decoder.decompress(data, max_length)
+
+        def __getattr__(self, name):
+            return getattr(self.decoder, name)
+
+    monkeypatch.setattr(form_calc, "zlib", SimpleNamespace(decompressobj=TrackingDecoder, error=zlib.error),
+                        raising=False)
+    monkeypatch.setattr(form_calc, "MAX_REPORT_AP_BYTES", 512, raising=False)
+    form = _author(tmp_path, [{"name": "wages", "format": MONEY, "default_value": "1250.75"}])
+    with pikepdf.open(form, allow_overwriting_input=True) as pdf:
+        normal = pdf.Root.AcroForm.Fields[0].AP.N
+        normal.write(normal.read_bytes() + b"\n% " + b"test " * 150 + b"\n")
+        pdf.save(form)
+    with pikepdf.open(form) as pdf:
+        assert str(pdf.Root.AcroForm.Fields[0].AP.N.Filter) == "/FlateDecode"
+        if library == "pikepdf":
+            assert _page_form_values(pdf.pages[0].obj) == {"wages": "1250.75"}
+    if library == "pypdf":
+        from workpaper_engine.document_intelligence.analyzer import analyze_pdf
+
+        assert analyze_pdf(str(form)).pages[0].form_fields[0].value == "1250.75"
+    assert limits == [512]
+
+
+def test_reporting_caps_decoded_appearance_bytes_for_the_file(tmp_path, monkeypatch):
+    from workpaper_engine import form_calc
+    from workpaper_engine.production.preview import _collect_form_info
+
+    form = _author(tmp_path, [{"name": "wages", "format": MONEY, "default_value": "1250.75"},
+                              {"name": "rent", "format": MONEY, "default_value": "1450.25"}])
+    with pikepdf.open(form) as pdf:
+        first, second = [len(f.AP.N.read_bytes()) for f in pdf.Root.AcroForm.Fields]
+        monkeypatch.setattr(form_calc, "MAX_REPORT_AP_TOTAL_BYTES", first + second - 1, raising=False)
+        assert _collect_form_info(pdf)[2] == {"wages": "$1,250.75", "rent": "1450.25"}
+
+
+@pytest.mark.parametrize("reader", ["revision", "document intelligence"])
+def test_readers_report_changes_to_values_on_linked_field_parents(tmp_path, reader):
+    from workpaper_engine.document_intelligence.analyzer import analyze_pdf
+    from workpaper_engine.revision.diff_engine import compare_aligned_pair
+
+    source, before, after = (tmp_path / name for name in ("source.pdf", "before.pdf", "after.pdf"))
+    with pikepdf.new() as pdf:
+        pdf.add_blank_page()
+        pdf.add_blank_page()
+        pdf.save(source)
+    rect = [0.1, 0.1, 0.28, 0.03]
+    command = {"path": str(source), "expected_sha256": _sha(source), "preview_page_number": 1,
+               "fields": [{"kind": "text", "name": "rate", "page_number": 1, "rect": rect,
+                           "widgets": [{"page_number": n, "rect": rect} for n in (1, 2)],
+                           "default_value": "21%", "format": PERCENT}]}
+    form_author_apply({**command, "preview_id": form_author_preview(command)["preview_id"], "output_path": str(before)})
+    assert _fill(before, after, {"rate": "25%"}) == {"rate": "25.00%"}
+    with pikepdf.open(after) as pdf:
+        assert str(pdf.Root.AcroForm.Fields[0].V) == "0.25"
+        assert all("/V" not in page.Annots[0] for page in pdf.pages)
+    if reader == "revision":
+        assert compare_aligned_pair(before, after, 1, 1)["formsChanged"]
+        with pikepdf.open(after) as pdf:
+            assert _page_form_values(pdf.pages[1].obj) == {"rate": "25.00%"}
+    else:
+        for path, value in [(before, "21.00%"), (after, "25.00%")]:
+            assert [p.form_fields[0].value for p in analyze_pdf(str(path)).pages] == [value, value]
+
+
+@pytest.mark.parametrize("runs,expected", [
+    (r"(\050$0.00\051) Tj", "($0.00)"),
+    (r"(\($0.00\)) Tj", "($0.00)"),
+    ("($0.00) Tj", "$0.00"),
+])
+def test_reporting_uses_the_accounting_zero_printed_in_the_box(tmp_path, runs, expected):
+    form = _author(tmp_path, [{"name": "wages", "format": MONEY, "default_value": "1"}])
+    saved = _acrobat_saved(form, "wages", "-0.004", runs)
+    with pikepdf.open(saved) as pdf:
+        assert _page_form_values(pdf.pages[0].obj) == {"wages": expected}
+    (box,) = pypdf.PdfReader(str(saved)).pages[0]["/Annots"]
+    box = box.get_object()
+    assert shown_field_text(box, box["/V"]) == expected
+
+
+@pytest.mark.parametrize("fmt,script,raw,shown", [
+    (MONEY, 'AFNumber_Format(2,0,2,0,"$",true);', "1250.75", "$1,250.75"),
+    (PERCENT, "  AFPercent_Format(2,\t0);  ", "0.21", "21.00%"),
+])
+def test_allowlisted_format_action_spacing_does_not_prevent_filling(tmp_path, fmt, script, raw, shown):
+    form = _author(tmp_path, [{"name": "amount", "format": fmt, "default_value": "1"}])
+    saved = _acrobat_saved(form, "amount", raw, f"({shown}) Tj")
+    with pikepdf.open(saved, allow_overwriting_input=True) as pdf:
+        del pdf.Root.AcroForm["/LedgerCalc"]
+        pdf.Root.AcroForm.Fields[0].AA.F.JS = String(script)
+        pdf.save(saved)
+    assert _values(saved) == {"amount": shown}

@@ -67,31 +67,27 @@ TAPE_BORDER_COLOR = (0.35, 0.21, 0.08)
 TAPE_BORDER_W = 1.0
 
 
-def _esc(text: str) -> str:
-    """Escape a string for a PDF literal string drawn by a standard-14 font.
-
-    The old version escaped the three PDF delimiters and nothing else, and the
-    content stream is written as ASCII — so the first em dash in a tape title
-    crashed SAVE with a UnicodeEncodeError. A caption character must never be
-    able to take down a save.
-
-    Non-ASCII goes out as octal escapes of its WinAnsi byte — the escapes are
-    ASCII, so the stream still encodes — and every font that draws user text
-    declares /WinAnsiEncoding so those bytes mean what they say. A character
-    WinAnsi cannot carry becomes a visible [U+XXXX], the same honest failure
-    the memo typesetter uses, never a silent swap and never a crash.
-    """
-    out: list[str] = []
+def _winansi_text(text: str) -> bytes:
+    """Bytes drawn by a WinAnsi font, with visible fallbacks for unavailable characters."""
+    out = bytearray()
     for ch in text:
+        try:
+            out.extend(ch.encode("cp1252"))
+        except UnicodeEncodeError:
+            out.extend(f"[U+{ord(ch):04X}]".encode("ascii"))
+    return bytes(out)
+
+
+def _esc(text: str) -> str:
+    """Escape WinAnsi text for an ASCII PDF content stream."""
+    out: list[str] = []
+    for ch in _winansi_text(text).decode("latin-1"):
         if ch in "\\()":
             out.append("\\" + ch)
         elif " " <= ch <= "~":
             out.append(ch)
         else:
-            try:
-                out.append(f"\\{ch.encode('cp1252')[0]:03o}")
-            except (UnicodeEncodeError, IndexError):
-                out.append(f"[U+{ord(ch):04X}]")
+            out.append(f"\\{ord(ch):03o}")
     return "".join(out)
 
 
@@ -344,7 +340,7 @@ def tape_metrics(font: float | None = None) -> tuple[float, float, float]:
 def tape_size(lines: list[str], font: float | None = None) -> tuple[float, float]:
     """Visual (w, h) in points for a tape with these lines."""
     char_w, line_h, pad = tape_metrics(font)
-    max_chars = max((len(ln) for ln in lines), default=1)
+    max_chars = max((len(_winansi_text(ln)) for ln in lines), default=1)
     w = max_chars * char_w + 2 * pad
     h = len(lines) * line_h + 2 * pad
     return (w, h)

@@ -139,3 +139,12 @@ def test_formatted_figures_still_align_and_mark_data_rows(figure):
     assert sheets._numeric_columns(rows, 2) == [False, True]
     if figure != "-":
         assert sheets._header_row([["Company", ""], ["Line", figure], ["Item", "Amount"]]) == 2
+
+
+def test_parentheses_around_a_suffix_do_not_mark_the_amount_negative(tmp_path):
+    path = _workbook(tmp_path / "estimates.xlsx", [
+        (-5, '0" (est.)";[Red]0" (est.)"'),
+        (-5, '0" (est.)";[Red](0)" (est.)"'),
+        (-5, '0" (est.)";[Red]"(est.) "0'),
+    ])
+    assert _column(path) == ["-5 (est.)", "(5) (est.)", "-(est.) 5"]

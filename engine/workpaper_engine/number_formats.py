@@ -146,23 +146,32 @@ def format_number(value: int | float, number_format: str | None) -> str:
 
     size = abs(number).scaleb(2 * sum(kind == "percent" for kind, _ in tokens), Context(prec=400))
     shown = ""
+    start = end = 0
     for kind, piece in tokens:
         if kind == "digits":
             text = _digits(size, piece)
             if text is None:
                 return whole
-            shown += text
         elif kind == "general":
-            shown += plain_number(abs(value))
+            text = plain_number(abs(value))
         else:
-            shown += piece
-    shown = shown.strip()
+            text = piece
+        if kind in ("digits", "general"):
+            start, end = len(shown), len(shown) + len(text)
+        shown += text
     if number < 0:
         # Some formats mark a negative only by color, which this page does not draw.
         # A different word on each side, such as DR and CR, marks it as well.
+        opened = []
+        wrapped = False
+        for pos, ch in enumerate(shown):
+            if ch == "(":
+                opened.append(pos)
+            elif ch == ")" and opened:
+                wrapped |= opened.pop() < start and pos >= end
+        minus = re.search(r"[-−][\s$€£¥]*$", shown[:start]) or re.match(r"[\s$€£¥%]*[-−](?!\w)", shown[end:])
         own, other = words(tokens), words(_tokens(sections[0]))
-        marked = index == 1 and ("-" in shown or ("(" in shown and ")" in shown) or
-                                 bool(own and other and own != other))
+        marked = index == 1 and (minus or wrapped or bool(own and other and own != other))
         if not marked:
-            shown = f"-{shown}"
-    return shown
+            return f"-{shown.strip()}"
+    return shown.strip()

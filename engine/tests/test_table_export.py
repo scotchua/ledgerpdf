@@ -358,3 +358,35 @@ def test_aging_headings_stay_whole(tmp_path):
 def test_a_count_that_looks_like_a_year_stays_a_number(tmp_path):
     rows = _close_columns(tmp_path, [("Item", "Units"), ("Bolts", "500"), ("Nuts", "1950"), ("Gears", "2300")], (300,))
     assert [row[1] for row in rows] == ["Units", 500, 1950, 2300]
+
+
+@pytest.mark.parametrize("minus_x", [275, 287])
+def test_minus_drawn_apart_from_the_dollar_sign_stays_in_the_amount_column(tmp_path, minus_x):
+    def draw(c):
+        for y, label, amount in [(700, "Item", "Amount"), (680, "Cash", "500.00"), (660, "Loans", "300.00")]:
+            c.drawString(60, y, label)
+            c.drawString(324 if y == 700 else 330, y, amount)
+            if y != 700:
+                c.drawString(280, y, "$")
+        c.drawString(minus_x, 660, "-")
+
+    _, rows, _ = _export(tmp_path, draw)
+    assert rows == [["Item", "Amount"], ["Cash", 500], ["Loans", -300]]
+
+
+@pytest.mark.parametrize("printed,value,fmt", [
+    ("1,234,567,890,123,456.78", "1,234,567,890,123,456.78", "General"),
+    ("0.0040", 0.004, "#,##0.0000;(#,##0.0000)"),
+    ("0.004%", 0.00004, "0.000%"),
+    ("123.0", 123, "#,##0.00;(#,##0.00)"),
+    ("$125", 125, "#,##0.00;(#,##0.00)"),
+])
+def test_workbook_preserves_amount_precision(tmp_path, printed, value, fmt):
+    def draw(c):
+        c.drawString(60, 700, "Item")
+        c.drawString(300, 700, "Amount")
+        c.drawString(60, 680, "Cash")
+        c.drawString(300, 680, printed)
+
+    _, _, sheet = _export(tmp_path, draw)
+    assert (sheet["B2"].value, sheet["B2"].number_format) == (value, fmt)
