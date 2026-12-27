@@ -6,6 +6,7 @@ The browser scales and flips the whole page once, without undoing it, and places
 from __future__ import annotations
 
 from io import BytesIO
+import shutil
 
 import numpy as np
 import pikepdf
@@ -17,6 +18,8 @@ from reportlab.pdfbase.pdfmetrics import stringWidth
 from workpaper_engine.native_editor.content_parser import inspect_page
 from workpaper_engine.native_editor.models import NativeEditRefusal, Paragraph
 from workpaper_engine.native_editor.paragraph_editor import _state_ops_of_empty_block, replace_paragraph_bytes
+from workpaper_engine.native_editor.tagged_editor import replace_tagged_paragraph_bytes, validate_tagged_consistency
+from workpaper_engine.native_editor.verifier import _pdfium_page_text, _poppler_page_text
 
 # 0.24 points per unit from the top of the page, as Chromium writes it.
 PAGE = b".24 0 0 -.24 0 792 cm\n"
@@ -69,6 +72,14 @@ def _lines(data: bytes) -> list[str]:
         return sorted(p.text for p in inspect_page(pdf, 0).paragraphs)
 
 
+def _assert_reader_order(data: bytes, expected: list[str]) -> None:
+    assert _pdfium_page_text(data, 0).split() == expected
+    if not shutil.which("pdftotext"):
+        pytest.skip("pdftotext not installed")
+    poppler = _poppler_page_text(data, 0)
+    assert poppler is not None and poppler.split() == expected
+
+
 LAYOUTS = {
     "one stream": lambda a, b: [PAGE + a + b],
     "clipped inside": lambda a, b: [PAGE + b"q 100 100 2300 3000 re W* n q\n" + a + b + b"Q Q"],
@@ -86,9 +97,54 @@ def test_text_on_a_scaled_page_can_be_edited_again_and_again(layout: str) -> Non
     once = _replace(source, "125", "512")
     twice = _replace(once, "480", "408")
     done = _replace(twice, "512", "152")
-    assert _lines(done) == ["Net paid 408.00", "Total due 152.00"]
     # Same place, size and direction as if the browser had printed it.
     assert (abs(_image(done) - _image(expected)) > 90).mean() < 0.0005
+    _assert_reader_order(done, "Total due 152.00 Net paid 408.00".split())
+
+
+@pytest.mark.parametrize("tagged", [False, True])
+def test_shared_text_object_keeps_reader_order_under_open_transform(tagged: bool) -> None:
+    rows = [b"1 0 0 -1 300 416.6667 Tm (Total due 125.00) Tj", b"1 0 0 -1 300 833.3333 Tm (Net paid 480.00) Tj"]
+    if tagged:
+        rows = [b"/P <</MCID %d>> BDC %s EMC" % (i, row) for i, row in enumerate(rows)]
+    source = _make(PAGE + b"BT /F1 50 Tf " + b"\n".join(rows) + b" ET")
+    with pikepdf.open(BytesIO(source)) as pdf:
+        if tagged:
+            page = pdf.pages[0]
+            page.StructParents = 0
+            root = pdf.make_indirect(Dictionary(Type=Name.StructTreeRoot))
+            elems = Array([
+                pdf.make_indirect(Dictionary(Type=Name.StructElem, S=Name.P, P=root, Pg=page.obj, K=i))
+                for i in range(len(rows))
+            ])
+            root.K = elems
+            root.ParentTree = Dictionary(Nums=Array([0, elems]))
+            pdf.Root.MarkInfo = Dictionary(Marked=True)
+            pdf.Root.StructTreeRoot = root
+            buf = BytesIO()
+            pdf.save(buf)
+            source = buf.getvalue()
+    with pikepdf.open(BytesIO(source)) as pdf:
+        target = next(p for p in inspect_page(pdf, 0).paragraphs if p.text == "Total due 125.00")
+    _assert_reader_order(source, "Total due 125.00 Net paid 480.00".split())
+    replace = replace_tagged_paragraph_bytes if tagged else replace_paragraph_bytes
+    edited = replace(source, 0, target.id, "Total due 152.00")[0]
+    if tagged:
+        assert validate_tagged_consistency(edited)["valid"]
+    _assert_reader_order(edited, "Total due 152.00 Net paid 480.00".split())
+
+
+def test_unsafe_open_transform_refuses_instead_of_appending() -> None:
+    source = _make(
+        b"q\n" + PAGE + b"/P <</MCID 0>> BDC\n" + _text(72, 100, "Total due 125.00")
+        + b"Q EMC\n" + PAGE + _text(72, 200, "Net paid 480.00")
+    )
+    with pikepdf.open(BytesIO(source)) as pdf:
+        target = inspect_page(pdf, 0).paragraphs[0]
+    assert target.editable
+    with pytest.raises(NativeEditRefusal, match="active page transform") as refusal:
+        replace_paragraph_bytes(source, 0, target.id, "Total due 152.00", target_mcid=0)
+    assert refusal.value.code == "PARAGRAPH_UNEDITABLE"
 
 
 def test_a_line_with_tight_letters_still_fits_after_a_same_width_change() -> None:
@@ -143,10 +199,25 @@ def test_kerned_text_keeps_its_right_edge_or_center(align: str) -> None:
 
 
 def test_an_amount_lined_up_on_the_right_grows_to_the_left() -> None:
-    amounts = ["900.00", "350.00", "605.00"]
+    amounts = ["90.00", "350.00", "605.00"]
     source = _make(PAGE + b"".join(_text(400 - _width(a), 100 + 30 * i, a) for i, a in enumerate(amounts)))
     boxes = _line_boxes(_replace(source, "605.00", "1,605.00"))
     assert all(abs(box[2] - 400) < 0.5 for box in boxes.values())
+
+
+@pytest.mark.parametrize("open_transform", [False, True])
+def test_equal_width_amounts_keep_their_left_edge(open_transform: bool) -> None:
+    contents = PAGE + _text(72, 100, "900.00") + _text(72, 130, "605.00")
+    source = _make(contents if open_transform else b"q\n" + contents + b"Q\n")
+    boxes = _line_boxes(_replace(source, "605.00", "65.00"))
+    assert abs(boxes["65.00"][0] - boxes["900.00"][0]) < 0.2
+
+
+def test_amounts_in_a_balanced_transform_keep_main_placement() -> None:
+    source = _make(b"q\n" + PAGE + _text(400 - _width("90.00"), 100, "90.00")
+                   + _text(400 - _width("605.00"), 130, "605.00") + b"Q\n")
+    boxes = _line_boxes(_replace(source, "605.00", "65.00"))
+    assert abs(boxes["65.00"][0] - _line_boxes(source)["605.00"][0]) < 0.2
 
 
 @pytest.mark.parametrize(
@@ -179,6 +250,31 @@ def test_a_full_line_wraps_at_the_page_margin() -> None:
         found = inspect_page(pdf, 0).paragraphs[0]
     edited = replace_paragraph_bytes(source, 0, found.id, full + " today", allow_expand_into_clear_space=True)[0]
     assert all(box[2] <= 540 for box in _line_boxes(edited).values())
+
+
+@pytest.mark.parametrize("drawing", ["inline image", "shading"])
+def test_downward_expansion_with_unlisted_drawing_is_refused(drawing: str) -> None:
+    text = "Total due 125.00"
+    prefix = {
+        "inline image": b"q 300 0 0 100 300 440 cm BI /W 1 /H 1 /BPC 8 /CS /G ID \xc8 EI Q\n",
+        "shading": b"q 300 440 300 100 re W n /Fade sh Q\n",
+    }[drawing]
+    with pikepdf.open(BytesIO(_make(PAGE + prefix + _text(72, 100, text)))) as pdf:
+        if drawing == "shading":
+            pdf.pages[0].Resources.Shading = Dictionary(Fade=Dictionary(
+                ShadingType=2, ColorSpace=Name.DeviceGray, Coords=Array([300, 440, 600, 440]),
+                Function=Dictionary(FunctionType=2, Domain=Array([0, 1]), C0=Array([0.8]), C1=Array([0.9]), N=1),
+            ))
+        model = inspect_page(pdf, 0)
+        assert model.unlisted_drawing
+        found, = model.paragraphs
+        buf = BytesIO()
+        pdf.save(buf)
+    source = buf.getvalue()
+    assert _lines(_replace(source, "125", "152")) == ["Total due 152.00"]
+    with pytest.raises(NativeEditRefusal) as refusal:
+        replace_paragraph_bytes(source, 0, found.id, text + " today", allow_expand_into_clear_space=True)
+    assert refusal.value.code == "PARAGRAPH_COLLISION"
 
 
 @pytest.mark.parametrize("second_heading", [False, True])
@@ -233,6 +329,46 @@ def test_separate_texts_read_as_one_keep_their_line_breaks(texts: list[str]) -> 
     with pytest.raises(NativeEditRefusal) as refusal:
         replace_paragraph_bytes(source, 0, found.id, " ".join([shorter, *texts[1:]]))
     assert refusal.value.code == "PARAGRAPH_UNEDITABLE"
+
+
+@pytest.mark.parametrize("blank", ["\n{}", "{}\n", "{}\n\n", "{}\n \n"])
+def test_blank_lines_cannot_replace_a_protected_break(blank: str) -> None:
+    source, found = _first_block([(125, "Sample Harbor Holdings LLC"), (145, "100 Dock Street")])
+    assert found.keeps_line_breaks
+    joined = blank.format("Harbor 100 Dock Street")
+    with pytest.raises(NativeEditRefusal) as refusal:
+        replace_paragraph_bytes(source, 0, found.id, joined, allow_expand_into_clear_space=True)
+    assert refusal.value.code == "PARAGRAPH_UNEDITABLE"
+
+
+def test_doubled_newline_between_text_cannot_replace_a_protected_break() -> None:
+    source, found = _first_block(
+        [(125, "Sample Harbor Holdings LLC"), (145, "Office at 100 Dock Street"), (165, "Suite 200, Sample Harbor")]
+    )
+    assert found.keeps_line_breaks and len(found.lines) == 3
+    with pytest.raises(NativeEditRefusal) as refusal:
+        replace_paragraph_bytes(
+            source, 0, found.id, "Harbor 100 Dock Street\n\nSuite 200, Sample Harbor", allow_expand_into_clear_space=True
+        )
+    assert refusal.value.code == "PARAGRAPH_UNEDITABLE"
+
+
+@pytest.mark.parametrize("overlaps", [False, True])
+def test_drawing_between_paragraph_text_objects_cannot_cover_later_text(overlaps: bool) -> None:
+    first, second = "Sample Harbor Holdings LLC", "100 Dock Street"
+    x = 250 if overlaps else 1400
+    drawing = f"/Faded gs 1 g {x} 480 900 180 re f\n".encode()
+    source = _make(PAGE + _text(72, 125, first) + b"q\n" + drawing + b"Q\n" + _text(72, 145, second))
+    with pikepdf.open(BytesIO(source)) as pdf:
+        found, = inspect_page(pdf, 0).paragraphs
+    assert found.editable and found.keeps_line_breaks
+    updated = f"Harbor Holdings LLC\n{second}"
+    if overlaps:
+        with pytest.raises(NativeEditRefusal) as refusal:
+            replace_paragraph_bytes(source, 0, found.id, updated)
+        assert refusal.value.code == "PARAGRAPH_COLLISION"
+    else:
+        assert _lines(replace_paragraph_bytes(source, 0, found.id, updated)[0]) == [updated]
 
 
 def _justified(y: float, text: str, indent: float = 0) -> bytes:

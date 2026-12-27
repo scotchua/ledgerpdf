@@ -469,6 +469,8 @@ _NON_TEXT_PAINTING_OPS = frozenset({
     "BI", "ID", "EI", "INLINE IMAGE",
 })
 _TEXT_DRAW_OPS = frozenset({"Tj", "TJ", "'", '"'})
+_TEXT_POSITION_OPS = frozenset({"Tm", "Td", "TD", "T*"})
+_SPLITTABLE_TEXT_OPS = _PERSISTENT_STATE_OPS | _TEXT_POSITION_OPS | _TEXT_DRAW_OPS | {"BDC", "BMC", "EMC"}
 _SAFE_INHERITED_GS_KEYS = frozenset({"/Type", "/ca", "/CA", "/SA", "/AIS", "/TK", "/BM", "/SMask"})
 
 
@@ -747,8 +749,9 @@ def _undo_transform(
     det = a * d - b * c
     if abs(det) < 1e-8 or not _is_safe_insert_state(replace(snap, ctm=(1.0, 0.0, 0.0, 1.0, 0.0, 0.0)), target_urect):
         return None
-    inverse = (d / det, -b / det, -c / det, a / det, (c * f - d * e) / det, (b * e - a * f) / det)
-    return [round(value, 8) for value in inverse]
+    matrix = (d / det, -b / det, -c / det, a / det, (c * f - d * e) / det, (b * e - a * f) / det)
+    inverse = [round(value, 8) for value in matrix]
+    return inverse if _is_identity_ctm(_mat_mul(inverse, snap.ctm)) else None
 
 
 def _covered_later(model: PageModel, target_runs: list[TextRun], area: Rect) -> bool:
@@ -793,17 +796,16 @@ def _tightened_by(para: Paragraph) -> float:
 
 
 def _figure_in_right_edge_column(para: Paragraph, model: PageModel) -> bool:
-    """A lone amount with cents, lined up on the right with others.
-
-    Equal widths line up on both sides. Account numbers and dates then stay on the left, and so does
-    a column whose heading or any other entry starts at the same place but ends elsewhere.
-    """
-    if len(para.lines) != 1 or not _AMOUNT_WITH_CENTS_RE.fullmatch(para.text.strip()):
+    """Recognize right alignment for amounts on pages with an open transform."""
+    # Inspection sets center_x on paragraphs affected by an open stream transform.
+    if len(para.lines) != 1 or para.center_x is None or not _AMOUNT_WITH_CENTS_RE.fullmatch(para.text.strip()):
         return False
     box = para.bbox_visual
     others = [line for line in model.lines if line.id != para.lines[0].id]
     return any(
-        abs(other.bbox_visual.right - box.right) <= 1.0 and _AMOUNT_WITH_CENTS_RE.fullmatch(other.text.strip())
+        abs(other.bbox_visual.right - box.right) <= 1.0
+        and abs(other.bbox_visual.left - box.left) > 1.0
+        and _AMOUNT_WITH_CENTS_RE.fullmatch(other.text.strip())
         for other in others
     ) and not any(
         abs(other.bbox_visual.left - box.left) <= 1.0 and abs(other.bbox_visual.right - box.right) > 1.0
@@ -1159,7 +1161,12 @@ def neutralize_runs_in_page_streams(
             elif enclosing_bt is not None:
                 b_start, b_end = enclosing_bt
                 bt_mc_depth = len(snaps_before[b_start].mc_stack)
-                if _is_safe_insert_state(snaps_before[b_start], target_urect):
+                undo = None
+                if leaves_transform and not _is_identity_ctm(snaps_before[b_start].ctm) and all(
+                    str(operator) in _SPLITTABLE_TEXT_OPS for _args, operator in ops[b_start + 1 : b_end]
+                ):
+                    undo = _undo_transform(snaps_before[b_start], target_urect)
+                if undo is not None or _is_safe_insert_state(snaps_before[b_start], target_urect):
                     split_start: int | None = None
                     split_end: int | None = None
                     if enclosing_mc is not None and b_start < enclosing_mc[0] and enclosing_mc[1] < b_end:
@@ -1167,14 +1174,14 @@ def neutralize_runs_in_page_streams(
                         if (
                             len(snaps_before[enclosing_mc[0]].mc_stack) == bt_mc_depth
                             and len(snaps_after[enclosing_mc[1]].mc_stack) == bt_mc_depth
-                            and _is_safe_insert_state(snaps_before[enclosing_mc[0]], target_urect)
+                            and (undo is not None or _is_safe_insert_state(snaps_before[enclosing_mc[0]], target_urect))
                         ):
                             split_start, split_end = enclosing_mc[0], enclosing_mc[1]
                     elif target_mcid is None:
                         # Subcase 3b: Untagged contiguous target run(s) inside a shared BT..ET.
                         if (
                             len(snaps_before[first_target_idx].mc_stack) == bt_mc_depth
-                            and _is_safe_insert_state(snaps_before[first_target_idx], target_urect)
+                            and (undo is not None or _is_safe_insert_state(snaps_before[first_target_idx], target_urect))
                         ):
                             split_start = first_target_idx
                             split_end = first_target_idx
@@ -1212,7 +1219,10 @@ def neutralize_runs_in_page_streams(
                             str(ops[i][1]) in _TEXT_DRAW_OPS and i not in target_op_indices
                             for i in range(split_end + 1, b_end)
                         )
-                        can_split = True
+                        can_split = undo is None or (
+                            _undo_transform(snaps_after[split_end], target_urect) is not None
+                            and not any(split_end < i < b_end for i in target_op_indices)
+                        )
                         restore_ops: list[tuple[list[Any], Operator]] = []
                         if has_suffix_draw:
                             first_suffix_op = next(
@@ -1235,8 +1245,8 @@ def neutralize_runs_in_page_streams(
                                     else:
                                         can_split = False
                                 else:
-                                    # Next op is Tj/TJ on the same line: safe only when tm before split_start was known.
-                                    if snaps_before[split_start].tm_known and snaps_after[split_end].tlm_known:
+                                    # A shared line under an open transform needs explicit suffix positioning.
+                                    if undo is None and snaps_before[split_start].tm_known and snaps_after[split_end].tlm_known:
                                         restore_ops.append(
                                             ([round(v, 6) for v in snaps_after[split_end].tlm], Operator("Tm"))
                                         )
@@ -1256,6 +1266,8 @@ def neutralize_runs_in_page_streams(
                                         can_split = False
 
                         if can_split:
+                            if undo is not None:
+                                append_ops = [([], Operator("q")), (undo, Operator("cm")), *append_ops, ([], Operator("Q"))]
                             split_bt_plan = {
                                 "b_start": b_start,
                                 "b_end": b_end,
@@ -1267,8 +1279,8 @@ def neutralize_runs_in_page_streams(
                             }
                             in_place_planned = True
 
-                # If shared BT..ET could not be split safely, insert right after ET when safe.
-                if not in_place_planned:
+                # Retain the existing fallback for pages that restore the transform.
+                if not in_place_planned and not leaves_transform:
                     if _is_safe_insert_state(snaps_after[b_end], target_urect):
                         insert_after_idx = b_end
                         in_place_planned = True
@@ -1373,13 +1385,13 @@ def neutralize_runs_in_page_streams(
         stream.write(pikepdf.unparse_content_stream(new_ops))
 
     if append_ops and leaves_transform:
-        from .textbox_editor import append_ops_to_page
-
         if covered_later:
             raise NativeEditRefusal(
                 "PARAGRAPH_UNEDITABLE", "Something is drawn over this text, and the edited text would end up on top of it."
             )
-        append_ops_to_page(pdf, page_obj, append_ops)
+        raise NativeEditRefusal(
+            "PARAGRAPH_UNEDITABLE", "The active page transform prevents replacing this text safely in its original order."
+        )
     elif append_ops:
         app_stream = pdf.make_stream(pikepdf.unparse_content_stream(append_ops))
         if isinstance(contents_obj, Array):
@@ -1730,7 +1742,7 @@ def replace_paragraph_bytes(
             )
 
         para_blocks = _tokenize_spans(styled_segments)
-        if para.keeps_line_breaks and len(para_blocks) < len(para.lines):
+        if para.keeps_line_breaks and sum(any(tok.strip() for tok, _ in block) for block in para_blocks) < len(para.lines):
             raise NativeEditRefusal("PARAGRAPH_UNEDITABLE", SEVERAL_PARAGRAPHS)
         left_margin = para.column_bbox.left
         right_margin = max(para.column_bbox.right, para.bbox_visual.right)
@@ -1889,6 +1901,32 @@ def replace_paragraph_bytes(
 
         # Obstacle collision check (strict non-overlap with nearby text, schedules, figures, images, vectors, annots)
         collisions = collisions_with(new_rect)
+        if model.unlisted_drawing:
+            last_line = para.lines[-1]
+            # Use the same nominal descent as reflow when comparing the bottom of the text.
+            original_bottom = max(
+                para.bbox_visual.bottom, last_line.baseline_y + max(run.font_size_pt for run in last_line.runs) * 0.24
+            )
+            if new_rect.bottom > original_bottom + 0.01:
+                collisions.append({"kind": "unlisted-drawing"})
+        if len(para.lines) > 1:
+            first_run = min(target_runs, key=lambda run: (run.stream_index, run.op_start))
+            later_runs = [
+                run for run in target_runs
+                if (run.stream_index, run.bt_op_start) > (first_run.stream_index, first_run.bt_op_start)
+            ]
+            new_line_rects = [rect_of([line]) for line in wrapped_lines if line.segments]
+            for item in (*model.images, *model.vectors):
+                paint_op = item.form_chain[0][0] if item.form_chain else item.op_end - 1
+                paint_at = (item.stream_index, paint_op)
+                if paint_at <= (first_run.stream_index, first_run.op_start):
+                    continue
+                after = [run for run in later_runs if (run.stream_index, run.op_start) > paint_at]
+                if after and (
+                    any(item.bbox_visual.intersects(run.bbox_visual) for run in after)
+                    or any(item.bbox_visual.intersects(rect) for rect in new_line_rects)
+                ):
+                    collisions.append({"id": item.id, "kind": "intervening-drawing", "bbox": item.bbox_visual.to_list()})
         if collisions:
             raise NativeEditRefusal(
                 "PARAGRAPH_COLLISION",
