@@ -22,6 +22,8 @@ const require = createRequire(import.meta.url)
 const esbuild = require('esbuild')
 // The same mutable module object the bundled code calls through, so linkSync can be intercepted.
 const fsModule = require('node:fs')
+// Likewise for the asynchronous writeFile that creates the first staged copy.
+const fsPromisesModule = require('node:fs/promises')
 
 // Bundle app/src/main/print.ts in memory with a strict mock Electron module so
 // we verify DP-02 IPC semantics (cancel, error, virtual capture, headless
@@ -41,7 +43,8 @@ const fsModule = require('node:fs')
 // system PDF filter (cupsfilter) never runs and the output bytes are exact.
 // The publication cases also run the macOS filter path, with a stand-in for the
 // filter program that returns different synthetic bytes, and they change files
-// immediately around the real filesystem hard link.
+// immediately around the real filesystem hard link, and immediately after the
+// first staged copy is written.
 // No window, dialog, printer, shell or network is touched.
 const root = path.resolve(import.meta.dirname, '..')
 const printTsPath = path.join(root, 'src', 'main', 'print.ts')
@@ -172,6 +175,26 @@ const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex')
 const EXPORT_BYTES = Buffer.from('%PDF-1.4\n1 0 obj<<>>endobj\n%%EOF\n')
 const SENTINEL = Buffer.from('%PDF-1.4\n% existing user PDF, must never change\n%%EOF\n')
 const STAGE_MARKER = '.ledgerpdf-edit-copy-'
+
+/** A complete, valid PDF with one Letter page showing `text`. */
+function onePagePdf(text) {
+  const content = `BT /F1 24 Tf 72 700 Td (${text}) Tj ET`
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>',
+    `<< /Length ${content.length} >>\nstream\n${content}\nendstream`,
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'
+  ]
+  let body = '%PDF-1.4\n'
+  let xref = `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`
+  objects.forEach((object, i) => {
+    xref += `${String(body.length).padStart(10, '0')} 00000 n \n`
+    body += `${i + 1} 0 obj\n${object}\nendobj\n`
+  })
+  const trailer = `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${body.length}\n%%EOF\n`
+  return Buffer.from(body + xref + trailer, 'latin1')
+}
 
 /** What is at the path without following a link, or null. */
 function lstatOrNull(file) {
@@ -1006,7 +1029,7 @@ async function main() {
       assert.ok(!different.equals(m.expected) && different.length === m.expected.length)
 
       /** Runs one capture with `atLink(from, to, link)` in place of the hard link call. */
-      const boundary = async (name, atLink, { reachesLink = true } = {}) => {
+      const boundary = async (name, atLink, { reachesLink = true, verifications = 1 } = {}) => {
         const label = `${m.name} ${name}`
         const dir = newCase(`link-${m.name}-${name}`)
         const input = path.join(dir, 'input.pdf')
@@ -1030,7 +1053,7 @@ async function main() {
           fsModule.linkSync = realLink
           filterOutput = null
         }
-        assert.equal(verifiedPaths.length, 1, `${label}: verified once, never retried`)
+        assert.equal(verifiedPaths.length, verifications, `${label}: verified as often as expected, never retried`)
         if (reachesLink) {
           assert.equal(links.length, 1, `${label}: the link boundary was reached exactly once`)
           assert.equal(links[0].to, out, label)
@@ -1085,6 +1108,59 @@ async function main() {
         const control = path.join(path.dirname(r.out), 'control.pdf')
         writeFileSync(control, SENTINEL)
         assert.equal(lstatSync(r.out).mode & 0o777, lstatSync(control).mode & 0o777, `${r.label}: normal permissions`)
+      }
+
+      // The first staged copy changes right after it is written, before anything has read it back. The substitute
+      // is a valid one-page PDF and the synthetic engine reports whatever file it finds, so digest and page count
+      // would both agree with it. Only the generator's own bytes can show that it is the wrong document.
+      {
+        const substitute = onePagePdf('A different document')
+        assert.ok(!substitute.equals(m.expected))
+        const decoy = path.join(newCase(`first-stage-${m.name}`), 'decoy.pdf')
+        const firstStage = [
+          { name: 'first-stage-unchanged', change: null },
+          { name: 'first-stage-overwritten', bytes: substitute, change: (file) => writeFileSync(file, substitute) },
+          {
+            name: 'first-stage-replaced',
+            bytes: substitute,
+            change: (file) => {
+              writeFileSync(decoy, substitute)
+              fsModule.renameSync(decoy, file)
+            }
+          },
+          { name: 'first-stage-same-length', bytes: different, change: (file) => writeFileSync(file, different) }
+        ]
+        for (const f of firstStage) {
+          const realWriteFile = fsPromisesModule.writeFile
+          const stagedWrites = []
+          fsPromisesModule.writeFile = async (file, data, options) => {
+            await realWriteFile(file, data, options)
+            if (!String(file).includes(STAGE_MARKER)) return
+            const written = readFileSync(file)
+            f.change?.(file)
+            stagedWrites.push({ written, after: readFileSync(file) })
+          }
+          let r
+          try {
+            r = await boundary(
+              f.name,
+              ({ link }) => link(),
+              f.change ? { reachesLink: false, verifications: 0 } : {}
+            )
+          } finally {
+            fsPromisesModule.writeFile = realWriteFile
+          }
+          assert.equal(stagedWrites.length, 1, `${r.label}: the first staged write was intercepted exactly once`)
+          assert.ok(stagedWrites[0].written.equals(m.expected), `${r.label}: the generator output was staged`)
+          assert.ok(stagedWrites[0].after.equals(f.bytes ?? m.expected), `${r.label}: the staged file is as arranged`)
+          if (!f.change) {
+            assertPublished(r)
+            continue
+          }
+          assertRefused(r.result, r.label)
+          assert.match(r.result.reason, /changed before publication/, r.label)
+          assert.equal(lstatOrNull(r.out), null, `${r.label}: the substitute never reaches the destination`)
+        }
       }
 
       // The reported defect: the verified staged PDF is overwritten immediately before the link.
