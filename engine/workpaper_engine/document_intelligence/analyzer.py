@@ -22,7 +22,7 @@ import pypdf
 import pypdfium2 as pdfium
 import pypdfium2.raw as pdfium_c
 
-from ..form_calc import shown_field_text
+from ..form_calc import AppearanceReadBudget, shown_field_text
 from ..geometry import PageGeom, user_to_visual
 from ..pdf_snapshot import read_pdf_snapshot
 from . import (
@@ -266,6 +266,7 @@ def _extract_annotations_and_fields(
     pypdf_page: Any,
     geom: PageGeom,
     page_idx: int,
+    appearance_budget: AppearanceReadBudget,
 ) -> tuple[tuple[AnnotationElement, ...], tuple[FormFieldElement, ...]]:
     annots: list[AnnotationElement] = []
     fields: list[FormFieldElement] = []
@@ -290,21 +291,17 @@ def _extract_annotations_and_fields(
             except Exception:
                 box = None
         if subtype == "Widget":
-            ft = str(obj.get("/FT", "")).lstrip("/")
-            if not ft and "/Parent" in obj:
-                try:
-                    ft = str(obj["/Parent"].get_object().get("/FT", "")).lstrip("/")
-                except Exception:
-                    ft = ""
-            t_name = str(obj.get("/T", ""))
-            if not t_name and "/Parent" in obj:
-                try:
-                    t_name = str(obj["/Parent"].get_object().get("/T", ""))
-                except Exception:
-                    t_name = ""
-            val = str(obj.get("/V", obj.get("/AS", "")))
+            try:
+                parent = obj["/Parent"]
+                if not isinstance(parent, dict):
+                    parent = {}
+            except Exception:
+                parent = {}
+            ft = (str(obj.get("/FT", "")) or str(parent.get("/FT", ""))).lstrip("/")
+            t_name = str(obj.get("/T", "")) or str(parent.get("/T", ""))
+            val = str(obj.get("/V", parent.get("/V", obj.get("/AS", ""))))
             if ft == "Tx":
-                val = shown_field_text(obj, val)
+                val = shown_field_text(obj, val, appearance_budget)
             ff = int(obj.get("/Ff", 0) or 0)
             ftype = {
                 "Tx": "text",
@@ -645,6 +642,7 @@ def analyze_pdf(
 
     doc_warnings: list[str] = []
     pages_out: list[PageModel] = []
+    appearance_budget = AppearanceReadBudget()
 
     from . import PDFIUM_LOCK
     with PDFIUM_LOCK, pdfplumber.open(BytesIO(data)) as plumber_doc, pdfium.PdfDocument(data) as pdfium_doc:
@@ -875,7 +873,7 @@ def analyze_pdf(
                     )
                 )
 
-            annots, form_fields = _extract_annotations_and_fields(py_page, geom, p_idx)
+            annots, form_fields = _extract_annotations_and_fields(py_page, geom, p_idx, appearance_budget)
             full_text = " ".join(w.text for w in words)
             damaged_enc, defective_txt, enc_warns = _detect_encoding_defects(full_text)
             page_warnings.extend(enc_warns)

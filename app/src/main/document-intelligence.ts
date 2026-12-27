@@ -129,7 +129,8 @@ export function registerDocumentIntelligenceIpc({
           g.selectedFiles.delete(key)
         }
       } catch {
-        g.selectedFiles.delete(key)
+        // Keep the pinned original so a later request cannot fall back to an approved folder.
+        if (!ident.openOriginal && g.selectedFiles.get(key) === ident) g.selectedFiles.delete(key)
       }
     }
     return valid
@@ -362,9 +363,18 @@ export function registerDocumentIntelligenceIpc({
         }
       }
     }
+    const grants = getGrants(event.sender)
+    const input = 'path' in parsed.data && typeof parsed.data.path === 'string' ? path.resolve(parsed.data.path) : null
+    const original = input ? grants.selectedFiles.get(input)?.openOriginal : undefined
     const approvedRoots = await readApprovedRoots()
     const approvedFiles = await verifiedSelectedFiles(event.sender)
-    const approvedOutputs = Array.from(getGrants(event.sender).selectedOutputs)
+    if (original && !approvedFiles.includes(original.canonical)) {
+      return {
+        ok: false,
+        error: { code: 'STALE_OPEN_ORIGINAL', message: 'The original PDF changed or moved. Choose the PDF again.' }
+      }
+    }
+    const approvedOutputs = Array.from(grants.selectedOutputs)
     if (approvedRoots.length === 0 && approvedFiles.length === 0) {
       return {
         ok: false,
@@ -390,7 +400,7 @@ export function registerDocumentIntelligenceIpc({
     const response = await runEngine({
       cmd: 'docintel_invoke',
       tool: toolName,
-      args: parsed.data,
+      args: original ? { ...parsed.data, expected_sha256: original.sha256 } : parsed.data,
       approved_roots: approvedRoots,
       approved_files: approvedFiles,
       approved_outputs: approvedOutputs,

@@ -10,7 +10,7 @@
  * - Full keyboard navigation, ARIA tablist/tabpanel landmarks, live announcements & focus restoration
  */
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useDiscardGuard } from '../DiscardPrompt';
 import {
   WORKSPACE_TABS,
@@ -58,6 +58,7 @@ export interface DocumentIntelligenceWorkspaceProps {
   initialTheme?: ThemeMode;
   availableDemoFiles?: Array<{ label: string; path: string }>;
   onClose?: () => void;
+  onUnsavedChange?: (unsaved: boolean) => void;
   nativeTapes?: readonly NativeBinderTapeSummary[];
   activeBinderPageId?: string | null;
   onCreateNativeTape?: (params: {
@@ -71,6 +72,10 @@ export interface DocumentIntelligenceWorkspaceProps {
     cells: readonly ExtractedCellInput[];
   }) => { ok: boolean; addedEntries?: number; message: string };
   onJumpToNativeTape?: (tapeId: string) => void;
+}
+
+function tableExportContents(config: TrackedTableConfig): string {
+  return JSON.stringify([config.matrix, config.headerRowCount, config.subtotalRows ?? [], config.columnPeriods ?? {}]);
 }
 
 const PREFS_STORAGE_KEY = 'ledgerpdf.docintel.prefs.v1';
@@ -158,6 +163,7 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
   initialTheme = 'light',
   availableDemoFiles = [],
   onClose,
+  onUnsavedChange,
   nativeTapes = [],
   activeBinderPageId = null,
   onCreateNativeTape,
@@ -224,8 +230,8 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
   const [tableEditor, setTableEditor] = useState<{ key: string; state: TableEditorState } | null>(null);
   const [keptTable, setKeptTable] = useState<TrackedTableConfig | null>(null);
   const extractionSeqRef = useRef<number>(0);
-  /** The corrected table as last written to a file; the same object means nothing is unsaved. */
-  const exportedTableRef = useRef<TrackedTableConfig | null>(null);
+  const tableEditRevision = useRef(0);
+  const exportedTableRef = useRef<string | null>(null);
   const filePathRef = useRef<string>(filePath);
   filePathRef.current = filePath;
   const binderPageRef = useRef<string | null>(activeBinderPageId);
@@ -237,6 +243,7 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
   /** Drop every table loaded for a previous document or binder page. */
   const clearLoadedTable = useCallback((notice?: string) => {
     extractionSeqRef.current += 1;
+    exportedTableRef.current = null;
     setTablesData(null);
     setTableBaseline(null);
     setTableEditor(null);
@@ -319,10 +326,12 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
     }
   }, [activeBinderPageId, tableBaseline, clearLoadedTable]);
 
-  const tableLost = tableBaseline && tableEditor?.key === tableBaseline.key &&
-    tableEditor.state.undoStack.length > 0 && tableEditor.state.config !== exportedTableRef.current
-    ? 'Your corrections to the table are not exported yet.' : null;
-  const discard = useDiscardGuard(busy, !!tableLost);
+  const tableUnsaved = tableBaseline && tableEditor?.key === tableBaseline.key &&
+    (exportedTableRef.current === null
+      ? tableEditor.state.undoStack.length > 0
+      : tableExportContents(tableEditor.state.config) !== exportedTableRef.current);
+  const tableLost = tableUnsaved ? 'Your corrections to the table are not exported yet.' : null;
+  const discard = useDiscardGuard(busy, !!tableLost, onUnsavedChange);
 
   const notifyTransfer = (text: string, error: boolean) => {
     setTransferNotice({ text, error });
@@ -408,24 +417,17 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
     });
   }, []);
 
-  const loadPreview = useCallback(
-    async (targetPath: string, pIdx: number) => {
-      if (!targetPath) return;
-      try {
-        const dataUrl = await client.renderPagePngDataUrl(targetPath, pIdx);
-        if (filePathRef.current === targetPath) setPagePng(dataUrl);
-      } catch {
-        if (filePathRef.current === targetPath) setPagePng('');
-      }
-    },
-    [client],
-  );
-
-  useEffect(() => {
-    if (filePath) {
-      void loadPreview(filePath, pageIndex);
-    }
-  }, [filePath, pageIndex, timesOpened, loadPreview]);
+  useLayoutEffect(() => {
+    setPagePng('');
+    if (!filePath) return;
+    let current = true;
+    void client.renderPagePngDataUrl(filePath, pageIndex).then((dataUrl) => {
+      if (current) setPagePng(dataUrl);
+    }).catch(() => {
+      if (current) setPagePng('');
+    });
+    return () => { current = false; };
+  }, [filePath, pageIndex, timesOpened, client]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -699,6 +701,7 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
                   const requestedPath = filePath;
                   const requestedBinderPage = activeBinderPageId;
                   const seq = ++extractionSeqRef.current;
+                  const editRevision = tableEditRevision.current;
                   void runTool('document_tables_extract', { path: requestedPath }, (res) => {
                     if (
                       seq !== extractionSeqRef.current ||
@@ -708,7 +711,12 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
                       setTransferNotice({ text: 'A table extraction for a previous document or page finished late and was discarded.', error: false });
                       return;
                     }
-                    // A new extraction drops the old correction and any export prepared from it.
+                    if (editRevision !== tableEditRevision.current) {
+                      setTransferNotice({ text: 'Kept your table corrections.', error: false });
+                      return;
+                    }
+                    // A new extraction replaces the previous table and export preview.
+                    exportedTableRef.current = null;
                     chooseExportSource('document');
                     setTablesData(res);
                     setTableEditor(null);
@@ -752,6 +760,9 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
               pageIndex={tableBaseline.pageIndex}
               colors={colors}
               onStateChange={(state) => {
+                if (tableEditor?.state !== state && (state.undoStack.length || state.redoStack.length)) {
+                  tableEditRevision.current += 1;
+                }
                 setTableEditor({ key: tableBaseline.key, state });
                 // A preview made from an earlier version of the table no longer matches it.
                 if (exportSource === 'table') setConversionOut(null);
@@ -884,7 +895,8 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
                 overwrite: Boolean(conversionOut.overwrite),
                 confirm_token: conversionOut.confirmToken,
               };
-          const exportedTable = exportingTable && tableEditor ? tableEditor.state.config : null;
+          const config = exportingTable ? currentTableConfig() : null;
+          const exportedTable = config ? tableExportContents(config) : null;
           void runTool(
             exportTool,
             confirmArgs,

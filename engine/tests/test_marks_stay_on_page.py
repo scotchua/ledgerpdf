@@ -145,3 +145,12 @@ def test_the_saved_note_keeps_the_box_the_person_drew(tmp_path):
     with pikepdf.open(path) as pdf:
         data = json.loads(str(pdf.pages[0].Annots[0][Name("/WPT_Data")]))
     assert [data[k] for k in ("nx", "ny", "nx2", "ny2")] == [0.2, 0.3, 0.45, 0.33]
+
+
+def test_tape_fit_includes_characters_written_out_in_the_appearance(tmp_path):
+    with pytest.raises(ValueError, match="calculator tape on page 1 is larger than the page"):
+        _export(tmp_path, _tape(0.99, 0.5, ["✓" * 28]))
+    assert not (tmp_path / "out.pdf").exists()
+
+    path = _export(tmp_path, _tape(0.99, 0.5, ["✓" * 5 + r"é(x)\y"]))
+    assert "[U+2713]" * 5 + r"é(x)\y" in _visible_text(path)

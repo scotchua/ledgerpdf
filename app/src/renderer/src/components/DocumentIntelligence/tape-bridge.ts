@@ -43,6 +43,8 @@ import {
   printedFigureCents,
   pushTapeEntry,
   removeTapeEntry,
+  tapeFitError,
+  TAPE_FIT_ERROR,
   samePrintedOccurrence,
   setPageStatus,
   tapeSourceIdentity,
@@ -416,6 +418,9 @@ export function createSessionTapeFromTableColumns(
     entries,
     ...(params.author ? { author: params.author } : {})
   })
+  const createdTape = created.session.tapes!.find(tape => tape.id === created.id)!
+  const fitError = tapeFitError(createdTape, session.pages.find(page => page.id === params.pageId))
+  if (fitError) throw new Error(fitError)
 
   let nextSession = created.session
   let footingError: string | undefined
@@ -435,7 +440,7 @@ export function createSessionTapeFromTableColumns(
       ? resolved.source
       : undefined
     let compared = compareTapeToStated(nextSession, created.id, centsText(cents), statedSource)
-    if (!('session' in compared) && statedSource) {
+    if (!('session' in compared) && statedSource && compared.error !== TAPE_FIT_ERROR) {
       // Keep the comparison (and any variance finding) even when the link is refused.
       compared = compareTapeToStated(nextSession, created.id, centsText(cents))
     } else if ('session' in compared && statedSource) {
@@ -444,6 +449,7 @@ export function createSessionTapeFromTableColumns(
     if ('session' in compared) {
       nextSession = compared.session
     } else {
+      if (compared.error === TAPE_FIT_ERROR) throw new Error(compared.error)
       footingError = compared.error
     }
   }
@@ -506,6 +512,11 @@ export function appendCellsToSessionTape(
     next = pushed
     added += 1
     if (source) linked += 1
+  }
+  if (added > 0) {
+    const updated = next.tapes!.find(item => item.id === tapeId)!
+    const error = tapeFitError(updated, session.pages.find(page => page.id === tape.page))
+    if (error) return { session, addedEntries: 0, linkedEntries: 0, error }
   }
   return { session: next, addedEntries: added, linkedEntries: linked }
 }

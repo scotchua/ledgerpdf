@@ -25,6 +25,10 @@ const electron = require('electron')
 
 const repoRoot = path.resolve(__dirname, '../..')
 const py = path.join(repoRoot, 'engine', '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python')
+const injectedApplyFailures = []
+const PREVIEW_MISMATCH =
+  'The saved PDF would not match the preview you reviewed (for example, installed fonts changed). ' +
+  'Nothing was saved. Preview again, review the result, then save.'
 
 if (!process.versions.electron) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ledgerpdf-ne-workflow-'))
@@ -220,6 +224,21 @@ verify_edit_region_and_preservation(
   }
 } else {
   assert(process.env.WPT_DEV_USERDATA && process.env.WPT_DEV_SHOW_WINDOW === '0')
+  // Test-only: fail the next nativeEditor:apply calls with queued messages, before the real handler runs.
+  // The preload bridge is context-isolated, so this sits at the IPC boundary. Electron adds its own
+  // "Error invoking remote method" prefix, as in production.
+  const realHandle = electron.ipcMain.handle.bind(electron.ipcMain)
+  electron.ipcMain.handle = (channel, listener) =>
+    realHandle(
+      channel,
+      channel === 'nativeEditor:apply'
+        ? async (...args) => {
+            const injected = injectedApplyFailures.shift()
+            if (injected) throw new Error(injected)
+            return listener(...args)
+          }
+        : listener
+    )
   electron.app.once('browser-window-created', (_, win) => {
     // Assert hidden/background window
     assert.equal(win.isVisible(), false, 'Expected background-only hidden BrowserWindow')
@@ -378,6 +397,29 @@ async function run(win) {
   await clickButtonByText('Preview Changes')
   await until(`document.body.innerText.includes('Preview verified and ready to save.')`, 'preview ready to save copy 1')
   process.env.WPT_TEST_NATIVE_EDIT_SAVE_AS = manifest.outStd1
+  const saveCopyDisabled = `Array.from(document.querySelectorAll('button')).find(b => b.textContent.includes('Save Copy')).disabled`
+  const alertText = `(document.querySelector('.ne-banner-error[role="alert"] > span')?.textContent ?? '')`
+
+  // An unrelated apply failure keeps the reviewed preview, so Save Copy stays available.
+  injectedApplyFailures.push('EACCES: permission denied, open the destination')
+  await clickButtonByText('Save Copy')
+  await until(`${alertText}.includes('EACCES: permission denied')`, 'ordinary apply error shown')
+  assert.equal(await evaluate(`document.body.innerText.includes('Preview verified and ready to save.')`), true)
+  assert.equal(await evaluate(saveCopyDisabled), false)
+
+  // The preview-mismatch refusal (with Electron's prefix) invalidates only that preview.
+  injectedApplyFailures.push(PREVIEW_MISMATCH)
+  await clickButtonByText('Save Copy')
+  await until(`${alertText} === ${JSON.stringify(PREVIEW_MISMATCH)}`, 'preview mismatch error shown')
+  assert.equal(await evaluate(`document.body.innerText.includes('Preview verified and ready to save.')`), false)
+  assert.equal(await evaluate(`document.body.innerText.includes('Click Preview Changes before saving.')`), true)
+  assert.equal(await evaluate(`document.body.innerText.includes('2 pending operation(s) queued')`), true, 'queued edits retained')
+  assert.equal(await evaluate(saveCopyDisabled), true, 'Save Copy disabled until a fresh preview')
+  assert.equal(await evaluate(`document.body.innerText.includes('Continue editing this copy')`), false)
+  assert.equal(injectedApplyFailures.length, 0)
+  await clickButtonByText('Preview Changes')
+  await until(`document.body.innerText.includes('Preview verified and ready to save.')`, 'fresh preview after mismatch')
+  assert.equal(await evaluate(saveCopyDisabled), false)
   await clickButtonByText('Save Copy')
   await until(`document.body.innerText.includes('Continue editing this copy')`, 'copy 1 saved')
 

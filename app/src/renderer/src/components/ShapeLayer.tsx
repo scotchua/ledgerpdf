@@ -9,6 +9,7 @@ import {
 import {
   HIGHLIGHT_FILL,
   SHAPE_COLORS,
+  arrowHeadVertices,
   isShapeKind,
   resizeShape,
   type ShapeHandle,
@@ -147,13 +148,7 @@ function ShapeGraphic({
       )
     default: {
       // line / arrow — drawn corner to corner in the direction dragged
-      const head = Math.max(sw * 4, 6 * scale)
-      const ang = Math.atan2(y2 - y1, x2 - x1)
-      const spread = (24 * Math.PI) / 180
-      const ax = x2 - head * Math.cos(ang - spread)
-      const ay = y2 - head * Math.sin(ang - spread)
-      const bx = x2 - head * Math.cos(ang + spread)
-      const by = y2 - head * Math.sin(ang + spread)
+      const [[ax, ay], [bx, by]] = arrowHeadVertices(x1, y1, x2, y2, shape.width, scale)
       return (
         <>
           <line

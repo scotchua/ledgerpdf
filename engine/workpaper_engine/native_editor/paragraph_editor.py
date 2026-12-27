@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
 from io import BytesIO
+from itertools import groupby
 import math
 import re
 from typing import Any
@@ -16,6 +17,7 @@ import pypdfium2 as pdfium
 
 from ..geometry import PageGeom, visual_to_user
 from .content_parser import (
+    SEVERAL_PARAGRAPHS,
     _clip_contains_box,
     _mat_mul,
     _num,
@@ -23,7 +25,7 @@ from .content_parser import (
     inspect_page,
     resolve_page_geometry,
 )
-from .fonts import FontResolutionPlan, resolve_font_plan
+from .fonts import FontResolutionPlan, resolve_text_fonts, substitute_origins
 from .layout import (
     InlineStyleSpan,
     _rect_encloses,
@@ -31,7 +33,7 @@ from .layout import (
     collect_page_obstacles,
     extract_paragraph_spans,
 )
-from .models import NativeEditRefusal, PageModel, Paragraph, Rect, TextRun
+from .models import NativeEditRefusal, PageModel, Paragraph, Rect, TextRun, VectorObject
 
 
 def _rotation_basis(rotate: int) -> tuple[float, float, float, float]:
@@ -161,6 +163,7 @@ def _ensure_alpha_extgstate(page_obj: Dictionary, alpha: float) -> str:
     return gs_name
 
 
+_AMOUNT_WITH_CENTS_RE = re.compile(r"[(\-\u2212]?\s*[$\u20ac\u00a3\u00a5]?\s*[(\-\u2212]?[\d,]*\.\d\d\s*\)?")
 _NUMERIC_TOKEN_RE = re.compile(r"^[(\[\-\+\u2212\$€£¥]*\d[\d,\.]*[%\)\]]*$")
 
 
@@ -227,6 +230,8 @@ def _wrap_paragraph_block(
     start_baseline_y: float,
     *,
     right_indent: float = 0.0,
+    slack: float = 0.0,
+    center_x: float | None = None,
 ) -> list[_WrappedLine]:
     """Wrap one logical paragraph into _WrappedLine objects with exact font advances."""
     lines_tokens: list[list[tuple[str, _StyledSegment]]] = []
@@ -236,7 +241,7 @@ def _wrap_paragraph_block(
 
     def avail_for_line(line_idx: int) -> float:
         indent = (left_indent + first_line_indent) if line_idx == 0 else left_indent
-        return max(12.0, (eff_right_margin - left_margin_x) - indent)
+        return max(12.0, (eff_right_margin - left_margin_x) - indent) + slack
 
     max_w = avail_for_line(0)
     # Build atomic word groups (consecutive non-space tokens stay attached unless oversized)
@@ -339,7 +344,7 @@ def _wrap_paragraph_block(
         if alignment == "right":
             x_start = eff_right_margin - line_w
         elif alignment == "center":
-            x_start = (left_margin_x + right_margin_x) / 2.0 - line_w / 2.0
+            x_start = (center_x if center_x is not None else (left_margin_x + right_margin_x) / 2.0) - line_w / 2.0
         elif alignment == "justify" and not is_last:
             spaces = sum(s.text.count(" ") for s in merged_segs)
             if spaces > 0 and avail > line_w:
@@ -465,7 +470,12 @@ _NON_TEXT_PAINTING_OPS = frozenset({
     "BI", "ID", "EI", "INLINE IMAGE",
 })
 _TEXT_DRAW_OPS = frozenset({"Tj", "TJ", "'", '"'})
-_SAFE_INHERITED_GS_KEYS = frozenset({"/Type", "/ca", "/CA", "/SA", "/AIS", "/TK", "/BM", "/SMask"})
+_TEXT_POSITION_OPS = frozenset({"Tm", "Td", "TD", "T*"})
+_SPLITTABLE_TEXT_OPS = _PERSISTENT_STATE_OPS | _TEXT_POSITION_OPS | _TEXT_DRAW_OPS | {"BDC", "BMC", "EMC"}
+# Paragraph replacement emits fill-only text. Inspection already refuses stroked text.
+_SAFE_INHERITED_GS_KEYS = frozenset({
+    "/Type", "/ca", "/CA", "/SA", "/AIS", "/TK", "/BM", "/SMask", "/LC", "/LJ", "/LW", "/ML",
+})
 
 
 def _resolve_inherited_resources_readonly(page_obj: Dictionary) -> Dictionary:
@@ -570,7 +580,8 @@ class _StreamExecState:
     pending_complex: bool
     unsafe_gs: bool
     leading: float
-    q_stack: list[tuple[list[float], list[list[tuple[float, float]]], bool, bool, float]]
+    line_width: float
+    q_stack: list[tuple[list[float], list[list[tuple[float, float]]], bool, bool, float, float]]
     mc_stack: list[tuple[str, int | None, str | None]]
     in_bt: bool
     tlm: list[float]
@@ -602,6 +613,7 @@ def _new_stream_exec_state() -> _StreamExecState:
         pending_complex=False,
         unsafe_gs=False,
         leading=0.0,
+        line_width=1.0,
         q_stack=[],
         mc_stack=[],
         in_bt=False,
@@ -637,10 +649,10 @@ def _step_stream_state(
         st.pending_complex = True
 
     if oname == "q":
-        st.q_stack.append((list(st.ctm), list(st.clip_rects_user), st.nonrect_clip, st.unsafe_gs, st.leading))
+        st.q_stack.append((list(st.ctm), list(st.clip_rects_user), st.nonrect_clip, st.unsafe_gs, st.leading, st.line_width))
     elif oname == "Q":
         if st.q_stack:
-            st.ctm, st.clip_rects_user, st.nonrect_clip, st.unsafe_gs, st.leading = st.q_stack.pop()
+            st.ctm, st.clip_rects_user, st.nonrect_clip, st.unsafe_gs, st.leading, st.line_width = st.q_stack.pop()
     elif oname == "cm" and len(args) == 6:
         st.ctm = _mat_mul([_num(x) for x in args], st.ctm)
     elif oname == "re" and len(args) == 4:
@@ -665,6 +677,12 @@ def _step_stream_state(
     elif oname == "gs" and len(args) == 1:
         if not _is_safe_inherited_gs(args[0], page_resources):
             st.unsafe_gs = True
+        ext = page_resources.get(Name("/ExtGState")) if page_resources is not None else None
+        gs = ext.get(args[0]) if isinstance(ext, Dictionary) and isinstance(args[0], Name) else None
+        if isinstance(gs, Dictionary) and Name("/LW") in gs:
+            st.line_width = _num(gs[Name("/LW")], st.line_width)
+    elif oname == "w" and len(args) == 1:
+        st.line_width = _num(args[0], st.line_width)
     elif oname == "BMC":
         tag = str(args[0]).lstrip("/") if args else ""
         st.mc_stack.append((tag, None, None))
@@ -733,6 +751,120 @@ def _is_safe_insert_state(
         if mcid_val is not None or tag in ("Artifact", "LedgerPDFObj"):
             return False
     return True
+
+
+def _undo_transform(
+    snap: _OpStateSnap, target_urect: tuple[float, float, float, float] | None
+) -> list[float] | None:
+    """The transform back to page coordinates, when that is all that keeps snap from being a safe place."""
+    a, b, c, d, e, f = snap.ctm
+    det = a * d - b * c
+    if abs(det) < 1e-8 or not _is_safe_insert_state(replace(snap, ctm=(1.0, 0.0, 0.0, 1.0, 0.0, 0.0)), target_urect):
+        return None
+    matrix = (d / det, -b / det, -c / det, a / det, (c * f - d * e) / det, (b * e - a * f) / det)
+    inverse = [round(value, 8) for value in matrix]
+    return inverse if _is_identity_ctm(_mat_mul(inverse, snap.ctm)) else None
+
+
+def _covered_later(model: PageModel, target_runs: list[TextRun], area: Rect) -> bool:
+    """Whether anything drawn after the text may touch the area."""
+    if model.unlisted_drawing:
+        return True
+    last = max((run.stream_index, run.op_start) for run in target_runs)
+    return any(
+        (item.stream_index, item.form_chain[0][0] if item.form_chain else item.op_start) > last
+        and item.bbox_visual.intersects(area)
+        for item in (*model.images, *model.vectors)
+    )
+
+
+def _stroke_interiors(
+    page_obj: Dictionary, vectors: list[VectorObject], geom: PageGeom, user_unit: float
+) -> dict[str, Rect]:
+    """Find the unpainted interiors of single, axis-aligned stroked rectangles."""
+    candidates = {
+        (item.stream_index, item.op_end - 1): item for item in vectors
+        if item.paint_op in ("S", "s") and not item.form_chain
+    }
+    if not candidates:
+        return {}
+    contents = page_obj.get(Name("/Contents"))
+    streams = [contents] if isinstance(contents, Stream) else [s for s in contents if isinstance(s, Stream)]
+    resources = _resolve_inherited_resources_readonly(page_obj)
+    state = _new_stream_exec_state()
+    interiors: dict[str, Rect] = {}
+    last_paint = max(candidates)
+    for stream_index, stream in enumerate(streams[: last_paint[0] + 1]):
+        for op_index, (args, operator) in enumerate(pikepdf.parse_content_stream(stream)):
+            key = (stream_index, op_index)
+            if key > last_paint:
+                break
+            item = candidates.get(key)
+            corners = state.pending_rect
+            if item is not None and corners is not None and not state.pending_complex:
+                (x0, y0), (x1, y1), (x2, y2), (x3, y3) = corners
+                if (x0 == x1 and y1 == y2 and x2 == x3 and y3 == y0) or (
+                    y0 == y1 and x1 == x2 and y2 == y3 and x3 == x0
+                ):
+                    a, b, c, d, *_ = state.ctm
+                    half_width = user_unit * abs(state.line_width) / 2
+                    dx, dy = half_width * math.hypot(a, c), half_width * math.hypot(b, d)
+                    if geom.rotate % 180:
+                        dx, dy = dy, dx
+                    # Leave room for hairlines and stroke adjustment.
+                    dx, dy = max(0.5, dx), max(0.5, dy)
+                    box = item.bbox_visual
+                    if box.width > 2 * dx and box.height > 2 * dy:
+                        interiors[item.id] = Rect(box.left + dx, box.top + dy, box.right - dx, box.bottom - dy)
+            _step_stream_state(state, args, operator, resources)
+    return interiors
+
+
+def _state_ops_of_empty_block(ops: list[tuple[list[Any], Operator]]) -> list[tuple[list[Any], Operator]]:
+    """What a marked block without content must leave behind: colors, transforms and q/Q for later text."""
+    out: list[tuple[list[Any], Operator]] = []
+    in_text = False
+    for args, operator in ops:
+        name = str(operator)
+        if name in ("BT", "ET"):
+            in_text = name == "BT"
+        elif name in ("BDC", "BMC", "EMC") or (in_text and name not in _PERSISTENT_STATE_OPS):
+            continue
+        elif name == "Q" and out and str(out[-1][1]) == "q":
+            out.pop()
+        else:
+            out.append((args, operator))
+    return out
+
+
+def _tightened_by(para: Paragraph) -> float:
+    """How far kerning pulls in the widest line. New text is laid out without it and needs that room."""
+    widest = max(para.lines, key=lambda line: line.bbox_visual.width)
+    glyphs = [glyph for run in widest.runs for glyph in run.glyphs]
+    while glyphs and glyphs[-1].char.isspace():
+        glyphs.pop()
+    if not glyphs:
+        return 0.0
+    drawn = glyphs[-1].origin_visual[0] + glyphs[-1].advance_visual - glyphs[0].origin_visual[0]
+    return min(max(0.0, sum(glyph.advance_visual for glyph in glyphs) - drawn), para.font_size_pt)
+
+
+def _figure_in_right_edge_column(para: Paragraph, model: PageModel) -> bool:
+    """Recognize right alignment for amounts on pages with an open transform."""
+    # Inspection sets center_x on paragraphs affected by an open stream transform.
+    if len(para.lines) != 1 or para.center_x is None or not _AMOUNT_WITH_CENTS_RE.fullmatch(para.text.strip()):
+        return False
+    box = para.bbox_visual
+    others = [line for line in model.lines if line.id != para.lines[0].id]
+    return any(
+        abs(other.bbox_visual.right - box.right) <= 1.0
+        and abs(other.bbox_visual.left - box.left) > 1.0
+        and _AMOUNT_WITH_CENTS_RE.fullmatch(other.text.strip())
+        for other in others
+    ) and not any(
+        abs(other.bbox_visual.left - box.left) <= 1.0 and abs(other.bbox_visual.right - box.right) > 1.0
+        for other in others
+    )
 
 
 def _extract_persistent_ops(
@@ -892,6 +1024,8 @@ def neutralize_runs_in_page_streams(
     preserve_marked_content: bool = False,
     target_mcid: int | None = None,
     target_urect: tuple[float, float, float, float] | None = None,
+    artifact_urect: tuple[float, float, float, float] | None = None,
+    covered_later: bool = False,
 ) -> None:
     """Surgically remove or neutralize target runs' operators while keeping all other runs identical.
 
@@ -939,6 +1073,16 @@ def neutralize_runs_in_page_streams(
             pre_ops = pikepdf.parse_content_stream(streams[pre_idx])
             for args, operator in pre_ops:
                 _step_stream_state(exec_state, args, operator, page_resources)
+
+    # Browsers scale the whole page once and never undo it. New text is in page coordinates, so
+    # adding it after such a transform would scale it again.
+    leaves_transform = False
+    if append_ops:
+        end_state = _new_stream_exec_state()
+        for stream in streams[: max_stream_idx + 1]:
+            for args, operator in pikepdf.parse_content_stream(stream):
+                _step_stream_state(end_state, args, operator, page_resources)
+        leaves_transform = not _is_identity_ctm(end_state.ctm)
 
     for s_idx in sorted(by_stream.keys()):
         s_runs = by_stream[s_idx]
@@ -1021,6 +1165,13 @@ def neutralize_runs_in_page_streams(
                 if _is_safe_insert_state(snaps_before[mc_start], target_urect):
                     replace_mc_range = (mc_start, mc_end)
                     in_place_planned = True
+                elif (undo := _undo_transform(snaps_before[mc_start], target_urect)) and all(
+                    str(operator) in _PERSISTENT_STATE_OPS
+                    for _args, operator in _state_ops_of_empty_block(ops[mc_start : mc_end + 1])
+                ):
+                    append_ops = [([], Operator("q")), (undo, Operator("cm")), *append_ops, ([], Operator("Q"))]
+                    replace_mc_range = (mc_start, mc_end)
+                    in_place_planned = True
                 else:
                     q_idx = _find_deferred_safe_q(ops, snaps_after, mc_end + 1, target_op_indices, target_urect)
                     if q_idx is not None:
@@ -1031,7 +1182,37 @@ def neutralize_runs_in_page_streams(
             # Case 2: First target run is inside a completely dropped BT..ET block.
             elif enclosing_drop_bt is not None:
                 b_start, b_end = enclosing_drop_bt
-                if _is_safe_insert_state(snaps_before[b_start], target_urect):
+                st_b = snaps_before[b_start]
+                # Chromium can close enclosing graphics states before closing its marked block.
+                # Replace only the text object and keep the original BDC, EMC, and Q operators.
+                keep_nonstruct = (
+                    preserve_marked_content and enclosing_mc is None and target_mcid is not None
+                    and st_b.mc_stack == (("NonStruct", target_mcid, None),)
+                )
+                keep_artifact = (
+                    target_mcid is None and artifact_urect is not None
+                    and st_b.mc_stack == (("Artifact", None, None),)
+                )
+                undo = None
+                if (
+                    leaves_transform
+                    and (keep_nonstruct or keep_artifact)
+                    and not snaps_after[b_end].unsafe_gs
+                    and len(by_stream) == 1
+                    and all(b_start < idx < b_end for idx in target_op_indices)
+                    and all(
+                        str(operator) in _PERSISTENT_STATE_OPS | _TEXT_POSITION_OPS | _TEXT_DRAW_OPS
+                        for _args, operator in ops[b_start + 1 : b_end]
+                    )
+                ):
+                    # An artifact stays in the exact clip already checked during layout.
+                    undo = _undo_transform(replace(st_b, mc_stack=()), artifact_urect if keep_artifact else target_urect)
+                if undo is not None:
+                    replacement = append_ops[1:-1] if keep_nonstruct else append_ops
+                    append_ops = [([], Operator("q")), (undo, Operator("cm")), *replacement, ([], Operator("Q"))]
+                    insert_at_dropped_bt = (b_start, b_end)
+                    in_place_planned = True
+                elif _is_safe_insert_state(st_b, target_urect):
                     insert_at_dropped_bt = (b_start, b_end)
                     if enclosing_mc is not None and b_start <= enclosing_mc[0] and enclosing_mc[1] <= b_end:
                         suppress_mc_ranges.append((enclosing_mc[0], enclosing_mc[1]))
@@ -1039,7 +1220,6 @@ def neutralize_runs_in_page_streams(
                 else:
                     # EDR-18: If inside an invertible scaled q <cm> block with no clip/unsafe gs,
                     # splice in-place using q <inv_ctm> cm ... Q so reading order is preserved!
-                    st_b = snaps_before[b_start]
                     a, b_, c, d, e, f = st_b.ctm
                     det = a * d - b_ * c
                     clip_ok = (not st_b.nonrect_clip) and (not st_b.pending_clip) and (
@@ -1065,7 +1245,12 @@ def neutralize_runs_in_page_streams(
             elif enclosing_bt is not None:
                 b_start, b_end = enclosing_bt
                 bt_mc_depth = len(snaps_before[b_start].mc_stack)
-                if _is_safe_insert_state(snaps_before[b_start], target_urect):
+                undo = None
+                if leaves_transform and not _is_identity_ctm(snaps_before[b_start].ctm) and all(
+                    str(operator) in _SPLITTABLE_TEXT_OPS for _args, operator in ops[b_start + 1 : b_end]
+                ):
+                    undo = _undo_transform(snaps_before[b_start], target_urect)
+                if undo is not None or _is_safe_insert_state(snaps_before[b_start], target_urect):
                     split_start: int | None = None
                     split_end: int | None = None
                     if enclosing_mc is not None and b_start < enclosing_mc[0] and enclosing_mc[1] < b_end:
@@ -1073,14 +1258,14 @@ def neutralize_runs_in_page_streams(
                         if (
                             len(snaps_before[enclosing_mc[0]].mc_stack) == bt_mc_depth
                             and len(snaps_after[enclosing_mc[1]].mc_stack) == bt_mc_depth
-                            and _is_safe_insert_state(snaps_before[enclosing_mc[0]], target_urect)
+                            and (undo is not None or _is_safe_insert_state(snaps_before[enclosing_mc[0]], target_urect))
                         ):
                             split_start, split_end = enclosing_mc[0], enclosing_mc[1]
                     elif target_mcid is None:
                         # Subcase 3b: Untagged contiguous target run(s) inside a shared BT..ET.
                         if (
                             len(snaps_before[first_target_idx].mc_stack) == bt_mc_depth
-                            and _is_safe_insert_state(snaps_before[first_target_idx], target_urect)
+                            and (undo is not None or _is_safe_insert_state(snaps_before[first_target_idx], target_urect))
                         ):
                             split_start = first_target_idx
                             split_end = first_target_idx
@@ -1118,7 +1303,10 @@ def neutralize_runs_in_page_streams(
                             str(ops[i][1]) in _TEXT_DRAW_OPS and i not in target_op_indices
                             for i in range(split_end + 1, b_end)
                         )
-                        can_split = True
+                        can_split = undo is None or (
+                            _undo_transform(snaps_after[split_end], target_urect) is not None
+                            and not any(split_end < i < b_end for i in target_op_indices)
+                        )
                         restore_ops: list[tuple[list[Any], Operator]] = []
                         if has_suffix_draw:
                             first_suffix_op = next(
@@ -1141,8 +1329,8 @@ def neutralize_runs_in_page_streams(
                                     else:
                                         can_split = False
                                 else:
-                                    # Next op is Tj/TJ on the same line: safe only when tm before split_start was known.
-                                    if snaps_before[split_start].tm_known and snaps_after[split_end].tlm_known:
+                                    # A shared line under an open transform needs explicit suffix positioning.
+                                    if undo is None and snaps_before[split_start].tm_known and snaps_after[split_end].tlm_known:
                                         restore_ops.append(
                                             ([round(v, 6) for v in snaps_after[split_end].tlm], Operator("Tm"))
                                         )
@@ -1162,6 +1350,8 @@ def neutralize_runs_in_page_streams(
                                         can_split = False
 
                         if can_split:
+                            if undo is not None:
+                                append_ops = [([], Operator("q")), (undo, Operator("cm")), *append_ops, ([], Operator("Q"))]
                             split_bt_plan = {
                                 "b_start": b_start,
                                 "b_end": b_end,
@@ -1173,8 +1363,8 @@ def neutralize_runs_in_page_streams(
                             }
                             in_place_planned = True
 
-                # If shared BT..ET could not be split safely, insert right after ET when safe.
-                if not in_place_planned:
+                # Retain the existing fallback for pages that restore the transform.
+                if not in_place_planned and not leaves_transform:
                     if _is_safe_insert_state(snaps_after[b_end], target_urect):
                         insert_after_idx = b_end
                         in_place_planned = True
@@ -1272,13 +1462,21 @@ def neutralize_runs_in_page_streams(
 
             idx += 1
 
-        if append_ops and s_idx == max_stream_idx:
+        if append_ops and s_idx == max_stream_idx and not leaves_transform:
             new_ops.extend(append_ops)
             append_ops = None
 
         stream.write(pikepdf.unparse_content_stream(new_ops))
 
-    if append_ops:
+    if append_ops and leaves_transform:
+        if covered_later:
+            raise NativeEditRefusal(
+                "PARAGRAPH_UNEDITABLE", "Something is drawn over this text, and the edited text would end up on top of it."
+            )
+        raise NativeEditRefusal(
+            "PARAGRAPH_UNEDITABLE", "The active page transform prevents replacing this text safely in its original order."
+        )
+    elif append_ops:
         app_stream = pdf.make_stream(pikepdf.unparse_content_stream(append_ops))
         if isinstance(contents_obj, Array):
             contents_obj.append(app_stream)
@@ -1350,14 +1548,20 @@ def _validate_style_span(span: InlineStyleSpan) -> InlineStyleSpan:
     return span
 
 
-def _diff_new_text_onto_spans(para: Paragraph, new_text: str) -> list[InlineStyleSpan] | None:
-    """When a paragraph has mixed inline styles, preserve untouched styled spans across plain new_text edits."""
+def _diff_new_text_onto_spans(
+    para: Paragraph, new_text: str, origins: dict[str, str | None]
+) -> list[InlineStyleSpan] | None:
+    """When a paragraph has mixed inline styles, preserve untouched styled spans across plain new_text edits.
+
+    Untouched characters keep an approved substitute font. New characters go back to the font it stood
+    in for (origins), so each edit asks again.
+    """
     orig_spans = extract_paragraph_spans(para)
     distinct = {
         (sp.font_resource, round(sp.font_size_pt, 2), sp.color_rgb, sp.color_ops, round(sp.alpha, 3))
         for sp in orig_spans
     }
-    if len(distinct) <= 1:
+    if len(distinct) <= 1 and not any(sp.font_resource in origins for sp in orig_spans):
         return None
     orig_full = "".join(sp.text for sp in orig_spans)
     if not orig_full:
@@ -1375,32 +1579,15 @@ def _diff_new_text_onto_spans(para: Paragraph, new_text: str) -> list[InlineStyl
         if (
             out
             and out[-1].font_resource == st.font_resource
+            and out[-1].require_substitution == st.require_substitution
             and abs(out[-1].font_size_pt - st.font_size_pt) < 0.01
             and out[-1].color_rgb == st.color_rgb
             and out[-1].color_ops == st.color_ops
             and abs(out[-1].alpha - st.alpha) < 0.005
         ):
-            out[-1] = InlineStyleSpan(
-                text=out[-1].text + txt,
-                font_resource=st.font_resource,
-                font_base=st.font_base,
-                font_size_pt=st.font_size_pt,
-                color_rgb=st.color_rgb,
-                alpha=st.alpha,
-                color_ops=st.color_ops,
-            )
+            out[-1] = replace(st, text=out[-1].text + txt)
         else:
-            out.append(
-                InlineStyleSpan(
-                    text=txt,
-                    font_resource=st.font_resource,
-                    font_base=st.font_base,
-                    font_size_pt=st.font_size_pt,
-                    color_rgb=st.color_rgb,
-                    alpha=st.alpha,
-                    color_ops=st.color_ops,
-                )
-            )
+            out.append(replace(st, text=txt))
 
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
         if tag == "equal":
@@ -1408,7 +1595,11 @@ def _diff_new_text_onto_spans(para: Paragraph, new_text: str) -> list[InlineStyl
                 _push(orig_full[k], char_styles[k])
         elif tag in ("replace", "insert"):
             style_ref = char_styles[min(i1, len(char_styles) - 1)]
-            _push(new_text[j1:j2], style_ref)
+            added = new_text[j1:j2]
+            if added.strip() and style_ref.font_resource in origins:
+                origin = origins[style_ref.font_resource]
+                style_ref = replace(style_ref, font_resource=origin or style_ref.font_resource, require_substitution=origin is None)
+            _push(added, style_ref)
     return out
 
 
@@ -1517,13 +1708,55 @@ def _require_saved_styles(lines: list[_WrappedLine], check_model: PageModel, use
             cursor = matched_end
 
 
+def _combined_font_refusal(refusals: list[NativeEditRefusal]) -> NativeEditRefusal:
+    """One refusal naming every font that needs a substitute, so one approval never hides another."""
+    first = refusals[0]
+    details = dict(first.details)
+    details["substitutions"] = [
+        {
+            "fontBase": r.details.get("fontBase"),
+            "characters": list(
+                (r.details.get("missingChars") if r.details.get("substitutionScope") == "all" else None)
+                or r.details.get("substituteChars") or []
+            ),
+            "scope": r.details.get("substitutionScope"),
+        }
+        for r in refusals
+    ]
+    candidates = [
+        name
+        for name in first.details.get("substituteCandidates") or []
+        if all(name in (r.details.get("substituteCandidates") or []) for r in refusals)
+    ]
+    details["substituteCandidates"] = candidates
+    details["canSubstitute"] = bool(candidates)
+    message = first.message
+    if len(refusals) > 1:
+        names = ", ".join(str(r.details.get("fontBase")) for r in refusals[1:])
+        message += f" The same edit also needs a substitute for: {names}."
+    return NativeEditRefusal(first.code, message, details)
+
+
 def _apply_spans_or_text(
     para: Paragraph,
     new_text: str | None,
     spans_spec: list[dict[str, Any]] | None,
+    origins: dict[str, str | None],
 ) -> list[InlineStyleSpan]:
     if spans_spec:
         out: list[InlineStyleSpan] = []
+        prior_resources: list[str | None] = []
+        if any(origin is None for origin in origins.values()) and any(
+            not isinstance(sp.get("_colorOps"), tuple) for sp in spans_spec
+        ):
+            original = extract_paragraph_spans(para)
+            old_text = "".join(sp.text for sp in original)
+            old_resources = [sp.font_resource for sp in original for _ in sp.text]
+            text = "".join(str(sp.get("text", "")) for sp in spans_spec)
+            prior_resources = [None] * len(text)
+            for old, new, size in SequenceMatcher(None, old_text, text, autojunk=False).get_matching_blocks():
+                prior_resources[new:new + size] = old_resources[old:old + size]
+        offset = 0
         for sp in spans_spec:
             raw_rgb = sp.get("colorRgb", para.color_rgb)
             if not isinstance(raw_rgb, (list, tuple)) or len(raw_rgb) != 3:
@@ -1531,22 +1764,38 @@ def _apply_spans_or_text(
             fs = float(sp.get("fontSizePt") if sp.get("fontSizePt") is not None else para.font_size_pt)
             al = float(sp.get("alpha") if sp.get("alpha") is not None else para.alpha)
             rgb = (float(raw_rgb[0]), float(raw_rgb[1]), float(raw_rgb[2]))
-            out.append(
-                _validate_style_span(
-                    InlineStyleSpan(
-                        text=str(sp.get("text", "")),
-                        font_resource=str(sp.get("fontResource") or para.primary_font_resource),
-                        font_base=para.primary_font_base,
-                        font_size_pt=fs,
-                        color_rgb=rgb,
-                        alpha=al,
-                        color_ops=_color_ops_for_span(para, sp, rgb),
-                    )
+            resource = str(sp.get("fontResource") or para.primary_font_resource)
+            internal = isinstance(sp.get("_colorOps"), tuple)
+            require_substitution = bool(sp.get("_requireSubstitution")) if internal else False
+            resource_key = resource.lstrip("/")
+            if not internal and resource_key in origins:
+                # A caller can't pick a substitute font by name. That takes an approval for this edit.
+                origin = origins[resource_key]
+                require_substitution = origin is None
+                resource = origin or resource_key
+            span = _validate_style_span(
+                InlineStyleSpan(
+                    text=str(sp.get("text", "")),
+                    font_resource=resource,
+                    font_base=para.primary_font_base,
+                    font_size_pt=fs,
+                    color_rgb=rgb,
+                    alpha=al,
+                    color_ops=_color_ops_for_span(para, sp, rgb),
+                    require_substitution=require_substitution,
                 )
             )
+            if require_substitution and not internal and span.text:
+                # Unchanged text can keep the legacy substitute it already uses.
+                for keep, chars in groupby(enumerate(span.text, offset), key=lambda item: prior_resources[item[0]] == resource):
+                    text = "".join(ch for _, ch in chars)
+                    out.append(replace(span, text=text, require_substitution=not keep and bool(text.strip())))
+            else:
+                out.append(span)
+            offset += len(span.text)
         return out
     assert new_text is not None
-    diffed = _diff_new_text_onto_spans(para, new_text)
+    diffed = _diff_new_text_onto_spans(para, new_text, origins)
     if diffed is not None:
         return [_validate_style_span(sp) for sp in diffed]
     return [
@@ -1592,50 +1841,62 @@ def replace_paragraph_bytes(
 
         page_obj = pdf.pages[page_index].obj
         geom, _media, user_unit = resolve_page_geometry(page_obj)
-        style_spans = _apply_spans_or_text(para, new_text, spans)
+        style_spans = _apply_spans_or_text(para, new_text, spans, substitute_origins(page_obj))
         eff_alignment = alignment or para.alignment
         eff_leading = float(leading_pt) if leading_pt is not None else para.leading_pt
         if not math.isfinite(eff_leading) or eff_leading <= 0:
             raise NativeEditRefusal("INVALID_STYLE", f"Invalid leadingPt {eff_leading}.")
 
-        # Resolve fonts per distinct (font_resource, text)
-        plans_cache: dict[str, FontResolutionPlan] = {}
+        # New text in a legacy substitute is resolved separately from its existing text.
+        plans_cache: dict[tuple[str, bool], FontResolutionPlan] = {}
         styled_segments: list[_StyledSegment] = []
         # Only the reflowed spans are encoded. Existing font resources stay in place;
         # an extension or substitution adds a separate resource for the replacement.
-        chars_by_font: dict[str, str] = {}
+        chars_by_font: dict[tuple[str, bool], str] = {}
         for sp in style_spans:
-            chars_by_font[sp.font_resource] = chars_by_font.get(sp.font_resource, "") + sp.text
-        for fres, ftext in chars_by_font.items():
-            plan, _added = resolve_font_plan(
-                pdf,
-                page_obj,
-                fres,
-                ftext,
-                approved_substitution=approved_substitution,
-            )
-            plans_cache[fres] = plan
-        for sp in style_spans:
-            styled_segments.append(
-                _StyledSegment(
-                    text=sp.text,
-                    plan=plans_cache[sp.font_resource],
-                    font_size_pt=sp.font_size_pt,
-                    color_rgb=sp.color_rgb,
-                    alpha=sp.alpha,
-                    color_ops=sp.color_ops,
+            key = (sp.font_resource, sp.require_substitution)
+            chars_by_font[key] = chars_by_font.get(key, "") + sp.text
+        substitutes: dict[tuple[str, bool], tuple[FontResolutionPlan, frozenset[str]]] = {}
+        refusals: list[NativeEditRefusal] = []
+        for (fres, require_substitution), ftext in chars_by_font.items():
+            try:
+                plan, substitute, sub_chars = resolve_text_fonts(
+                    pdf, page_obj, fres, ftext, approved_substitution, require_substitution=require_substitution
                 )
-            )
+            except NativeEditRefusal as exc:
+                if not exc.details.get("canSubstitute"):
+                    raise
+                refusals.append(exc)
+                continue
+            plans_cache[(fres, require_substitution)] = plan
+            if substitute is not None:
+                substitutes[(fres, require_substitution)] = (substitute, sub_chars)
+        if refusals:
+            raise _combined_font_refusal(refusals)
+        for sp in style_spans:
+            key = (sp.font_resource, sp.require_substitution)
+            substitute, sub_chars = substitutes.get(key, (None, frozenset()))
+            for in_substitute, chars in groupby(sp.text, key=sub_chars.__contains__):
+                styled_segments.append(
+                    _StyledSegment(
+                        text="".join(chars),
+                        plan=substitute if in_substitute and substitute else plans_cache[key],
+                        font_size_pt=sp.font_size_pt,
+                        color_rgb=sp.color_rgb,
+                        alpha=sp.alpha,
+                        color_ops=sp.color_ops,
+                    )
+                )
 
         para_blocks = _tokenize_spans(styled_segments)
+        if para.keeps_line_breaks and sum(any(tok.strip() for tok, _ in block) for block in para_blocks) < len(para.lines):
+            raise NativeEditRefusal("PARAGRAPH_UNEDITABLE", SEVERAL_PARAGRAPHS)
         left_margin = para.column_bbox.left
         right_margin = max(para.column_bbox.right, para.bbox_visual.right)
         # Preserve original first-line baseline Y
         first_baseline_y = para.lines[0].baseline_y
-        wrapped_lines: list[_WrappedLine] = []
-        cur_y = first_baseline_y
         default_seg = styled_segments[0] if styled_segments else _StyledSegment(
-            "", plans_cache[para.primary_font_resource], para.font_size_pt, para.color_rgb, para.alpha, para.color_ops
+            "", plans_cache[(para.primary_font_resource, False)], para.font_size_pt, para.color_rgb, para.alpha, para.color_ops
         )
 
         alignment_changed = alignment is not None and alignment != para.alignment
@@ -1647,32 +1908,123 @@ def replace_paragraph_bytes(
         eff_left_indent = 0.0 if reset_indents_for_alignment else para.left_indent_pt
         eff_first_line_indent = 0.0 if reset_indents_for_alignment else para.first_line_indent_pt
 
-        for b_idx, block in enumerate(para_blocks):
-            blk_first_indent = eff_first_line_indent if (b_idx == 0 or _paragraph_gap_multiplier > 1.0) else 0.0
-            blk_lines = _wrap_paragraph_block(
-                block,
-                default_seg,
-                left_margin,
-                right_margin,
-                blk_first_indent,
-                eff_left_indent,
-                eff_alignment,
-                eff_leading,
-                cur_y,
-                right_indent=eff_right_indent,
+        if not alignment_changed and eff_alignment in ("right", "center"):
+            # These lines start wherever their length puts them. Only the widest one shows the room.
+            eff_left_indent = max(0.0, min(ln.left_x for ln in para.lines) - left_margin)
+            eff_first_line_indent = 0.0
+
+        target_runs = [r for ln in para.lines for r in ln.runs]
+        exclude_ids = {r.id for r in target_runs}
+        obstacles = collect_page_obstacles(
+            model, geom, page_obj, exclude_ids, target_rect=para.bbox_visual
+        )
+        enclosing_vectors = collect_enclosing_vectors(model, para.bbox_visual)
+
+        def collisions_with(rect: Rect) -> list[dict[str, Any]]:
+            return [
+                {"id": obs_id, "kind": obs_kind, "bbox": obs_rect.to_list()}
+                for obs_id, obs_kind, obs_rect in obstacles
+                if rect.intersects(obs_rect, margin=1.5)
+            ]
+
+        def borders_crossed_by(rect: Rect) -> list[dict[str, Any]]:
+            crossed = []
+            for enc_id, enc_kind, enc_rect in enclosing_vectors:
+                eff_enclosure = Rect(
+                    min(enc_rect.left, para.bbox_visual.left),
+                    min(enc_rect.top, para.bbox_visual.top),
+                    max(enc_rect.right, para.bbox_visual.right),
+                    max(enc_rect.bottom, para.bbox_visual.bottom),
+                )
+                if not _rect_encloses(eff_enclosure, rect, slack=0.0):
+                    crossed.append({"id": enc_id, "kind": enc_kind, "bbox": enc_rect.to_list()})
+            return crossed
+
+        def clipped(rect: Rect) -> bool:
+            if para.nonrect_clip:
+                return True
+            corners = [
+                _visual_pt_to_user(geom, user_unit, x, y)
+                for x, y in ((rect.left, rect.top), (rect.right, rect.top), (rect.right, rect.bottom), (rect.left, rect.bottom))
+            ]
+            xs, ys = zip(*corners)
+            box = (min(xs), min(ys), max(xs), max(ys))
+            return any(not _clip_contains_box(list(cr), box) for cr in para.clip_rects_user)
+
+        placed_alignment = eff_alignment
+        if alignment is None and eff_alignment == "left" and _figure_in_right_edge_column(para, model):
+            placed_alignment = "right"
+
+        # A single line has no wrapping width of its own. Let it grow while the space beside it is empty.
+        if len(para.lines) == 1 and len(para_blocks) == 1 and not model.unlisted_drawing:
+            needed = sum(_measure_token(tok, seg) for tok, seg in para_blocks[0])
+            line = para.bbox_visual
+            extra = needed - (right_margin - max(0.0, eff_right_indent) - left_margin - eff_left_indent) + 0.02
+            grow_left = {"right": extra, "center": extra / 2.0}.get(placed_alignment, 0.0)
+            grow_right = extra - grow_left
+            beside = max(1.0, para.font_size_pt * 0.5)
+            # Keep to the page's own margins: where its text starts and ends, or the same space on both sides.
+            text_left = max(18.0, min(ln.bbox_visual.left for ln in model.lines))
+            text_right = max(ln.bbox_visual.right for ln in model.lines)
+            text_right = min(model.display_width_pt - 18.0, max(text_right, model.display_width_pt - text_left))
+            grown = Rect(
+                line.left - (grow_left + beside if grow_left else 0.0),
+                line.top,
+                line.right + (grow_right + beside if grow_right else 0.0),
+                line.bottom,
             )
-            wrapped_lines.extend(blk_lines)
-            if b_idx + 1 < len(para_blocks):
-                cur_y = blk_lines[-1].baseline_y + eff_leading * _paragraph_gap_multiplier
+            if (
+                extra > 0.02
+                and not alignment_changed
+                and line.left - grow_left >= min(text_left, line.left)
+                and line.right + grow_right <= max(text_right, line.right)
+                and not (collisions_with(grown) or borders_crossed_by(grown) or clipped(grown))
+            ):
+                left_margin -= grow_left
+                right_margin += grow_right
+
+        def lay_out(slack: float) -> list[_WrappedLine]:
+            laid: list[_WrappedLine] = []
+            cur_y = first_baseline_y
+            for b_idx, block in enumerate(para_blocks):
+                laid.extend(
+                    _wrap_paragraph_block(
+                        block,
+                        default_seg,
+                        left_margin,
+                        right_margin,
+                        eff_first_line_indent if (b_idx == 0 or _paragraph_gap_multiplier > 1.0) else 0.0,
+                        eff_left_indent,
+                        placed_alignment,
+                        eff_leading,
+                        cur_y,
+                        right_indent=eff_right_indent,
+                        slack=slack,
+                        center_x=None if alignment_changed else para.center_x,
+                    )
+                )
+                cur_y = laid[-1].baseline_y + eff_leading * _paragraph_gap_multiplier
+            return laid
+
+        def rect_of(lines: list[_WrappedLine]) -> Rect:
+            return Rect(
+                min(wl.left_x for wl in lines),
+                min(wl.baseline_y - wl.ascent_pt for wl in lines),
+                max(wl.left_x + max(wl.width_pt, 1.0) for wl in lines),
+                max(wl.baseline_y + wl.descent_pt for wl in lines),
+            )
+
+        wrapped_lines = lay_out(0.0)
+        if len(wrapped_lines) > len(para.lines) and not model.unlisted_drawing and (room := _tightened_by(para)):
+            tighter = lay_out(room)
+            area = rect_of(tighter)
+            if len(tighter) <= len(para.lines) and not (collisions_with(area) or borders_crossed_by(area) or clipped(area)):
+                wrapped_lines = tighter
 
         # Compute exact bounding box of wrapped output
         if not wrapped_lines or not any(wl.segments and any(s.text.strip() for s in wl.segments) for wl in wrapped_lines):
             raise NativeEditRefusal("EMPTY_PARAGRAPH_EDIT", "Paragraph text cannot be completely empty.")
-        new_left = min(wl.left_x for wl in wrapped_lines)
-        new_right = max(wl.left_x + max(wl.width_pt, 1.0) for wl in wrapped_lines)
-        new_top = min(wl.baseline_y - wl.ascent_pt for wl in wrapped_lines)
-        new_bottom = max(wl.baseline_y + wl.descent_pt for wl in wrapped_lines)
-        new_rect = Rect(new_left, new_top, new_right, new_bottom)
+        new_rect = rect_of(wrapped_lines)
 
         # Page boundary check
         margin = 2.0
@@ -1695,16 +2047,50 @@ def replace_paragraph_bytes(
             )
 
         # Obstacle collision check (strict non-overlap with nearby text, schedules, figures, images, vectors, annots)
-        target_runs = [r for ln in para.lines for r in ln.runs]
-        exclude_ids = {r.id for r in target_runs}
-        obstacles = collect_page_obstacles(
-            model, geom, page_obj, exclude_ids, target_rect=para.bbox_visual
-        )
-        collisions: list[dict[str, Any]] = []
-        for obs_id, obs_kind, obs_rect in obstacles:
-            if new_rect.intersects(obs_rect, margin=1.5):
-                collisions.append({"id": obs_id, "kind": obs_kind, "bbox": obs_rect.to_list()})
-
+        collisions = collisions_with(new_rect)
+        # Inspection sets center_x when the paragraph's stream leaves its transform open.
+        if para.center_x is not None and model.unlisted_drawing:
+            last_line = para.lines[-1]
+            # Use the same nominal descent as reflow when comparing the bottom of the text.
+            original_bottom = max(
+                para.bbox_visual.bottom, last_line.baseline_y + max(run.font_size_pt for run in last_line.runs) * 0.24
+            )
+            if new_rect.bottom > original_bottom + 0.01:
+                collisions.append({"kind": "unlisted-drawing"})
+        if para.center_x is not None and len(para.lines) > 1:
+            first_run = min(target_runs, key=lambda run: (run.stream_index, run.op_start))
+            later_runs = [
+                run for run in target_runs
+                if (run.stream_index, run.bt_op_start) > (first_run.stream_index, first_run.bt_op_start)
+            ]
+            new_line_rects = [rect_of([line]) for line in wrapped_lines if line.segments]
+            # Reflow moves later text ahead of intervening paint. A partial
+            # cover can erase a number even when the rest of its line is visible.
+            for stream_idx, paint_op, bounds in model.unlisted_paints:
+                paint_at = (stream_idx, paint_op)
+                if paint_at <= (first_run.stream_index, first_run.op_start):
+                    continue
+                after = [run for run in later_runs if (run.stream_index, run.op_start) > paint_at]
+                if after and any(bounds.intersects(rect) for rect in (*new_line_rects, *(r.bbox_visual for r in after))):
+                    collisions.append({"kind": "intervening-drawing", "bbox": bounds.to_list()})
+                    break
+            enclosing_ids = {vec_id for vec_id, _, _ in enclosing_vectors}
+            interiors = _stroke_interiors(
+                page_obj, [vec for vec in model.vectors if vec.id in enclosing_ids], geom, user_unit
+            )
+            for item in (*model.images, *model.vectors):
+                paint_op = item.form_chain[0][0] if item.form_chain else item.op_end - 1
+                paint_at = (item.stream_index, paint_op)
+                if paint_at <= (first_run.stream_index, first_run.op_start):
+                    continue
+                after = [run for run in later_runs if (run.stream_index, run.op_start) > paint_at]
+                interior = interiors.get(item.id)
+                if after and any(
+                    item.bbox_visual.intersects(rect)
+                    and (interior is None or not _rect_encloses(interior, rect, slack=0.0))
+                    for rect in (*new_line_rects, *(run.bbox_visual for run in after))
+                ):
+                    collisions.append({"id": item.id, "kind": "intervening-drawing", "bbox": item.bbox_visual.to_list()})
         if collisions:
             raise NativeEditRefusal(
                 "PARAGRAPH_COLLISION",
@@ -1721,18 +2107,7 @@ def replace_paragraph_bytes(
 
         # Enclosing container check: text starting inside a shaded card or table cell may reflow within it,
         # but must be refused before writing a copy if the proposed bounds cross the enclosing border.
-        enclosing_vectors = collect_enclosing_vectors(model, para.bbox_visual)
-        enclosure_violations: list[dict[str, Any]] = []
-        for enc_id, enc_kind, enc_rect in enclosing_vectors:
-            eff_enclosure = Rect(
-                min(enc_rect.left, para.bbox_visual.left),
-                min(enc_rect.top, para.bbox_visual.top),
-                max(enc_rect.right, para.bbox_visual.right),
-                max(enc_rect.bottom, para.bbox_visual.bottom),
-            )
-            if not _rect_encloses(eff_enclosure, new_rect, slack=0.0):
-                enclosure_violations.append({"id": enc_id, "kind": enc_kind, "bbox": enc_rect.to_list()})
-
+        enclosure_violations = borders_crossed_by(new_rect)
         if enclosure_violations:
             raise NativeEditRefusal(
                 "PARAGRAPH_COLLISION",
@@ -1766,24 +2141,11 @@ def replace_paragraph_bytes(
             )
 
         # EDR-7: Refuse expansion outside active clipping region (would render invisible text).
-        if para.nonrect_clip or para.clip_rects_user:
-            nr_pts = [
-                _visual_pt_to_user(geom, user_unit, new_rect.left, new_rect.top),
-                _visual_pt_to_user(geom, user_unit, new_rect.right, new_rect.top),
-                _visual_pt_to_user(geom, user_unit, new_rect.right, new_rect.bottom),
-                _visual_pt_to_user(geom, user_unit, new_rect.left, new_rect.bottom),
-            ]
-            nr_urect = (
-                min(p[0] for p in nr_pts),
-                min(p[1] for p in nr_pts),
-                max(p[0] for p in nr_pts),
-                max(p[1] for p in nr_pts),
+        if clipped(new_rect):
+            raise NativeEditRefusal(
+                "PARAGRAPH_CLIPPED",
+                "Reflowed paragraph extends outside its active clipping region and would be hidden.",
             )
-            if para.nonrect_clip or any(not _clip_contains_box(list(cr), nr_urect) for cr in para.clip_rects_user):
-                raise NativeEditRefusal(
-                    "PARAGRAPH_CLIPPED",
-                    "Reflowed paragraph extends outside its active clipping region and would be hidden.",
-                )
 
         # EDR-8: Refuse editing text that is covered/occluded before the edit (e.g. white box overlay).
         if verify_pixels:
@@ -1803,19 +2165,16 @@ def replace_paragraph_bytes(
             mcid_language=target_mcid_language,
             edit_object_id=para.editable_object_id,
         )
-        pad_u = 2.0
         u_pts = [
-            _visual_pt_to_user(geom, user_unit, new_rect.left - pad_u, new_rect.top - pad_u),
-            _visual_pt_to_user(geom, user_unit, new_rect.right + pad_u, new_rect.top - pad_u),
-            _visual_pt_to_user(geom, user_unit, new_rect.right + pad_u, new_rect.bottom + pad_u),
-            _visual_pt_to_user(geom, user_unit, new_rect.left - pad_u, new_rect.bottom + pad_u),
+            _visual_pt_to_user(geom, user_unit, x, y)
+            for x, y in ((new_rect.left, new_rect.top), (new_rect.right, new_rect.bottom),
+                         (new_rect.right, new_rect.top), (new_rect.left, new_rect.bottom))
         ]
-        target_urect = (
-            min(p[0] for p in u_pts),
-            min(p[1] for p in u_pts),
-            max(p[0] for p in u_pts),
-            max(p[1] for p in u_pts),
-        )
+        xs, ys = zip(*u_pts)
+        artifact_urect = (min(xs), min(ys), max(xs), max(ys))
+        x0, y0, x1, y1 = artifact_urect
+        pad_u = 2.0 / user_unit
+        target_urect = (x0 - pad_u, y0 - pad_u, x1 + pad_u, y1 + pad_u)
         neutralize_runs_in_page_streams(
             pdf,
             page_obj,
@@ -1824,6 +2183,8 @@ def replace_paragraph_bytes(
             preserve_marked_content=target_mcid is not None,
             target_mcid=mcid_to_emit,
             target_urect=target_urect,
+            artifact_urect=artifact_urect,
+            covered_later=_covered_later(model, target_runs, para.bbox_visual.union(new_rect)),
         )
 
         out_buf = BytesIO()
@@ -1889,12 +2250,21 @@ def replace_paragraph_bytes(
         "lineCountAfter": len(wrapped_lines),
         "alignment": eff_alignment,
         "leadingPt": eff_leading,
-        "fontPlans": {k: v.to_dict() for k, v in plans_cache.items()},
+        "fontPlans": {v.font_resource if forced else res: v.to_dict() for (res, forced), v in plans_cache.items()},
+        "fontSubstitutions": [
+            {"substitutionFont": plan.substitution_font, "characters": "".join(sorted(chars))}
+            for plan, chars in [
+                *substitutes.values(),
+                *((p, frozenset(chars_by_font[k]) - {"\n"}) for k, p in plans_cache.items() if p.substitution_font),
+            ]
+        ],
         "pixelReport": pixel_report,
     }
 
 
-def _offset_to_span_edits(para: Paragraph, start: int, end: int, replacement: str) -> list[dict[str, Any]]:
+def _offset_to_span_edits(
+    para: Paragraph, start: int, end: int, replacement: str, origins: dict[str, str | None]
+) -> list[dict[str, Any]]:
     """Apply a character-range insert/delete onto extracted inline style spans cleanly."""
     spans = extract_paragraph_spans(para)
     full_text = "".join(s.text for s in spans)
@@ -1924,25 +2294,32 @@ def _offset_to_span_edits(para: Paragraph, start: int, end: int, replacement: st
             mid = replacement if (not inserted and pos <= start <= sp_end) else ""
             if mid:
                 inserted = True
-            combined = prefix + mid + suffix
-            if combined:
-                out.append({
-                    "text": combined,
-                    "fontResource": sp.font_resource,
-                    "fontSizePt": sp.font_size_pt,
-                    "colorRgb": list(sp.color_rgb),
-                    "_colorOps": sp.color_ops,
-                    "alpha": sp.alpha,
-                })
+            if mid.strip() and sp.font_resource in origins:
+                origin = origins[sp.font_resource]
+                pieces = [(prefix, None, False), (mid, origin, origin is None), (suffix, None, False)]
+            else:
+                pieces = [(prefix + mid + suffix, None, False)]
+            for piece, font, force in pieces:
+                if piece:
+                    out.append({
+                        "text": piece,
+                        "fontResource": font or sp.font_resource,
+                        "fontSizePt": sp.font_size_pt,
+                        "colorRgb": list(sp.color_rgb),
+                        "_colorOps": sp.color_ops,
+                        "_requireSubstitution": force,
+                        "alpha": sp.alpha,
+                    })
         pos = sp_end
     if not inserted and replacement:
         ref = spans[-1]
         out.append({
             "text": replacement,
-            "fontResource": ref.font_resource,
+            "fontResource": origins.get(ref.font_resource) or ref.font_resource,
             "fontSizePt": ref.font_size_pt,
             "colorRgb": list(ref.color_rgb),
             "_colorOps": ref.color_ops,
+            "_requireSubstitution": ref.font_resource in origins and origins[ref.font_resource] is None,
             "alpha": ref.alpha,
         })
     return out
@@ -1959,7 +2336,8 @@ def insert_in_paragraph_bytes(
     with pikepdf.open(BytesIO(src_bytes)) as pdf:
         model = inspect_page(pdf, page_index)
         para = _find_paragraph(model, paragraph_id)
-    spans = _offset_to_span_edits(para, char_offset, char_offset, insert_text)
+        origins = substitute_origins(pdf.pages[page_index].obj)
+    spans = _offset_to_span_edits(para, char_offset, char_offset, insert_text, origins)
     return replace_paragraph_bytes(src_bytes, page_index, paragraph_id, spans=spans, **kwargs)
 
 
@@ -1974,7 +2352,8 @@ def delete_in_paragraph_bytes(
     with pikepdf.open(BytesIO(src_bytes)) as pdf:
         model = inspect_page(pdf, page_index)
         para = _find_paragraph(model, paragraph_id)
-    spans = _offset_to_span_edits(para, start_offset, end_offset, "")
+        origins = substitute_origins(pdf.pages[page_index].obj)
+    spans = _offset_to_span_edits(para, start_offset, end_offset, "", origins)
     return replace_paragraph_bytes(src_bytes, page_index, paragraph_id, spans=spans, **kwargs)
 
 
@@ -1989,7 +2368,8 @@ def split_paragraph_bytes(
     with pikepdf.open(BytesIO(src_bytes)) as pdf:
         model = inspect_page(pdf, page_index)
         para = _find_paragraph(model, paragraph_id)
-    spans = _offset_to_span_edits(para, char_offset, char_offset, "\n")
+        origins = substitute_origins(pdf.pages[page_index].obj)
+    spans = _offset_to_span_edits(para, char_offset, char_offset, "\n", origins)
     # Splitting adds one blank paragraph gap, so allow expanding downward if clear space exists
     kwargs.setdefault("allow_expand_into_clear_space", True)
     kwargs.setdefault("_paragraph_gap_multiplier", 1.85)

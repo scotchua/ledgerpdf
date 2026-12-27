@@ -658,7 +658,11 @@ def _run_operations(data: bytes, page_index: int, ops: list[dict[str, Any]]) -> 
             # A previous edit can push the page over an inspection limit.
             with _open_pdf(cur) as pdf:
                 _inspect_page_for_edit(pdf, page_index)
-        cur, meta = _execute_single_op(cur, page_index, op, tagged)
+        try:
+            cur, meta = _execute_single_op(cur, page_index, op, tagged)
+        except NativeEditRefusal as exc:
+            exc.details.setdefault("operationIndex", op_index)
+            raise
         results.append(meta)
     if tagged:
         after_val = validate_tagged_consistency(cur)

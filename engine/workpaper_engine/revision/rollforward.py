@@ -28,6 +28,7 @@ from .. import binder as binder_mod
 from .. import session_store
 from ..pdf_snapshot import read_pdf_snapshot
 from .descriptors import RevisionInputError, _image_stream_sha256, _page_geometry
+from ..form_calc import AppearanceReadBudget
 from .diff_engine import _render_rgb, compare_aligned_pair
 
 _VALID_MARK_KINDS = frozenset({"tick", "cross", "text", "note", "conn", "date", "graphic"})
@@ -289,6 +290,8 @@ def _compute_changed_before_pages(
 ) -> set[int]:
     """Compute changed 'before' pages directly across every matched pair (RF-7)."""
     changed: set[int] = set()
+    before_budget = AppearanceReadBudget()
+    after_budget = AppearanceReadBudget()
     for m in alignment.get("mappings", []):
         bi = int(m["beforePage"])
         ai = int(m["afterPage"])
@@ -300,6 +303,8 @@ def _compute_changed_before_pages(
                 ai,
                 suppress_scan_noise=False,
                 suppress_background=False,
+                before_appearance_budget=before_budget,
+                after_appearance_budget=after_budget,
             )
             if diff.get("verdict") != "unchanged":
                 changed.add(bi)

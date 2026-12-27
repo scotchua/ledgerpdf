@@ -188,6 +188,7 @@ import {
   tapeTotal,
   tapeRunningCents,
   tapeSize,
+  tapeFitError,
   tapeSourceIdentity,
   tapeSourceAvailable,
   toTapeEntry,
@@ -5028,13 +5029,11 @@ registerTool(
     }
   },
   async ({ pageId, nx, ny, entries, title }) => {
-    if (!session.pages.some((p) => p.id === pageId)) return fail(`unknown page id: ${pageId}`)
+    const page = session.pages.find((p) => p.id === pageId)
+    if (!page) return fail(`unknown page id: ${pageId}`)
     const lines = entries.map((e) => toTapeEntry(e as never))
-    const page = pageSize(session.pages.find((p) => p.id === pageId)!)
-    const card = tapeSize({ id: '', page: pageId, nx, ny, entries: lines, created: '', author: '', ...(title ? { title } : {}) })
-    if (card.w > page.w || card.h > page.h) {
-      return fail('This calculator tape is larger than the page, so amounts would be cut off. Split it into shorter tapes.')
-    }
+    const fitError = tapeFitError({ id: '', page: pageId, nx, ny, entries: lines, created: '', author: '', ...(title ? { title } : {}) }, page)
+    if (fitError) return fail(fitError)
     mutating(
       'add_tape',
       `Tape on ${pageId}${title ? ` ("${title}")` : ''}: ${lines.length} line(s), total ${formatAmount(tapeTotal(lines))}`
@@ -5091,13 +5090,16 @@ registerTool(
     const entry = { value: Math.abs(cents) / 100, op: negative ? '-' as const : '+' as const,
       addedBy: 'agent' as const,
       source: { ...source, ...(context ? { context } : {}) } }
-    const line = currentTape.entries.length + 1
+    const entries = [...currentTape.entries, entry]
+    const fitError = tapeFitError({ ...currentTape, entries }, session.pages.find(page => page.id === currentTape.page))
+    if (fitError) return fail(fitError)
+    const line = entries.length
     // This modifies a pre-existing artifact, so run-level revert cannot
     // surgically subtract the line without risking later human edits.
     mutating('append_found_figure', `Appended ${negative ? '-' : '+'}${formatAmount(entry.value)} to tape ${tapeId} line ${line}; ` +
       `printed source ${JSON.stringify({ page: source.page, sourceIndex: source.sourceIndex,
         fingerprint: source.fingerprint, rect: source.rect, text: source.text })}; by agent`, true)
-    session = updateTape(session, tapeId, { entries: [...currentTape.entries, entry] })
+    session = updateTape(session, tapeId, { entries })
     focus(currentTape.page)
     return text(`Added ${source.text} to tape ${tapeId}, line ${line} (${negative ? '-' : '+'}${formatAmount(entry.value)}). This in-place tape edit cannot be undone by agent-run revert.`)
   }
@@ -6571,11 +6573,12 @@ registerTool(
       title: label.slice(0, 28), footing: { expectedCents: stated, toleranceCents: toleranceCents ?? 0,
         ...(boundStated ? { statedSource: boundStated } : {}),
         ...(requestId ? { requestId, requestDigest } : {}) } }
-    const dimensions = pageSize(session.pages.find((page) => page.id === pageId)!)
-    const card = tapeSize({ ...tapeDraft, id: '', created: '', author: '' })
-    if (card.w > dimensions.w || card.h > dimensions.h) {
-      return fail('This calculator tape is larger than the page, so amounts would be cut off. Foot a shorter column.')
-    }
+    const page = session.pages.find((page) => page.id === pageId)!
+    const candidate = { ...tapeDraft, id: '', created: '', author: '' }
+    const fitError = tapeFitError(candidate, page)
+    if (fitError) return fail(fitError)
+    const dimensions = pageSize(page)
+    const card = tapeSize(candidate)
     // The tape is drawn whole on the page, so the stamp goes by where it really sits.
     const drawnAt = centerOnPage(nx, ny, card.w, card.h, dimensions.w, dimensions.h)
     const stampSize = 20

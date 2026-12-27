@@ -87,11 +87,20 @@ pdf.save(${JSON.stringify(linkedPdf)})`
   let chooseSave = async () => ({ canceled: true })
   const handoffFile = path.join(root, 'native-editor-handoffs.json')
   process.env.WPT_NATIVE_EDITOR_HANDOFF_FILE = handoffFile
+  // Test seams on the engine boundary: reshape a successful preview reply, or hold an apply before it reaches the engine.
+  const engineHooks = { previewReply: null, beforeApply: null }
   registerNativeEditorIpc({
     assertTrusted: () => {},
     runEngine: async (cmd) => {
-      if (cmd.cmd === 'native_edit_apply') applied.push(cmd)
-      return runPythonEngine(cmd)
+      if (cmd.cmd === 'native_edit_apply') {
+        applied.push(cmd)
+        if (engineHooks.beforeApply) await engineHooks.beforeApply(cmd)
+      }
+      const reply = runPythonEngine(cmd)
+      if (cmd.cmd === 'native_edit_preview' && reply.ok && engineHooks.previewReply) {
+        return { ...reply, result: engineHooks.previewReply(reply.result) }
+      }
+      return reply
     },
     dialog: {
       showOpenDialog: async () => ({ canceled: true, filePaths: [] }),
@@ -134,6 +143,11 @@ pdf.save(${JSON.stringify(linkedPdf)})`
   const saved = await handlers.get('nativeEditor:apply')(event, picked.sourceId, 0, insp.sha256, ops, prev.previewId)
   assert.equal(saved.output, outPdf1)
   assert.equal(Object.hasOwn(applied.at(-1), 'acknowledgeEvidenceImpact'), false)
+  // Ordinary Save forwards the digest the engine reported at Preview, distinct from the saved file's digest.
+  assert.match(prev.editedSha256, /^[0-9a-f]{64}$/)
+  assert.equal(applied.at(-1).expectedEditedSha256, prev.editedSha256)
+  assert.equal(saved.editedSha256, prev.editedSha256)
+  assert.notEqual(saved.outputSha256, saved.editedSha256)
 
   // Continue editing saved copy
   const cont = await handlers.get('nativeEditor:continueCopy')(event, picked.sourceId, saved.continueId)
@@ -259,6 +273,141 @@ pdf.save(${JSON.stringify(linkedPdf)})`
   assert.equal(savedAway.output, awayOut)
   assert.equal(Object.hasOwn(applied.at(-1), 'acknowledgeEvidenceImpact'), false)
   assert.deepEqual(await readFile(linkedPdf), linkedBefore)
+
+  // A character the PDF's font lacks comes back as a question, and nothing is drawn until it is answered.
+  const arrowOps = [{ kind: 'replace_paragraph', paragraphId: linkedOps[0].paragraphId, text: 'Audit → done.' }]
+  const askFont = (operations) =>
+    handlers.get('nativeEditor:preview')(event, linked.sourceId, 0, linkedInsp.sha256, operations)
+  const asked = await askFont(arrowOps)
+  assert.deepEqual(asked, {
+    fontQuestion: {
+      operationIndex: 0,
+      parts: [{ fontName: 'Helvetica', characters: ['→'], wholeText: false }],
+      candidates: asked.fontQuestion.candidates
+    }
+  })
+  assert.ok(asked.fontQuestion.candidates.includes('Liberation Sans'))
+  const allowed = await askFont([{ ...arrowOps[0], approvedSubstitution: 'Liberation Sans' }])
+  assert.deepEqual(allowed.results[0].fontSubstitutions, [{ substitutionFont: 'LiberationSans', characters: '→' }])
+
+  // Edited-digest pin: Save is bound to the digest the engine reported at Preview, never to renderer input.
+  const pinOps = [ops[2]]
+  const hex64 = /^[0-9a-f]{64}$/
+  const wrongDigest = 'a'.repeat(64)
+  const pinOut = (name) => path.join(root, name)
+  const pinPreview = () => handlers.get('nativeEditor:preview')(event, picked.sourceId, 0, insp.sha256, pinOps)
+  const pinApply = (previewId, ...rendererExtras) =>
+    handlers.get('nativeEditor:apply')(event, picked.sourceId, 0, insp.sha256, pinOps, previewId, undefined, ...rendererExtras)
+  const forgeDigest = (digest) => (reply) => {
+    const forged = { ...reply }
+    if (digest === undefined) delete forged.editedSha256
+    else forged.editedSha256 = digest
+    return forged
+  }
+  const useSaveTarget = (filePath) => {
+    chooseSave = async () => ({ canceled: false, filePath })
+  }
+
+  // Control: an unforged Preview then Save forwards the pinned digest and ignores extra renderer arguments.
+  const pinGood = await pinPreview()
+  assert.match(pinGood.editedSha256, hex64)
+  useSaveTarget(pinOut('pin-ok.pdf'))
+  let before = applied.length
+  const pinSaved = await pinApply(pinGood.previewId, 'b'.repeat(64))
+  assert.equal(applied.length, before + 1)
+  assert.equal(applied.at(-1).expectedEditedSha256, pinGood.editedSha256)
+  assert.equal(pinSaved.editedSha256, pinGood.editedSha256)
+  assert.notEqual(pinSaved.outputSha256, pinSaved.editedSha256)
+  assert.equal(pinSaved.output, pinOut('pin-ok.pdf'))
+
+  // A digest smuggled inside the operations is rejected by the strict schema before anything else.
+  await assert.rejects(
+    handlers.get('nativeEditor:apply')(
+      event, picked.sourceId, 0, insp.sha256, [{ ...pinOps[0], expectedEditedSha256: 'c'.repeat(64) }], pinGood.previewId
+    ),
+    /expectedEditedSha256/
+  )
+
+  // Missing or malformed engine digests refuse Save and drop any earlier pin. No dialog, engine apply or file follows.
+  const invalidDigests = [
+    undefined, null, '', 'abc', 'g'.repeat(64), 'a'.repeat(63), 'a'.repeat(65),
+    ` ${'a'.repeat(64)}`, `${'a'.repeat(64)}\n`, 12345, ['a'.repeat(64)], { digest: 'a'.repeat(64) }
+  ]
+  const invalidOut = pinOut('pin-invalid.pdf')
+  useSaveTarget(invalidOut)
+  for (const bad of invalidDigests) {
+    const earlier = await pinPreview()
+    engineHooks.previewReply = forgeDigest(bad)
+    try {
+      await assert.rejects(pinPreview(), /cannot be verified for saving/)
+    } finally {
+      engineHooks.previewReply = null
+    }
+    const dialogsBefore = saveDialogCalls
+    before = applied.length
+    await assert.rejects(pinApply(earlier.previewId), /Preview is stale/)
+    assert.equal(saveDialogCalls, dialogsBefore)
+    assert.equal(applied.length, before)
+    await assert.rejects(readFile(invalidOut), { code: 'ENOENT' })
+  }
+
+  // Control: an upper-case digest is still a valid SHA-256 and is pinned in lower case.
+  engineHooks.previewReply = (reply) => ({ ...reply, editedSha256: reply.editedSha256.toUpperCase() })
+  const upperPreview = await pinPreview()
+  engineHooks.previewReply = null
+  useSaveTarget(pinOut('pin-upper.pdf'))
+  await pinApply(upperPreview.previewId)
+  assert.equal(applied.at(-1).expectedEditedSha256, upperPreview.editedSha256.toLowerCase())
+
+  // Saved pixels drifting from what was previewed (the changed-fonts case): engine refuses, nothing is written,
+  // only that preview is dropped, and a fresh Preview recovers.
+  engineHooks.previewReply = forgeDigest(wrongDigest)
+  const drifted = await pinPreview()
+  engineHooks.previewReply = null
+  const driftOut = pinOut('pin-drift.pdf')
+  useSaveTarget(driftOut)
+  before = applied.length
+  await assert.rejects(pinApply(drifted.previewId), /Nothing was saved\. Preview again/)
+  assert.equal(applied.length, before + 1)
+  assert.equal(applied.at(-1).expectedEditedSha256, wrongDigest)
+  await assert.rejects(readFile(driftOut), { code: 'ENOENT' })
+  const dialogsAfterDrift = saveDialogCalls
+  await assert.rejects(pinApply(drifted.previewId), /Preview is stale/)
+  assert.equal(saveDialogCalls, dialogsAfterDrift)
+  assert.equal(applied.length, before + 1)
+  const recovered = await pinPreview()
+  assert.notEqual(recovered.editedSha256, wrongDigest)
+  useSaveTarget(pinOut('pin-recovered.pdf'))
+  const recoveredSaved = await pinApply(recovered.previewId)
+  assert.equal(recoveredSaved.output, pinOut('pin-recovered.pdf'))
+  assert.equal(applied.at(-1).expectedEditedSha256, recovered.editedSha256)
+  assert((await readFile(pinOut('pin-recovered.pdf'))).length > 0)
+
+  // Race: a late refusal of an older Save must not invalidate a newer Preview made while it was in flight.
+  engineHooks.previewReply = forgeDigest(wrongDigest)
+  const older = await pinPreview()
+  engineHooks.previewReply = null
+  let releaseEngine
+  let engineReached
+  const gate = new Promise((resolve) => { releaseEngine = resolve })
+  const atEngine = new Promise((resolve) => { engineReached = resolve })
+  engineHooks.beforeApply = async () => {
+    engineReached()
+    await gate
+  }
+  const raceOut = pinOut('pin-race.pdf')
+  useSaveTarget(raceOut)
+  const lateOutcome = assert.rejects(pinApply(older.previewId), /Nothing was saved\. Preview again/)
+  await atEngine
+  engineHooks.beforeApply = null
+  const newer = await pinPreview()
+  releaseEngine()
+  await lateOutcome
+  await assert.rejects(readFile(raceOut), { code: 'ENOENT' })
+  useSaveTarget(pinOut('pin-race-ok.pdf'))
+  const raceSaved = await pinApply(newer.previewId)
+  assert.equal(raceSaved.output, pinOut('pin-race-ok.pdf'))
+  assert.equal(applied.at(-1).expectedEditedSha256, newer.editedSha256)
 
   // ED-9 Handoff queue lifecycle: fresh desktop preview -> tampered digest refusal -> human ack & approve
   const handoffOut = path.join(root, 'handoff-approved.pdf')

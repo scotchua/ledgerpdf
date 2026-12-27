@@ -322,8 +322,10 @@ function replacementHint(target: Target, replacement: string, consented: boolean
   return fail('This change is unavailable for this run.')
 }
 
-export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = null }: {
+export function EditCopyWorkspace({ onClose, onUnsavedChange, binderPage = null, reboundPage = null }: {
   onClose: () => void
+  /** Keeps the native close prompt informed. Must be stable across renders. */
+  onUnsavedChange?: (unsaved: boolean) => void
   /** The binder page being viewed, resolved from the saved record. Absent with no binder open. */
   binderPage?: BinderPageOriginal | null
   /** The same page when the binder was reopened: only a fingerprint and physical page survive. */
@@ -457,6 +459,15 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
   const editMatchBlocked = searchPaused && editInProgress
   // While a search is active, no list row or page tap may replace or clear that unsaved work.
   const searchProtected = Boolean(textMatches && selected && editInProgress)
+  // What closing the window would lose: a changed or removed run, a chosen PNG, or a typed move or size
+  // (even an invalid one). A preview or a cancelled or failed save keeps these; a saved copy clears them.
+  const unsaved = !saved && Boolean(
+    (selected && (textAction !== 'replace' || replacement !== selected.text)) ||
+    (selectedImage && (replacementImage ||
+      [moveX, moveY].some((value) => parseImageMoveDistance(value) !== 0) ||
+      (scale.trim() && scale.trim() !== '100'))))
+  useLayoutEffect(() => { onUnsavedChange?.(unsaved) }, [onUnsavedChange, unsaved])
+  useLayoutEffect(() => () => { onUnsavedChange?.(false) }, [onUnsavedChange])
   // Preview is cancellable: changing the page, run, or replacement invalidates
   // its token and the late response is discarded. File dialogs/save stay locked.
   const working = choosing || choosingPng || loading || loadingMore || saving || restoring || continuing

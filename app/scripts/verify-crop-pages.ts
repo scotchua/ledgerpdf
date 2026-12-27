@@ -14,7 +14,7 @@ import {
   draftFromMargins, dragFrame, drawFrame, MIN_FRAME_POINTS, readDraft
 } from '../src/renderer/src/crop-frame'
 import {
-  addMark, cropPages, cropsFromMargins, cropUndo, newSession, parseSession, rebindToBinder, revertRun, rotatePages,
+  addMark, addShape, cropPages, cropsFromMargins, cropUndo, newSession, parseSession, rebindToBinder, revertRun, rotatePages,
   samePrintedOccurrence, toSaved, type ProbeWire, type Session, type TapeSource
 } from '../src/renderer/src/session'
 import { reviewSnapshot } from '../src/renderer/src/review'
@@ -88,6 +88,14 @@ const unturned = done(cropPages(turned, [{ id: 'pg_1' }]))
 near([unturned.marks![0].nx, unturned.marks![0].ny], [0.5, 0.4], 'turn, then remove the crop: the mark is on the same spot')
 
 // ---- nothing on the page is cut off or hidden without the person knowing
+const arrowPage = { ...binder(1).pages[0], w: 612, h: 792 }
+const arrowBinder = addShape({ ...binder(1), pages: [arrowPage] }, {
+  kind: 'arrow', page: arrowPage.id, nx: 72 / 612, ny: 200 / 792,
+  nx2: 72 / 612, ny2: 300 / 792, width: 4, color: 'black'
+}).session
+assert.match(refused(cropPages(arrowBinder, [{ id: arrowPage.id, crop: [69 / 612, 0, 1, 1] }])), /drawing.*cut off/)
+done(cropPages(arrowBinder, [{ id: arrowPage.id, crop: [65 / 612, 0, 1, 1] }]))
+
 const cut = refused(cropPages(session, [{ id: 'pg_1', crop: [0.4, 0, 1, 1] }]))
 assert.match(cut, /^Nothing was cropped\. 1 mark on page 1 would be cut off or hidden\./)
 const figure = (page: string, rect: TapeSource['rect']): TapeSource =>
