@@ -32,7 +32,7 @@ from .layout import (
     collect_page_obstacles,
     extract_paragraph_spans,
 )
-from .models import NativeEditRefusal, PageModel, Paragraph, Rect, TextRun
+from .models import NativeEditRefusal, PageModel, Paragraph, Rect, TextRun, VectorObject
 
 
 def _rotation_basis(rotate: int) -> tuple[float, float, float, float]:
@@ -471,7 +471,10 @@ _NON_TEXT_PAINTING_OPS = frozenset({
 _TEXT_DRAW_OPS = frozenset({"Tj", "TJ", "'", '"'})
 _TEXT_POSITION_OPS = frozenset({"Tm", "Td", "TD", "T*"})
 _SPLITTABLE_TEXT_OPS = _PERSISTENT_STATE_OPS | _TEXT_POSITION_OPS | _TEXT_DRAW_OPS | {"BDC", "BMC", "EMC"}
-_SAFE_INHERITED_GS_KEYS = frozenset({"/Type", "/ca", "/CA", "/SA", "/AIS", "/TK", "/BM", "/SMask"})
+# Paragraph replacement emits fill-only text. Inspection already refuses stroked text.
+_SAFE_INHERITED_GS_KEYS = frozenset({
+    "/Type", "/ca", "/CA", "/SA", "/AIS", "/TK", "/BM", "/SMask", "/LC", "/LJ", "/LW", "/ML",
+})
 
 
 def _resolve_inherited_resources_readonly(page_obj: Dictionary) -> Dictionary:
@@ -576,7 +579,8 @@ class _StreamExecState:
     pending_complex: bool
     unsafe_gs: bool
     leading: float
-    q_stack: list[tuple[list[float], list[list[tuple[float, float]]], bool, bool, float]]
+    line_width: float
+    q_stack: list[tuple[list[float], list[list[tuple[float, float]]], bool, bool, float, float]]
     mc_stack: list[tuple[str, int | None, str | None]]
     in_bt: bool
     tlm: list[float]
@@ -608,6 +612,7 @@ def _new_stream_exec_state() -> _StreamExecState:
         pending_complex=False,
         unsafe_gs=False,
         leading=0.0,
+        line_width=1.0,
         q_stack=[],
         mc_stack=[],
         in_bt=False,
@@ -643,10 +648,10 @@ def _step_stream_state(
         st.pending_complex = True
 
     if oname == "q":
-        st.q_stack.append((list(st.ctm), list(st.clip_rects_user), st.nonrect_clip, st.unsafe_gs, st.leading))
+        st.q_stack.append((list(st.ctm), list(st.clip_rects_user), st.nonrect_clip, st.unsafe_gs, st.leading, st.line_width))
     elif oname == "Q":
         if st.q_stack:
-            st.ctm, st.clip_rects_user, st.nonrect_clip, st.unsafe_gs, st.leading = st.q_stack.pop()
+            st.ctm, st.clip_rects_user, st.nonrect_clip, st.unsafe_gs, st.leading, st.line_width = st.q_stack.pop()
     elif oname == "cm" and len(args) == 6:
         st.ctm = _mat_mul([_num(x) for x in args], st.ctm)
     elif oname == "re" and len(args) == 4:
@@ -671,6 +676,12 @@ def _step_stream_state(
     elif oname == "gs" and len(args) == 1:
         if not _is_safe_inherited_gs(args[0], page_resources):
             st.unsafe_gs = True
+        ext = page_resources.get(Name("/ExtGState")) if page_resources is not None else None
+        gs = ext.get(args[0]) if isinstance(ext, Dictionary) and isinstance(args[0], Name) else None
+        if isinstance(gs, Dictionary) and Name("/LW") in gs:
+            st.line_width = _num(gs[Name("/LW")], st.line_width)
+    elif oname == "w" and len(args) == 1:
+        st.line_width = _num(args[0], st.line_width)
     elif oname == "BMC":
         tag = str(args[0]).lstrip("/") if args else ""
         st.mc_stack.append((tag, None, None))
@@ -764,6 +775,48 @@ def _covered_later(model: PageModel, target_runs: list[TextRun], area: Rect) -> 
         and item.bbox_visual.intersects(area)
         for item in (*model.images, *model.vectors)
     )
+
+
+def _stroke_interiors(
+    page_obj: Dictionary, vectors: list[VectorObject], geom: PageGeom, user_unit: float
+) -> dict[str, Rect]:
+    """Find the unpainted interiors of single, axis-aligned stroked rectangles."""
+    candidates = {
+        (item.stream_index, item.op_end - 1): item for item in vectors
+        if item.paint_op in ("S", "s") and not item.form_chain
+    }
+    if not candidates:
+        return {}
+    contents = page_obj.get(Name("/Contents"))
+    streams = [contents] if isinstance(contents, Stream) else [s for s in contents if isinstance(s, Stream)]
+    resources = _resolve_inherited_resources_readonly(page_obj)
+    state = _new_stream_exec_state()
+    interiors: dict[str, Rect] = {}
+    last_paint = max(candidates)
+    for stream_index, stream in enumerate(streams[: last_paint[0] + 1]):
+        for op_index, (args, operator) in enumerate(pikepdf.parse_content_stream(stream)):
+            key = (stream_index, op_index)
+            if key > last_paint:
+                break
+            item = candidates.get(key)
+            corners = state.pending_rect
+            if item is not None and corners is not None and not state.pending_complex:
+                (x0, y0), (x1, y1), (x2, y2), (x3, y3) = corners
+                if (x0 == x1 and y1 == y2 and x2 == x3 and y3 == y0) or (
+                    y0 == y1 and x1 == x2 and y2 == y3 and x3 == x0
+                ):
+                    a, b, c, d, *_ = state.ctm
+                    half_width = user_unit * abs(state.line_width) / 2
+                    dx, dy = half_width * math.hypot(a, c), half_width * math.hypot(b, d)
+                    if geom.rotate % 180:
+                        dx, dy = dy, dx
+                    # Leave room for hairlines and stroke adjustment.
+                    dx, dy = max(0.5, dx), max(0.5, dy)
+                    box = item.bbox_visual
+                    if box.width > 2 * dx and box.height > 2 * dy:
+                        interiors[item.id] = Rect(box.left + dx, box.top + dy, box.right - dx, box.bottom - dy)
+            _step_stream_state(state, args, operator, resources)
+    return interiors
 
 
 def _state_ops_of_empty_block(ops: list[tuple[list[Any], Operator]]) -> list[tuple[list[Any], Operator]]:
@@ -970,6 +1023,7 @@ def neutralize_runs_in_page_streams(
     preserve_marked_content: bool = False,
     target_mcid: int | None = None,
     target_urect: tuple[float, float, float, float] | None = None,
+    artifact_urect: tuple[float, float, float, float] | None = None,
     covered_later: bool = False,
 ) -> None:
     """Surgically remove or neutralize target runs' operators while keeping all other runs identical.
@@ -1127,7 +1181,37 @@ def neutralize_runs_in_page_streams(
             # Case 2: First target run is inside a completely dropped BT..ET block.
             elif enclosing_drop_bt is not None:
                 b_start, b_end = enclosing_drop_bt
-                if _is_safe_insert_state(snaps_before[b_start], target_urect):
+                st_b = snaps_before[b_start]
+                # Chromium can close enclosing graphics states before closing its marked block.
+                # Replace only the text object and keep the original BDC, EMC, and Q operators.
+                keep_nonstruct = (
+                    preserve_marked_content and enclosing_mc is None and target_mcid is not None
+                    and st_b.mc_stack == (("NonStruct", target_mcid, None),)
+                )
+                keep_artifact = (
+                    target_mcid is None and artifact_urect is not None
+                    and st_b.mc_stack == (("Artifact", None, None),)
+                )
+                undo = None
+                if (
+                    leaves_transform
+                    and (keep_nonstruct or keep_artifact)
+                    and not snaps_after[b_end].unsafe_gs
+                    and len(by_stream) == 1
+                    and all(b_start < idx < b_end for idx in target_op_indices)
+                    and all(
+                        str(operator) in _PERSISTENT_STATE_OPS | _TEXT_POSITION_OPS | _TEXT_DRAW_OPS
+                        for _args, operator in ops[b_start + 1 : b_end]
+                    )
+                ):
+                    # An artifact stays in the exact clip already checked during layout.
+                    undo = _undo_transform(replace(st_b, mc_stack=()), artifact_urect if keep_artifact else target_urect)
+                if undo is not None:
+                    replacement = append_ops[1:-1] if keep_nonstruct else append_ops
+                    append_ops = [([], Operator("q")), (undo, Operator("cm")), *replacement, ([], Operator("Q"))]
+                    insert_at_dropped_bt = (b_start, b_end)
+                    in_place_planned = True
+                elif _is_safe_insert_state(st_b, target_urect):
                     insert_at_dropped_bt = (b_start, b_end)
                     if enclosing_mc is not None and b_start <= enclosing_mc[0] and enclosing_mc[1] <= b_end:
                         suppress_mc_ranges.append((enclosing_mc[0], enclosing_mc[1]))
@@ -1135,7 +1219,6 @@ def neutralize_runs_in_page_streams(
                 else:
                     # EDR-18: If inside an invertible scaled q <cm> block with no clip/unsafe gs,
                     # splice in-place using q <inv_ctm> cm ... Q so reading order is preserved!
-                    st_b = snaps_before[b_start]
                     a, b_, c, d, e, f = st_b.ctm
                     det = a * d - b_ * c
                     clip_ok = (not st_b.nonrect_clip) and (not st_b.pending_clip) and (
@@ -1901,7 +1984,8 @@ def replace_paragraph_bytes(
 
         # Obstacle collision check (strict non-overlap with nearby text, schedules, figures, images, vectors, annots)
         collisions = collisions_with(new_rect)
-        if model.unlisted_drawing:
+        # Inspection sets center_x when the paragraph's stream leaves its transform open.
+        if para.center_x is not None and model.unlisted_drawing:
             last_line = para.lines[-1]
             # Use the same nominal descent as reflow when comparing the bottom of the text.
             original_bottom = max(
@@ -1909,22 +1993,38 @@ def replace_paragraph_bytes(
             )
             if new_rect.bottom > original_bottom + 0.01:
                 collisions.append({"kind": "unlisted-drawing"})
-        if len(para.lines) > 1:
+        if para.center_x is not None and len(para.lines) > 1:
             first_run = min(target_runs, key=lambda run: (run.stream_index, run.op_start))
             later_runs = [
                 run for run in target_runs
                 if (run.stream_index, run.bt_op_start) > (first_run.stream_index, first_run.bt_op_start)
             ]
             new_line_rects = [rect_of([line]) for line in wrapped_lines if line.segments]
+            # Reflow moves later text ahead of intervening paint. A partial
+            # cover can erase a number even when the rest of its line is visible.
+            for stream_idx, paint_op, bounds in model.unlisted_paints:
+                paint_at = (stream_idx, paint_op)
+                if paint_at <= (first_run.stream_index, first_run.op_start):
+                    continue
+                after = [run for run in later_runs if (run.stream_index, run.op_start) > paint_at]
+                if after and any(bounds.intersects(rect) for rect in (*new_line_rects, *(r.bbox_visual for r in after))):
+                    collisions.append({"kind": "intervening-drawing", "bbox": bounds.to_list()})
+                    break
+            enclosing_ids = {vec_id for vec_id, _, _ in enclosing_vectors}
+            interiors = _stroke_interiors(
+                page_obj, [vec for vec in model.vectors if vec.id in enclosing_ids], geom, user_unit
+            )
             for item in (*model.images, *model.vectors):
                 paint_op = item.form_chain[0][0] if item.form_chain else item.op_end - 1
                 paint_at = (item.stream_index, paint_op)
                 if paint_at <= (first_run.stream_index, first_run.op_start):
                     continue
                 after = [run for run in later_runs if (run.stream_index, run.op_start) > paint_at]
-                if after and (
-                    any(item.bbox_visual.intersects(run.bbox_visual) for run in after)
-                    or any(item.bbox_visual.intersects(rect) for rect in new_line_rects)
+                interior = interiors.get(item.id)
+                if after and any(
+                    item.bbox_visual.intersects(rect)
+                    and (interior is None or not _rect_encloses(interior, rect, slack=0.0))
+                    for rect in (*new_line_rects, *(run.bbox_visual for run in after))
                 ):
                     collisions.append({"id": item.id, "kind": "intervening-drawing", "bbox": item.bbox_visual.to_list()})
         if collisions:
@@ -2001,19 +2101,16 @@ def replace_paragraph_bytes(
             mcid_language=target_mcid_language,
             edit_object_id=para.editable_object_id,
         )
-        pad_u = 2.0
         u_pts = [
-            _visual_pt_to_user(geom, user_unit, new_rect.left - pad_u, new_rect.top - pad_u),
-            _visual_pt_to_user(geom, user_unit, new_rect.right + pad_u, new_rect.top - pad_u),
-            _visual_pt_to_user(geom, user_unit, new_rect.right + pad_u, new_rect.bottom + pad_u),
-            _visual_pt_to_user(geom, user_unit, new_rect.left - pad_u, new_rect.bottom + pad_u),
+            _visual_pt_to_user(geom, user_unit, x, y)
+            for x, y in ((new_rect.left, new_rect.top), (new_rect.right, new_rect.bottom),
+                         (new_rect.right, new_rect.top), (new_rect.left, new_rect.bottom))
         ]
-        target_urect = (
-            min(p[0] for p in u_pts),
-            min(p[1] for p in u_pts),
-            max(p[0] for p in u_pts),
-            max(p[1] for p in u_pts),
-        )
+        xs, ys = zip(*u_pts)
+        artifact_urect = (min(xs), min(ys), max(xs), max(ys))
+        x0, y0, x1, y1 = artifact_urect
+        pad_u = 2.0 / user_unit
+        target_urect = (x0 - pad_u, y0 - pad_u, x1 + pad_u, y1 + pad_u)
         neutralize_runs_in_page_streams(
             pdf,
             page_obj,
@@ -2022,6 +2119,7 @@ def replace_paragraph_bytes(
             preserve_marked_content=target_mcid is not None,
             target_mcid=mcid_to_emit,
             target_urect=target_urect,
+            artifact_urect=artifact_urect,
             covered_later=_covered_later(model, target_runs, para.bbox_visual.union(new_rect)),
         )
 

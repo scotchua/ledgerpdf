@@ -13,8 +13,11 @@ import pikepdf
 from pikepdf import Array, Dictionary, Name
 import pypdfium2 as pdfium
 import pytest
+from reportlab.lib.colors import HexColor
 from reportlab.pdfbase.pdfmetrics import stringWidth
+from reportlab.pdfgen import canvas
 
+from workpaper_engine.native_editor.api import _execute_single_op
 from workpaper_engine.native_editor.content_parser import inspect_page
 from workpaper_engine.native_editor.models import NativeEditRefusal, Paragraph
 from workpaper_engine.native_editor.paragraph_editor import _state_ops_of_empty_block, replace_paragraph_bytes
@@ -558,3 +561,189 @@ def test_an_emptied_marked_block_leaves_its_colors_and_groups_behind() -> None:
         ops = list(pikepdf.parse_content_stream(pdf.make_stream(block)))
         kept = [str(operator) for _args, operator in _state_ops_of_empty_block(ops)]
     assert kept == ["q", "rg", "Tf", "Tr", "rg"]
+
+
+def _chromium_page(text: str, *, tagged: bool = False, render_mode: int = 0) -> bytes:
+    content = PAGE + b"q 100 100 2300 3000 re W* n q 3.125 0 0 3.125 0 0 cm /G3 gs\n"
+    if tagged:
+        content += b"/NonStruct <</MCID 0>> BDC\n"
+    content += _text(24, 32, text, size=3.84).replace(b"BT ", f"BT {render_mode} Tr ".encode())
+    content += b"Q Q\n"
+    later = _text(75, 200, "Net paid 480.00")
+    content += b"EMC /NonStruct <</MCID 1>> BDC\n" + later + b"EMC\n" if tagged else later
+    with pikepdf.open(BytesIO(_make(content))) as pdf:
+        page = pdf.pages[0]
+        page.Resources.ExtGState.G3 = Dictionary(BM=Name.Normal, CA=1, ca=1, LC=0, LJ=0, LW=1, ML=4, SA=True)
+        if tagged:
+            page.StructParents = 0
+            root = pdf.make_indirect(Dictionary(Type=Name.StructTreeRoot))
+            elems = Array([
+                pdf.make_indirect(Dictionary(Type=Name.StructElem, S=Name.NonStruct, P=root, Pg=page.obj, K=i))
+                for i in range(2)
+            ])
+            root.K = elems
+            root.ParentTree = Dictionary(Nums=Array([0, elems]))
+            pdf.Root.MarkInfo = Dictionary(Marked=True)
+            pdf.Root.StructTreeRoot = root
+        out = BytesIO()
+        pdf.save(out)
+        return out.getvalue()
+
+
+@pytest.mark.parametrize("tagged", [False, True])
+def test_chromium_g3_replacement_stays_in_place(tagged: bool) -> None:
+    source = _chromium_page("Total due 125.00", tagged=tagged)
+    with pikepdf.open(BytesIO(source)) as pdf:
+        target = inspect_page(pdf, 0).paragraphs[0]
+    expected = "Total due 152.00"
+    edited, _ = _execute_single_op(
+        source, 0, {"kind": "replace_paragraph", "paragraphId": target.id, "text": expected}, tagged
+    )
+    assert (abs(_image(edited) - _image(_chromium_page(expected, tagged=tagged))) > 90).mean() < 0.0005
+    _assert_reader_order(edited, (expected + " Net paid 480.00").split())
+    if tagged:
+        report = validate_tagged_consistency(edited)
+        assert report["valid"]
+        assert [(node["role"], node["mcids"]) for node in report["readingOrder"]] == [
+            ("NonStruct", [0]), ("NonStruct", [1])
+        ]
+        with pikepdf.open(BytesIO(edited)) as pdf:
+            ops = pikepdf.parse_content_stream(pdf.pages[0])
+            assert [(str(args[0]), int(args[1].MCID)) for args, op in ops if str(op) == "BDC"] == [
+                ("/NonStruct", 0), ("/NonStruct", 1)
+            ]
+
+
+@pytest.mark.parametrize("render_mode", [1, 2, 5, 6])
+def test_chromium_stroked_text_is_still_refused(render_mode: int) -> None:
+    source = _chromium_page("Total due 125.00", render_mode=render_mode)
+    with pikepdf.open(BytesIO(source)) as pdf:
+        target = inspect_page(pdf, 0).paragraphs[0]
+    with pytest.raises(NativeEditRefusal, match=f"render mode Tr {render_mode}") as refusal:
+        replace_paragraph_bytes(source, 0, target.id, "Total due 152.00")
+    assert refusal.value.code == "PARAGRAPH_UNEDITABLE"
+
+
+def test_chromium_header_edit_stays_in_its_artifact_and_clip() -> None:
+    date = "12/26/26, 1:24 AM"
+    shortened = "12/26/2, 1:24 AM"
+    source = _make(
+        PAGE + b"q 290 370 465 60 re W n /Artifact <</Type /Pagination /Subtype /Header>> BDC\n"
+        + _text(72, 100, date) + b"Q EMC\n" + _text(72, 200, "Net paid 480.00")
+    )
+    with pikepdf.open(BytesIO(source)) as pdf:
+        target = inspect_page(pdf, 0).paragraphs[0]
+    edited, _ = replace_paragraph_bytes(source, 0, target.id, shortened)
+    _assert_reader_order(edited, (shortened + " Net paid 480.00").split())
+    with pikepdf.open(BytesIO(edited)) as pdf:
+        ops = list(pikepdf.parse_content_stream(pdf.pages[0]))
+        start, = [i for i, (args, op) in enumerate(ops) if str(op) == "BDC" and args[0] == Name.Artifact]
+        end, = [i for i, (_, op) in enumerate(ops) if str(op) == "EMC"]
+        assert any(str(op) == "Tj" and bytes(args[0]) == shortened.encode() for args, op in ops[start:end])
+        clip, = [i for i, (_, op) in enumerate(ops) if str(op) == "W"]
+        del ops[clip]
+        pdf.pages[0].Contents.write(pikepdf.unparse_content_stream(ops))
+        unclipped = BytesIO()
+        pdf.save(unclipped)
+    assert np.array_equal(_image(edited), _image(unclipped.getvalue()))
+    with pytest.raises(NativeEditRefusal, match="clipping region") as refusal:
+        replace_paragraph_bytes(source, 0, target.id, f"{shortened}\n{date}", allow_expand_into_clear_space=True)
+    assert refusal.value.code == "PARAGRAPH_CLIPPED"
+
+
+@pytest.mark.parametrize("drawing", ["inline logo", "gradient header", "frame painted mid"])
+def test_ordinary_pdf_edits_match_main_with_page_drawings(drawing: str) -> None:
+    out = BytesIO()
+    page = canvas.Canvas(out, invariant=1)
+    if drawing == "inline logo":
+        from PIL import Image
+
+        page.drawInlineImage(Image.new("RGB", (8, 8), (10, 20, 200)), 72, 750, 40, 30)
+    elif drawing == "gradient header":
+        page.saveState()
+        clip = page.beginPath()
+        clip.rect(72, 760, 468, 20)
+        page.clipPath(clip, stroke=0)
+        page.linearGradient(72, 760, 540, 780, (HexColor("#003366"), HexColor("#6699cc")))
+        page.restoreState()
+
+    lines = [
+        "The owner paid the balance on April 15 and asked for a",
+        "receipt, which the office sent the same day together with",
+        "a copy of the signed return.",
+    ]
+    page.setFont("Helvetica", 11)
+    for i, line in enumerate(lines):
+        page.drawString(72, 700 - 14 * i, line)
+        if i == 0 and drawing == "frame painted mid":
+            page.rect(60, 640, 400, 90)
+    page.save()
+    source = out.getvalue()
+    with pikepdf.open(BytesIO(source)) as pdf:
+        target, = inspect_page(pdf, 0).paragraphs
+    assert len(target.lines) == 3
+    old = target.flow_text
+    longer = old.replace("signed return", "signed return and every one of the schedules that support it, in full, today")
+    edits = [(longer, 4)]
+    if drawing == "frame painted mid":
+        edits.extend([(old.replace("balance", "payment"), 3), (old.replace("signed ", ""), 3)])
+    for updated, line_count in edits:
+        edited, _ = replace_paragraph_bytes(
+            source, 0, target.id, updated, allow_expand_into_clear_space=line_count > 3
+        )
+        with pikepdf.open(BytesIO(edited)) as pdf:
+            result, = inspect_page(pdf, 0).paragraphs
+        assert len(result.lines) == line_count
+        assert result.flow_text == updated
+
+
+@pytest.mark.parametrize("drawing", ["clear outline", "thick outline", "fill"])
+def test_browser_frame_between_text_objects_checks_painted_area(drawing: str) -> None:
+    frame = {
+        "clear outline": b"1 w 250 350 900 290 re S",
+        "thick outline": b"125 w 250 350 900 290 re S",
+        "fill": b"/Faded gs 1 g 250 350 900 290 re f",
+    }[drawing]
+    first, second = "Sample Harbor Holdings LLC", "100 Dock Street"
+    source = _make(PAGE + _text(72, 105, first) + b"q " + frame + b" Q\n" + _text(72, 125, second))
+    with pikepdf.open(BytesIO(source)) as pdf:
+        target, = inspect_page(pdf, 0).paragraphs
+    updated = f"Harbor Holdings LLC\n{second}"
+    if drawing == "clear outline":
+        edited, _ = replace_paragraph_bytes(source, 0, target.id, updated)
+        assert _lines(edited) == [updated]
+    else:
+        with pytest.raises(NativeEditRefusal) as refusal:
+            replace_paragraph_bytes(source, 0, target.id, updated)
+        assert refusal.value.code == "PARAGRAPH_COLLISION"
+
+
+@pytest.mark.parametrize("kind", ["inline", "shading"])
+@pytest.mark.parametrize("overlaps", [True, False])
+def test_browser_paint_between_lines_cannot_hide_unchanged_digits(kind: str, overlaps: bool) -> None:
+    x = 250 if overlaps else 1400
+    if kind == "inline":
+        paint = f"q 140 0 0 90 {x} 530 cm ".encode() + b"BI /W 1 /H 1 /BPC 8 /CS /G ID \xc8 EI Q\n"
+    else:
+        paint = f"q {x} 530 140 90 re W n /Fade sh Q\n".encode()
+    raw = _make(PAGE + _text(72, 125, "Sample Harbor Holdings LLC") + paint + _text(72, 145, "100 Dock Street"))
+    with pikepdf.open(BytesIO(raw)) as pdf:
+        if kind == "shading":
+            pdf.pages[0].Resources.Shading = Dictionary(Fade=Dictionary(
+                ShadingType=2, ColorSpace=Name.DeviceGray, Coords=Array([x, 480, x + 900, 480]),
+                Function=Dictionary(FunctionType=2, Domain=Array([0, 1]), C0=Array([0.8]), C1=Array([0.9]), N=1),
+            ))
+        buf = BytesIO()
+        pdf.save(buf)
+    source = buf.getvalue()
+    with pikepdf.open(BytesIO(source)) as pdf:
+        target, = inspect_page(pdf, 0).paragraphs
+    updated = "Harbor Holdings LLC\n100 Dock Street"
+    if overlaps:
+        with pytest.raises(NativeEditRefusal) as exc:
+            replace_paragraph_bytes(source, 0, target.id, updated)
+        assert exc.value.code == "PARAGRAPH_COLLISION"
+    else:
+        edited, _ = replace_paragraph_bytes(source, 0, target.id, updated)
+        assert _lines(edited) == [updated]
+        assert np.array_equal(_image(source)[266:311], _image(edited)[266:311])

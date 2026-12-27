@@ -499,6 +499,8 @@ class PageModel:
     truncated: bool = False
     # Shadings and inline images are drawn but not listed in images or vectors.
     unlisted_drawing: bool = False
+    # Page-stream paint order and conservative bounds for inline images and shadings.
+    unlisted_paints: list[tuple[int, int, Rect]] = field(default_factory=list)
 
     def to_public_dict(self) -> dict[str, Any]:
         pw, ph = self.display_width_pt, self.display_height_pt

@@ -1135,6 +1135,7 @@ def inspect_page(pdf: pikepdf.Pdf, page_index: int) -> PageModel:
     warnings: list[str] = []
     truncated = False
     unlisted_drawing = False
+    unlisted_paints: list[tuple[int, int, Rect]] = []
     open_transform_streams: set[int] = set()
 
     # Collect raw /Contents streams individually so operator spans are exact per stream
@@ -1733,6 +1734,18 @@ def inspect_page(pdf: pikepdf.Pdf, page_index: int) -> PageModel:
                 clip_path.finish(gstate)
             elif op_name in ("sh", "INLINE IMAGE"):
                 unlisted_drawing = True
+                # A form paints at its outermost Do. Its internal operation numbers
+                # cannot be compared with those of the paragraph on the page.
+                paint_op = form_chain[0][0] if form_chain else op_idx
+                if op_name == "INLINE IMAGE":
+                    corners = [_transform_pt(gstate.ctm, x, y) for x, y in ((0, 0), (1, 0), (1, 1), (0, 1))]
+                    bounds, _ = _user_points_to_visual_rect(geom, user_unit, corners)
+                elif gstate.clip_rects_user:
+                    # Each active clip contains the intersection. One suffices as an outer bound.
+                    bounds, _ = _user_points_to_visual_rect(geom, user_unit, gstate.clip_rects_user[-1])
+                else:
+                    bounds = Rect(0, 0, display_w, display_h)
+                unlisted_paints.append((stream_index, paint_op, bounds))
             elif op_name == "Do" and len(operands) == 1:
                 xname = str(operands[0]).lstrip("/")
                 xtable = res_dict.get(Name("/XObject"))
@@ -1980,6 +1993,7 @@ def inspect_page(pdf: pikepdf.Pdf, page_index: int) -> PageModel:
         warnings=warnings,
         truncated=truncated,
         unlisted_drawing=unlisted_drawing,
+        unlisted_paints=unlisted_paints,
     )
 
 
