@@ -39,7 +39,6 @@ def run(pdf: Path, code: str, save_as: Path | None = None):
     """Open one file out of view, run JavaScript in it, optionally save a copy, close it."""
     pdf = Path(pdf).resolve()
     source_path = _script_string(str(pdf))
-    # Acrobat's JavaScript path may include a volume name. Supply the full path in both forms.
     body = (
         '(function(expected,devicePath){'
         'if(this.path!==expected && this.path!==devicePath)return "WRONG_DOCUMENT";'
@@ -48,16 +47,35 @@ def run(pdf: Path, code: str, save_as: Path | None = None):
         'return (r.ok?"OK:":"JS:")+escape(JSON.stringify(r));'
         '}).call(this,' + json.dumps(str(pdf)) + ','
     )
+    close_body = (
+        '(function(paths){'
+        'if(paths.indexOf(this.path)!==-1){this.closeDoc(true);return "CLOSED";}'
+        'var docs=app.activeDocs||[];'
+        'for(var i=0;i<docs.length;i++){'
+        'if(paths.indexOf(docs[i].path)!==-1){docs[i].closeDoc(true);return "CLOSED";}'
+        '}return "NOT_FOUND";'
+        '}).call(this,['
+    )
+    output_setup = ""
     save = ""
     if save_as is not None:
-        output_path = _script_string(str(Path(save_as).resolve()))
-        save = f'''
+        output = Path(save_as).resolve()
+        output_setup = f'''set outputPath to {_script_string(str(output))}
+set outputDirAlias to (POSIX file {_script_string(str(output.parent))}) as alias
+set outputDevicePath to "/" & my replaceText(outputDirAlias as text, ":", "/") & {_script_string(output.name)}
+set closeAfterSaveScript to closePrefix & "," & my jsString(outputPath) & "," & my jsString(outputDevicePath) & "]);"
+'''
+        save = '''
     if answer starts with "OK:" then
-      set targetDoc to my documentAtPath(sourcePath)
-      if targetDoc is missing value then error "Acrobat's source document changed."
-      save targetDoc to (POSIX file {output_path})
+      set activePath to do script "this.path"
       considering case
-        if (POSIX path of (file alias of targetDoc)) is {output_path} then set savedPath to {output_path}
+        if activePath is not sourcePath and activePath is not devicePath then error "Acrobat's source document changed."
+      end considering
+      set cleanupScript to closeAfterSaveScript
+      save active doc to (POSIX file outputPath)
+      set activePath to do script "this.path"
+      considering case
+        if activePath is not outputPath and activePath is not outputDevicePath then error "Acrobat did not save the requested PDF."
       end considering
     end if'''
     raw = osascript(r'''
@@ -79,51 +97,24 @@ on jsString(valueText)
   return "\"" & escapedText & "\""
 end jsString
 ''' + f'''
-on documentAtPath(targetPath)
-  tell application "{ACROBAT_APP}"
-    repeat with docIndex from 1 to (count of documents)
-      set candidate to a reference to document docIndex
-      try
-        considering case
-          if (POSIX path of (file alias of candidate)) is targetPath then return candidate
-        end considering
-      end try
-    end repeat
-  end tell
-  return missing value
-end documentAtPath
-
-on closeSource(sourcePath, savedPath)
-  tell application "{ACROBAT_APP}"
-    set targetDoc to missing value
-    if savedPath is not missing value then set targetDoc to my documentAtPath(savedPath)
-    if targetDoc is missing value then set targetDoc to my documentAtPath(sourcePath)
-    if targetDoc is not missing value then close targetDoc saving no
-  end tell
-end closeSource
-
 set sourcePath to {source_path}
 set sourceAlias to (POSIX file sourcePath) as alias
 set devicePath to "/" & my replaceText(sourceAlias as text, ":", "/")
 set javascript to {_script_string(body)} & my jsString(devicePath) & ");"
-set savedPath to missing value
-tell application "{ACROBAT_APP}"
+set closePrefix to {_script_string(close_body)} & my jsString(sourcePath) & "," & my jsString(devicePath)
+set cleanupScript to closePrefix & "]);"
+{output_setup}tell application "{ACROBAT_APP}"
   if (count of documents) is not 0 then error "Acrobat has a document open. Close it and run this again."
-  open sourceAlias invisible yes
   try
-    set targetDoc to my documentAtPath(sourcePath)
-    if targetDoc is missing value then error "Acrobat did not open the requested PDF."
-    considering case
-      if (POSIX path of (file alias of (active doc))) is not sourcePath then error "Acrobat's active document changed."
-    end considering
+    open sourceAlias invisible yes
     set answer to do script javascript
-    if answer does not start with "OK:" and answer does not start with "JS:" then error "Acrobat's active document changed."
+    if answer does not start with "OK:" and answer does not start with "JS:" then error "Acrobat did not open the requested PDF."
     {save}
-    my closeSource(sourcePath, savedPath)
+    if (do script cleanupScript) is not "CLOSED" then error "Acrobat could not find the opened PDF to close it."
     return text 4 thru -1 of answer
   on error errorMessage number errorNumber
     try
-      my closeSource(sourcePath, savedPath)
+      if (count of documents) is not 0 then do script cleanupScript
     end try
     error errorMessage number errorNumber
   end try

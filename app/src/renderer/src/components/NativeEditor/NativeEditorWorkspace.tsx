@@ -88,9 +88,10 @@ function cleanNativeEditorError(error: unknown): string {
 export interface NativeEditorWorkspaceProps {
   binderPage?: BinderPageOriginal | null
   onClose: () => void
+  onUnsavedChange?: (unsaved: boolean) => void
 }
 
-export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEditorWorkspaceProps): React.JSX.Element {
+export function NativeEditorWorkspace({ binderPage = null, onClose, onUnsavedChange }: NativeEditorWorkspaceProps): React.JSX.Element {
   const [source, setSource] = useState<EditorSource | null>(null)
   const [pageIndex, setPageIndex] = useState(0)
   const [inspectData, setInspectData] = useState<NativeEditorInspectResult | null>(null)
@@ -248,6 +249,8 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
   pendingAlignmentRef.current = pendingParagraphAlignment
   const hasUnfinishedTextboxText = Boolean(newTextboxDraft && newTextboxDraft.text.trim().length > 0)
   const hasUnsavedEdits = hasParagraphDraft || Boolean(newTextboxDraft) || (operations.length > 0 && !savedResult)
+  useLayoutEffect(() => { onUnsavedChange?.(hasUnsavedEdits) }, [onUnsavedChange, hasUnsavedEdits])
+  useLayoutEffect(() => () => { onUnsavedChange?.(false) }, [onUnsavedChange])
   const hasUnsavedEditsRef = useRef(hasUnsavedEdits)
   hasUnsavedEditsRef.current = hasUnsavedEdits
 

@@ -2231,7 +2231,9 @@ function createWindow(): void {
         const result = await dialog.showMessageBox(win, {
           type: 'warning',
           title: 'Unsaved workpaper changes',
-          message: rendererWorkspaceDirty ? 'There is unsaved work in an open workspace.' : 'This binder has changes that have not been saved.',
+          message: rendererWorkspaceDirty
+            ? rendererDirty ? 'The binder and an open workspace have unsaved changes.' : 'An open workspace has unsaved changes.'
+            : 'The binder has unsaved changes.',
           detail: 'Keep editing to save your work before closing.',
           buttons: ['Keep editing', 'Discard changes'],
           defaultId: 0,

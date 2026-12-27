@@ -725,7 +725,7 @@ export default function App(): React.JSX.Element {
     }
     return {
       redaction: report('redaction'), formCopy: report('formCopy'),
-      formAuthor: report('formAuthor'), tables: report('tables')
+      formAuthor: report('formAuthor'), tables: report('tables'), nativeEditor: report('nativeEditor')
     }
   }, [])
   useLayoutEffect(() => {
@@ -5717,6 +5717,6 @@ export default function App(): React.JSX.Element {
         />
       )}
     </div>
-    {nativeEditorOpen && <NativeEditorWorkspace binderPage={binderPageOriginal(session, current?.id)} onClose={() => setNativeEditorOpen(false)} />}
+    {nativeEditorOpen && <NativeEditorWorkspace onUnsavedChange={reportWorkspaceUnsaved.nativeEditor} binderPage={binderPageOriginal(session, current?.id)} onClose={() => setNativeEditorOpen(false)} />}
   </>
 }

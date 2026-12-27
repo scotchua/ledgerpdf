@@ -2745,12 +2745,14 @@ export function tapeSize(tape: Tape): { w: number; h: number } {
   }
 }
 
+export const TAPE_FIT_ERROR = 'This calculator tape is larger than the page, so amounts would be cut off. Split it into shorter tapes.'
+
 export function tapeFitError(tape: Tape, page: BinderPage | undefined): string | null {
   if (!page) return null
   const size = pageSize(page)
   const card = tapeSize(tape)
   return card.w > size.w || card.h > size.h
-    ? 'This calculator tape is larger than the page, so amounts would be cut off. Split it into shorter tapes.'
+    ? TAPE_FIT_ERROR
     : null
 }
 
@@ -2827,8 +2829,10 @@ export function compareTapeToStated(session: Session, tapeId: string, expectedTo
     if (error) return { error }
     if (!tapeSourceAvailable(session, statedSource)) return { error: 'The stated-total source is unavailable. Select the printed figure again.' }
   }
-  const checked = updateTape(session, tape.id, { footing: { expectedCents: expected.cents, toleranceCents: 0,
-    ...(statedSource ? { statedSource } : {}) } })
+  const footing = { expectedCents: expected.cents, toleranceCents: 0, ...(statedSource ? { statedSource } : {}) }
+  const fitError = tapeFitError({ ...tape, footing }, session.pages.find(page => page.id === tape.page))
+  if (fitError) return { error: fitError }
+  const checked = updateTape(session, tape.id, { footing })
   const linked = statedSource ? { ...checked, formatVersion: STATED_SOURCE_SESSION_VERSION } : checked
   if (sum === expected.cents) return { session: linked }
   const detail = `${tape.title || 'Calculator tape'} — DOES NOT FOOT. The lines add to ${formatCents(sum)}, ` +

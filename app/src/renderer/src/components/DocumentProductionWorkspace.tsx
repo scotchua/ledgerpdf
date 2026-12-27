@@ -185,7 +185,9 @@ export function DocumentProductionWorkspace({ binderPage = null, onClose }: Docu
   const [outputDir, setOutputDir] = useState<string>('')
   const [busy, setBusy] = useState(false)
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null)
-  const [statusMsg, setStatusMsg] = useState<{ kind: 'ok' | 'error' | 'warn' | 'info'; text: string } | null>(null)
+  type StatusMessage = { kind: 'ok' | 'error' | 'warn' | 'info'; text: string }
+  const [statusMsg, setStatusMsg] = useState<StatusMessage | null>(null)
+  const [writeStatus, setWriteStatus] = useState<StatusMessage | null>(null)
   const [lastResult, setLastResult] = useState<Record<string, unknown> | null>(null)
 
   // Tab 1: Optimize (A9/C4: follow selected profile defaults cleanly!)
@@ -249,7 +251,11 @@ export function DocumentProductionWorkspace({ binderPage = null, onClose }: Docu
   const [wfDryRun, setWfDryRun] = useState(true)
   const [wfEngagementName, setWfEngagementName] = useState('Engagement')
   const [stoppingTask, setStoppingTask] = useState(false)
-  const [timedOutWorkflowArgs, setTimedOutWorkflowArgs] = useState<Record<string, unknown> | null>(null)
+  const [timedOutWorkflow, setTimedOutWorkflow] = useState<{
+    payload: Record<string, unknown>
+    source: SelectedFile | null
+    files: string
+  } | null>(null)
   const [handoffs, setHandoffs] = useState<ProductionHandoffView[]>([])
   const [queueError, setQueueError] = useState<string | null>(null)
   const [handoffConfirmations, setHandoffConfirmations] = useState<Record<string, boolean>>({})
@@ -258,6 +264,7 @@ export function DocumentProductionWorkspace({ binderPage = null, onClose }: Docu
     payload: Record<string, unknown>
     token: ProductionPreviewToken
     taskId: string
+    source: SelectedFile | null
   } | null>(null)
 
   const selectSource = useCallback((file: SelectedFile) => {
@@ -277,7 +284,6 @@ export function DocumentProductionWorkspace({ binderPage = null, onClose }: Docu
     setCleanupBlanks(null)
     setCleanupPreview(null)
     setPendingConfirm(null)
-    setTimedOutWorkflowArgs(null)
   }, [])
 
   const refreshHandoffs = useCallback(async () => {
@@ -446,9 +452,28 @@ export function DocumentProductionWorkspace({ binderPage = null, onClose }: Docu
     payload: Record<string, unknown>,
     previewId: string,
     taskId: string,
-    confirmLosses: boolean
+    confirmLosses: boolean,
+    requestedSource: SelectedFile | null
   ) => {
-    const requestedSource = sourceRef.current
+    const batch = payload.input_paths ?? payload.items
+    const paths = Array.isArray(batch)
+      ? batch.map(item => typeof item === 'string' ? item : item?.sourcePath)
+      : [payload.path ?? requestedSource?.path]
+    const files = paths.filter((file): file is string => typeof file === 'string')
+      .map(file => file.split(/[/\\]/).pop()).join(', ')
+    const report = ({ kind, text }: StatusMessage): void => {
+      setWriteStatus({ kind, text: files ? `${text} (${files})` : text })
+    }
+    const reportFailure = (text: string): void => {
+      if (op === 'production_workflow_run' && /timed out/i.test(text)) {
+        setTimedOutWorkflow({ payload, source: requestedSource, files })
+        report({ kind: 'warn', text: `${text} You can resume from the saved checkpoint.` })
+      } else {
+        report({ kind: 'error', text })
+      }
+    }
+    setStatusMsg(null)
+    setWriteStatus(null)
     setBusy(true)
     setActiveTaskId(taskId)
     setPendingConfirm(null)
@@ -458,29 +483,27 @@ export function DocumentProductionWorkspace({ binderPage = null, onClose }: Docu
         { ...payload, previewId, ...(confirmLosses ? { confirmLosses: true } : {}) },
         taskId
       )
-      if (sourceRef.current !== requestedSource) return
       if (!res.ok) {
-        const errMsg = res.error || `${op} refused.`
-        if (op === 'production_workflow_run' && /timed out/i.test(errMsg)) {
-          setTimedOutWorkflowArgs(payload)
-          setStatusMsg({ kind: 'warn', text: `${errMsg} You can resume from the saved checkpoint.` })
-        } else {
-          setStatusMsg({ kind: 'error', text: errMsg })
-        }
+        reportFailure(res.error || `${op} refused.`)
         return
       }
-      if (op === 'production_workflow_run') setTimedOutWorkflowArgs(null)
-      setLastResult(res.result ?? null)
+      if (op === 'production_workflow_run') {
+        setTimedOutWorkflow(previous => previous &&
+          previous.payload.workflow_id === payload.workflow_id &&
+          previous.payload.output_dir === payload.output_dir &&
+          JSON.stringify(previous.payload.input_paths) === JSON.stringify(payload.input_paths) ? null : previous)
+      }
+      if (sourceRef.current === requestedSource) setLastResult(res.result ?? null)
       const outObj = res.result as Record<string, unknown> | undefined
       // C7: Never show green success for dry runs, failed/partial workflows, or failed PDF/A structural checks!
       if (outObj && outObj.dryRun === true) {
         const plan = Array.isArray(outObj.plan) ? (outObj.plan as Array<{ input?: string; conditionMet?: boolean }>) : []
         const met = plan.filter((p) => p.conditionMet !== false).length
-        setStatusMsg({ kind: 'info', text: `Dry-run plan ready for ${plan.length} file(s) (${met} matching condition); no files were written.` })
+        report({ kind: 'info', text: `Dry-run plan ready for ${plan.length} file(s) (${met} matching condition); no files were written.` })
         return
       }
       if (outObj && outObj.structuralChecksPassed === false) {
-        setStatusMsg({ kind: 'warn', text: `Saved PDF/A output, but structural checks failed — document is NOT PDF/A conformant.` })
+        report({ kind: 'warn', text: `Saved PDF/A output, but structural checks failed.` })
         return
       }
       if (outObj && typeof outObj.runStatus === 'string') {
@@ -490,53 +513,58 @@ export function DocumentProductionWorkspace({ binderPage = null, onClose }: Docu
         const totalDone = typeof outObj.totalCompletedFiles === 'number' ? outObj.totalCompletedFiles : null
         const ckptSaved = outObj.checkpointSaved === true
         if (outObj.cancelled === true) {
-          setStatusMsg({ kind: 'warn', text: `Cancelled ${op}. Written: ${writtenCount}.` })
+          report({ kind: 'warn', text: `Cancelled ${op}. Written: ${writtenCount}.` })
           return
         }
         if (outObj.runStatus === 'paused') {
           const progNote = totalDone !== null && totalJob !== null ? ` (${totalDone} of ${totalJob} completed)` : ''
           const savedNote = ckptSaved ? ' Progress was saved to checkpoint.' : ' No progress was saved.'
-          setStatusMsg({ kind: 'warn', text: `paused: ${op}${progNote}.${savedNote}` })
+          report({ kind: 'warn', text: `paused: ${op}${progNote}.${savedNote}` })
           return
         }
         if (outObj.runStatus === 'nothing to do') {
-          setStatusMsg({ kind: 'info', text: `nothing to do: ${op} skipped all files (0 file(s) written).` })
+          report({ kind: 'info', text: `nothing to do: ${op} skipped all files (0 file(s) written).` })
           return
         }
         if (outObj.runStatus === 'failed') {
-          setStatusMsg({ kind: 'error', text: `failed: ${op} failed for all files${failedList ? ` (${failedList})` : ''}. Written: ${writtenCount}.` })
+          report({ kind: 'error', text: `failed: ${op} failed for all files${failedList ? ` (${failedList})` : ''}. Written: ${writtenCount}.` })
           return
         }
         if (outObj.runStatus === 'partly done') {
-          setStatusMsg({ kind: 'warn', text: `partly done: ${writtenCount} file(s) written; failed: ${failedList || 'unknown'}.` })
+          report({ kind: 'warn', text: `partly done: ${writtenCount} file(s) written; failed: ${failedList || 'unknown'}.` })
           return
         }
         const totSuffix = totalDone !== null && totalJob !== null && totalJob > writtenCount ? ` (${totalDone} of ${totalJob} total job files complete)` : ''
-        setStatusMsg({ kind: 'ok', text: `done: ${op} completed (${writtenCount} file(s) written)${totSuffix}.` })
+        report({ kind: 'ok', text: `done: ${op} completed (${writtenCount} file(s) written)${totSuffix}.` })
         return
       }
-      setStatusMsg({ kind: 'ok', text: `done: Saved separate output from ${op}.` })
+      report({ kind: 'ok', text: `done: Saved separate output from ${op}.` })
     } catch (e) {
-      if (sourceRef.current === requestedSource) setStatusMsg({ kind: 'error', text: cleanProdError(e) })
+      reportFailure(cleanProdError(e))
     } finally {
       setBusy(false)
       setActiveTaskId(null)
     }
   }, [])
 
-  const runWrite = useCallback(async (op: ProductionWriteOp, args: Record<string, unknown>, needsDir = false) => {
-    const targetOut = needsDir ? outputDir : outputPath
+  const runWrite = useCallback(async (
+    op: ProductionWriteOp, args: Record<string, unknown>, needsDir = false,
+    prepared?: { source: SelectedFile | null }
+  ) => {
+    const targetOut = prepared ? args.output_dir : needsDir ? outputDir : outputPath
     if (!targetOut) {
       setStatusMsg({ kind: 'warn', text: needsDir ? 'Choose an output folder first.' : 'Choose a separate output PDF first.' })
       return
     }
     setBusy(true)
     setStatusMsg(null)
+    setWriteStatus(null)
     setPendingConfirm(null)
     const taskId = `task_${Date.now()}`
     setActiveTaskId(taskId)
     try {
-      const payload = buildDesktopWritePayload(op, args, { source, outputPath, outputDir }, needsDir)
+      const requestedSource = prepared ? prepared.source : source
+      const payload = prepared ? args : buildDesktopWritePayload(op, args, { source, outputPath, outputDir }, needsDir)
       const prev = await window.wpt.productionPreview(op, payload, taskId)
       if (sourceRef.current !== source) return
       if (!prev.ok || !prev.result) {
@@ -550,7 +578,7 @@ export function DocumentProductionWorkspace({ binderPage = null, onClose }: Docu
         (prev.result.stepErrors?.length ?? 0) > 0 ||
         Boolean(prev.result.existingJobCheckpoint)
       ) {
-        setPendingConfirm({ op, payload, token: prev.result, taskId })
+        setPendingConfirm({ op, payload, token: prev.result, taskId, source: requestedSource })
         setStatusMsg({
           kind: 'warn',
           text: prev.result.existingJobCheckpoint
@@ -559,7 +587,7 @@ export function DocumentProductionWorkspace({ binderPage = null, onClose }: Docu
         })
         return
       }
-      await executeConfirmedWrite(op, payload, prev.result.previewId, taskId, false)
+      await executeConfirmedWrite(op, payload, prev.result.previewId, taskId, false, requestedSource)
     } catch (e) {
       if (sourceRef.current === source) setStatusMsg({ kind: 'error', text: cleanProdError(e) })
     } finally {
@@ -720,19 +748,20 @@ export function DocumentProductionWorkspace({ binderPage = null, onClose }: Docu
         </nav>
 
         <main className="prod-ws-main">
-          {statusMsg && (
+          {[statusMsg, writeStatus].map((message, index) => message && (
             <div
+              key={index}
               role="status"
               aria-live="polite"
               className={`prod-banner ${
-                statusMsg.kind === 'error' ? 'prod-banner-error'
-                  : statusMsg.kind === 'ok' ? 'prod-banner-ok'
-                    : statusMsg.kind === 'warn' ? 'prod-banner-warn' : ''
+                message.kind === 'error' ? 'prod-banner-error'
+                  : message.kind === 'ok' ? 'prod-banner-ok'
+                    : message.kind === 'warn' ? 'prod-banner-warn' : ''
               }`}
             >
-              {statusMsg.text}
+              {message.text}
             </div>
-          )}
+          ))}
 
           {pendingConfirm && (
             <section className="prod-card prod-banner-warn" data-prod-loss-confirm="true" aria-label="Confirm content losses before writing">
@@ -779,7 +808,7 @@ export function DocumentProductionWorkspace({ binderPage = null, onClose }: Docu
                         type="button"
                         className="prod-btn prod-btn-primary prod-resume-workflow"
                         disabled={busy}
-                        onClick={() => void runWrite(pendingConfirm.op, { ...pendingConfirm.payload, resume: true, start_over: false }, true)}
+                        onClick={() => void runWrite(pendingConfirm.op, { ...pendingConfirm.payload, resume: true, start_over: false }, true, pendingConfirm)}
                       >
                         Resume
                       </button>
@@ -788,7 +817,7 @@ export function DocumentProductionWorkspace({ binderPage = null, onClose }: Docu
                       type="button"
                       className="prod-btn prod-start-over-workflow"
                       disabled={busy}
-                      onClick={() => void runWrite(pendingConfirm.op, { ...pendingConfirm.payload, resume: false, start_over: true }, true)}
+                      onClick={() => void runWrite(pendingConfirm.op, { ...pendingConfirm.payload, resume: false, start_over: true }, true, pendingConfirm)}
                     >
                       Start over
                     </button>
@@ -798,7 +827,7 @@ export function DocumentProductionWorkspace({ binderPage = null, onClose }: Docu
                     type="button"
                     className="prod-btn prod-btn-primary prod-confirm-write"
                     disabled={busy}
-                    onClick={() => void executeConfirmedWrite(pendingConfirm.op, pendingConfirm.payload, pendingConfirm.token.previewId, pendingConfirm.taskId, true)}
+                    onClick={() => void executeConfirmedWrite(pendingConfirm.op, pendingConfirm.payload, pendingConfirm.token.previewId, pendingConfirm.taskId, true, pendingConfirm.source)}
                   >
                     Confirm &amp; Write Copy
                   </button>
@@ -1181,14 +1210,14 @@ export function DocumentProductionWorkspace({ binderPage = null, onClose }: Docu
                 >
                   {wfDryRun ? 'Run Dry-Run Plan' : 'Execute Workflow'}
                 </button>
-                {timedOutWorkflowArgs && (
+                {timedOutWorkflow && (
                   <button
                     type="button"
                     className="prod-btn prod-resume-timeout-workflow"
                     disabled={busy}
-                    onClick={() => void runWrite('production_workflow_run', { ...timedOutWorkflowArgs, resume: true, start_over: false }, true)}
+                    onClick={() => void runWrite('production_workflow_run', { ...timedOutWorkflow.payload, resume: true, start_over: false }, true, timedOutWorkflow)}
                   >
-                    Resume Timed-Out Workflow
+                    Resume Timed-Out Workflow{timedOutWorkflow.files ? ` for ${timedOutWorkflow.files}` : ''}
                   </button>
                 )}
               </div>

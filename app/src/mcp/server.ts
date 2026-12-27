@@ -6567,11 +6567,12 @@ registerTool(
       title: label.slice(0, 28), footing: { expectedCents: stated, toleranceCents: toleranceCents ?? 0,
         ...(boundStated ? { statedSource: boundStated } : {}),
         ...(requestId ? { requestId, requestDigest } : {}) } }
-    const dimensions = pageSize(session.pages.find((page) => page.id === pageId)!)
-    const card = tapeSize({ ...tapeDraft, id: '', created: '', author: '' })
-    if (card.w > dimensions.w || card.h > dimensions.h) {
-      return fail('This calculator tape is larger than the page, so amounts would be cut off. Foot a shorter column.')
-    }
+    const page = session.pages.find((page) => page.id === pageId)!
+    const candidate = { ...tapeDraft, id: '', created: '', author: '' }
+    const fitError = tapeFitError(candidate, page)
+    if (fitError) return fail(fitError)
+    const dimensions = pageSize(page)
+    const card = tapeSize(candidate)
     // The tape is drawn whole on the page, so the stamp goes by where it really sits.
     const drawnAt = centerOnPage(nx, ny, card.w, card.h, dimensions.w, dimensions.h)
     const stampSize = 20

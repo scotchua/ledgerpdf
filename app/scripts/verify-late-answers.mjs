@@ -109,6 +109,7 @@ function mount(Component, props) {
   settle()
   return {
     act, find, button, text: () => text(tree),
+    unmount: () => slots.forEach(slot => slot?.clean?.()),
     click: (label) => act(() => {
       const target = button(label)
       assert.ok(target, `no button "${label}" in: ${text(tree)}`)
@@ -595,6 +596,70 @@ const asks = (view) => !!view.button('Keep working')
 }
 
 const auditCases = {
+  async 'CX52-4 Edit PDF'() {
+    const { NativeEditorWorkspace } = load('NativeEditor/NativeEditorWorkspace.tsx')
+    const evidenceImpact = { hasBinderSession: false, pageLinkedCount: 0, invalidatedLinks: [], waiversPreserved: true }
+    window.wpt = editorApi({
+      nativeEditorOpenOriginal: async () => ({ sourceId: 'A', name: 'A.pdf', sha256: 'shaA', pageIndex: 0 }),
+      nativeEditorInspect: async (id, index) => inspection(id, index),
+      nativeEditorPreview: async () => ({ previewId: 'preview', evidenceImpact }),
+      nativeEditorApply: async () => ({ outputName: 'Copy.pdf', evidenceImpact })
+    })
+    let dirty
+    let closed = false
+    const view = mount(NativeEditorWorkspace, { binderPage: opened, onClose: () => { closed = true },
+      onUnsavedChange: value => { dirty = value } })
+    const call = (name, ...args) => view.act(() => view.find(n => typeof n.props?.[name] === 'function')[0].props[name](...args))
+    const edit = () => view.act(() => view.find(n => n.key === 'A-page1')[0].props.onClick({ stopPropagation() {}, preventDefault() {} }))
+    await view.act()
+    assert.equal(dirty, false)
+    await edit()
+    await call('onChangeParagraphDraft', 'Changed text')
+    assert.equal(dirty, true, 'a typed paragraph must reach the native close guard')
+    await call('onCommitParagraphEdit')
+    assert.equal(dirty, true, 'queued edits must still be reported')
+    await call('onPreview')
+    await call('onSaveCopy')
+    assert.match(view.text(), /Saved copy: Copy\.pdf/)
+    assert.equal(dirty, false, 'saving clears the dirty flag')
+    view.unmount()
+    assert.equal(dirty, false)
+
+    const discardView = mount(NativeEditorWorkspace, { binderPage: opened, onClose: () => { closed = true },
+      onUnsavedChange: value => { dirty = value } })
+    await discardView.act()
+    await discardView.act(() => discardView.find(n => n.key === 'A-page1')[0].props.onClick({ stopPropagation() {}, preventDefault() {} }))
+    await discardView.act(() => discardView.find(n => typeof n.props?.onChangeParagraphDraft === 'function')[0].props.onChangeParagraphDraft('Discard me'))
+    await discardView.click('Close')
+    assert.equal(dirty, true)
+    assert.equal(closed, false)
+    await discardView.click('Discard edits')
+    assert.equal(closed, true)
+    discardView.unmount()
+    assert.equal(dirty, false, 'closing clears the dirty flag')
+
+    const renderer = readFileSync(path.join(APP, 'src/renderer/src/App.tsx'), 'utf8')
+    assert.match(renderer, /<NativeEditorWorkspace onUnsavedChange=\{reportWorkspaceUnsaved\.nativeEditor\}/)
+    const main = readFileSync(path.join(APP, 'src/main/index.ts'), 'utf8')
+    const listener = main.slice(main.indexOf("  win.on('close', (event)"), main.indexOf("  win.on('closed', ()"))
+    const { code } = transformSync(listener, { loader: 'ts' })
+    const closeMessage = new Function('rendererDirty', 'rendererWorkspaceDirty', `
+      let allowWindowClose = false, closePromptOpen = false, liveWindowBlock = null, quitRequested = false
+      const isDev = false, packageUiSmoke = false
+      const rejectLiveRequests = () => {}, windowContentsId = 1
+      return new Promise(resolve => {
+        const dialog = { showMessageBox: async (_win, options) => {
+          resolve(options.message)
+          return { response: 0 }
+        } }
+        const win = { on: (_name, listen) => listen({ preventDefault() {} }) }
+        ${code}
+      })
+    `)
+    assert.equal(await closeMessage(true, true), 'The binder and an open workspace have unsaved changes.')
+    assert.equal(await closeMessage(true, false), 'The binder has unsaved changes.')
+    assert.equal(await closeMessage(false, true), 'An open workspace has unsaved changes.')
+  },
   async 'CX52-3'() {
     const { DocumentIntelligenceWorkspace } = load('DocumentIntelligence/DocumentIntelligenceWorkspace.tsx')
     const slow = defer()
@@ -732,6 +797,33 @@ const auditCases = {
     assert.equal(buffer, '1', 'the typed amount remains available')
     assert.match(status, /This calculator tape is larger than the page/)
   },
+  async 'CX50-5 refused keypad drafts'() {
+    const { Keypad } = load('Keypad.tsx')
+    const { newSession, toTapeEntry } = load('../session.ts')
+    const { commitTapePaste } = load('../tape-paste.ts')
+    const { commitTapeInsert } = load('../tape-insert.ts')
+    const tape = { id: 't', page: 'p', nx: 0.5, ny: 0.5,
+      entries: Array.from({ length: 68 }, () => toTapeEntry(1)) }
+    const session = { ...newSession(), pages: [{ id: 'p', w: 612, h: 792, rotate: 0 }], tapes: [tape] }
+    const stacks = { past: [], future: [] }
+    const view = mount(Keypad, {
+      tape, session, revision: 0, buffer: '', pendingOp: '+',
+      onPasteAmounts: preview => commitTapePaste(stacks, session, preview, { buffer: '', op: '+' }).outcome,
+      onInsertAmount: preview => commitTapeInsert(stacks, session, preview, { revision: 0, session }).outcome
+    })
+    const field = id => view.find(n => n.props?.id === id)[0]
+    const type = (id, value) => view.act(() => field(id).props.onChange({ target: { value } }))
+    await view.click('Paste amounts')
+    await type('kp-paste-text', '1.00\n2.00')
+    await view.click('Add 2 amounts to tape')
+    assert.equal(field('kp-paste-text')?.props.value, '1.00\n2.00')
+    await view.click('Paste amounts')
+    await view.click('Insert before')
+    await type('kp-insert-amount', '3.00')
+    await view.act(() => field('kp-insert-amount').props.onKeyDown({ key: 'Enter', preventDefault() {}, stopPropagation() {} }))
+    assert.equal(field('kp-insert-amount')?.props.value, '3.00')
+    assert.match(view.text(), /This calculator tape is larger than the page/)
+  },
   async 'CX50-9'() {
     const { DocumentIntelligenceWorkspace } = load('DocumentIntelligence/DocumentIntelligenceWorkspace.tsx')
     const renders = []
@@ -776,6 +868,68 @@ const auditCases = {
     await view.act()
     assert.match(view.text(), /C\.pdf/)
     assert.deepEqual([afterPick, hasReport()], [false, false])
+  },
+  async 'CX50-10 confirmed writes'() {
+    const { DocumentProductionWorkspace } = load('DocumentProductionWorkspace.tsx')
+    const file = name => ({ path: `/synthetic/${name}.pdf`, name: `${name}.pdf`, sha256: name })
+    const preview = []
+    const writes = []
+    let choice = 0
+    let dir = 0
+    window.wpt = editorApi({
+      productionOpenOriginal: async () => file('A'),
+      productionChooseFile: async () => file(['B', 'C', 'D', 'E'][choice++]),
+      productionChooseSave: async () => file('Output'),
+      productionChooseDir: async () => ({ path: `/synthetic/out-${++dir}`, name: `out-${dir}` }),
+      productionPreview: async (op, args) => {
+        preview.push({ op, args })
+        return { ok: true, result: { previewId: 'preview', destination: args.output, willChange: [], potentialLosses: [] } }
+      },
+      productionExecute: (op, args) => {
+        let reject
+        let resolve
+        const pending = new Promise((done, fail) => { resolve = done; reject = fail })
+        writes.push({ op, args, resolve, reject })
+        return pending
+      }
+    })
+    const view = mount(DocumentProductionWorkspace, { binderPage: opened, onClose })
+    const report = () => view.find(n => n.props?.['aria-label'] === 'Latest operation output')
+    await view.act()
+    await view.click('Choose Separate Output PDF')
+    await view.click('Optimize Separate Copy')
+    await view.click('Choose Source PDF')
+    writes[0].resolve({ ok: true, result: { oldResult: true } })
+    await view.act()
+    assert.match(view.text(), /Saved separate output.*A\.pdf/)
+    assert.equal(report().length, 0)
+
+    await view.click('Optimize Separate Copy')
+    await view.click('Choose Source PDF')
+    writes[1].resolve({ ok: false, error: 'Could not save the copy.' })
+    await view.act()
+    assert.match(view.text(), /Could not save the copy.*B\.pdf/)
+
+    await view.click('Optimize Separate Copy')
+    await view.click('Choose Source PDF')
+    writes[2].reject(new Error('The write stopped.'))
+    await view.act()
+    assert.match(view.text(), /The write stopped.*C\.pdf/)
+
+    await view.act(() => view.find(n => n.props?.['data-prod-tab'] === 'workflows')[0].props.onClick())
+    await view.click('Choose Output Folder')
+    await view.act(() => view.find(n => n.type === 'input' && n.props?.type === 'checkbox' && n.props.checked)[0].props.onChange({ target: { checked: false } }))
+    await view.click('Execute Workflow')
+    await view.click('Choose Source PDF')
+    await view.click('Choose Output Folder')
+    writes[3].resolve({ ok: false, error: 'Workflow timed out.' })
+    await view.act()
+    assert.match(view.text(), /Workflow timed out.*D\.pdf/)
+    await view.click('Resume Timed-Out Workflow for D.pdf')
+    assert.deepEqual(preview.at(-1).args, { ...preview.at(-2).args, resume: true, start_over: false })
+    writes[4].resolve({ ok: true, result: { oldResult: true } })
+    await view.act()
+    assert.equal(report().length, 0)
   }
 }
 
