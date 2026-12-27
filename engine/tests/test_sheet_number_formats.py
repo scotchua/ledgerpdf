@@ -167,3 +167,22 @@ def test_hyphen_in_a_literal_word_does_not_mark_the_amount_negative(tmp_path):
         (-5, '0" co"-"op";0" co"-"op"'),
     ])
     assert _column(path) == ["-5 co-op", "-5 co-op"]
+
+
+@pytest.mark.parametrize("value,fmt,expected", [
+    (-5, '0;"(-) "0', "(-) 5"),
+    (-5, '0;"(-)" 0', "(-) 5"),
+    # A label in parentheses or with a hyphen is not a sign, and neither is color.
+    (-5, '0;"(est.) "0', "-(est.) 5"),
+    (-5, '0;"(pre-tax) "0', "-(pre-tax) 5"),
+    (-5, '0;"co-op "0', "-co-op 5"),
+    (-5, "0;[Red]0", "-5"),
+    # Ordinary controls.
+    (5, '0;"(-) "0', "5"),
+    (-5, "0;-0", "-5"),
+    (-5, "0;(0)", "(5)"),
+    (-5, "0", "-5"),
+])
+def test_a_parenthesized_sign_marks_the_negative_once(tmp_path, value, fmt, expected):
+    path = _workbook(tmp_path / "sign.xlsx", [(value, fmt)])
+    assert _column(path) == [expected]

@@ -189,6 +189,8 @@ def format_number(value: int | float, number_format: str | None) -> str:
                 for affix in (tokens[:number_at], tokens[number_at + 1:])
             )
             minus = re.search(r"^\s*[-−]|[-−]\s*$", prefix) or re.match(r"[\s%]*[-−](?!\w)", suffix)
+            # A sign alone in parentheses, "(-)", is explicit too.
+            minus = minus or any(re.search(r"\(\s*[-−]\s*\)", side) for side in (prefix, suffix))
         own, other = words(tokens), words(_tokens(sections[0]))
         marked = index == 1 and (minus or wrapped or bool(own and other and own != other))
         if not marked:
