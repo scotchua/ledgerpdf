@@ -595,6 +595,44 @@ const asks = (view) => !!view.button('Keep working')
   assert.doesNotMatch(view.text(), /A\.pdf/)
 }
 
+async function startRedactionDrafts() {
+  const { RedactionCopyWorkspace } = load('RedactionCopyWorkspace.tsx')
+  const calls = []
+  window.wpt = editorApi({
+    extractPagesOpenOriginal: async () => ({ sourceId: 'A', name: 'A.pdf', pageIndex: 0, page_count: 2, labels: ['i', 'ii'] }),
+    redactionPage: async (id, index) => ({ before_png: 'AA==', page_index: index }),
+    redactionPreview: async (...args) => {
+      calls.push(['preview', ...args])
+      return { preview_id: `single-${args[1]}`, before_png: 'a', after_png: 'b', page_index: args[1] }
+    },
+    redactionSave: async (...args) => {
+      calls.push(['save', ...args])
+      return { output: '/synthetic/redacted.pdf' }
+    },
+    redactionBatchPreview: async (...args) => {
+      calls.push(['batch preview', ...args])
+      return { batch_id: 'batch', page_preview_id: `page-${args[2]}`, before_png: 'a', after_png: 'b', page_index: args[2] }
+    },
+    redactionBatchReview: async (...args) => { calls.push(['batch review', ...args]) },
+    redactionBatchSave: async (...args) => {
+      calls.push(['batch save', ...args])
+      return { output: '/synthetic/batch.pdf' }
+    }
+  })
+  const view = mount(RedactionCopyWorkspace, { binderPage: opened, onClose })
+  await view.act()
+  const box = { getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 100 }), setPointerCapture() {}, releasePointerCapture() {} }
+  const at = x => ({ isPrimary: true, button: 0, pointerId: 1, clientX: x, clientY: x, currentTarget: box })
+  const surface = () => view.find(n => n.props?.className === 'redaction-surface')[0].props
+  const draw = async (from, to) => {
+    await view.act(() => surface().onPointerDown(at(from)))
+    await view.act(() => surface().onPointerUp(at(to)))
+  }
+  const select = () => view.find(n => n.type === 'select')[0].props
+  const go = index => view.act(() => select().onChange({ target: { value: String(index) } }))
+  return { view, calls, draw, go, select }
+}
+
 const auditCases = {
   async 'CX52-4 Edit PDF'() {
     const { NativeEditorWorkspace } = load('NativeEditor/NativeEditorWorkspace.tsx')
@@ -771,6 +809,130 @@ const auditCases = {
     assert.equal(view.button('Preview redacted copy').props.disabled, false, 'new page 1 draft disappeared')
     await view.click('Close')
     assert.ok(asks(view))
+  },
+  async 'CX52-8 other pages block single-area preview and save'() {
+    const { view, calls, draw, go, select } = await startRedactionDrafts()
+    await draw(20, 50)
+    await go(1)
+    await draw(60, 80)
+    const preview = view.button('Preview redacted copy')
+    await view.act(() => preview.props.onClick())
+    const save = view.button('Save image-only redacted PDF')
+    if (save) await view.act(() => save.props.onClick())
+    assert.deepEqual(calls, [], 'single-area preview or save reached the engine with another page marked')
+    assert.equal(preview.props.disabled, true)
+    assert.ok(!save || save.props.disabled, 'save remained available')
+    assert.match(view.text(), /unsaved marks on page 1/)
+    await view.click('Go to draft on page 1')
+    assert.equal(select().value, 0)
+    assert.match(view.text(), /unsaved marks on page 2/)
+  },
+  async 'CX52-8 batch carries both drawn areas in page order'() {
+    const { view, calls, draw, go } = await startRedactionDrafts()
+    await go(1)
+    await draw(60, 80)
+    await go(0)
+    await draw(20, 50)
+    await view.click('Add more areas or pages')
+    const areas = [
+      { page_index: 0, rect: [0.2, 0.2, 0.5, 0.5] },
+      { page_index: 1, rect: [0.6, 0.6, 0.8, 0.8] }
+    ]
+    for (const page of [0, 1]) {
+      await view.click(`Preview redacted physical page ${page + 1}`)
+      assert.deepEqual(calls.at(-1), ['batch preview', 'A', areas, page])
+      await view.act(() => view.find(n => n.type === 'img' && n.props.onLoad)[0]
+        .props.onLoad({ currentTarget: { naturalWidth: 1 } }))
+      await view.click('Mark this page reviewed')
+      assert.deepEqual(calls.at(-1), ['batch review', 'A', 'batch', page, `page-${page}`])
+    }
+    await view.click('Save image-only redacted PDF')
+    assert.deepEqual(calls.at(-1), ['batch save', 'A', 'batch'])
+  },
+  async 'CX52-8 a full batch keeps an extra area as a draft'() {
+    const { view, calls, draw, go } = await startRedactionDrafts()
+    await draw(20, 50)
+    await go(1)
+    await draw(60, 80)
+    await view.click('Add more areas or pages')
+    for (let i = 0; i < 62; i++) {
+      await draw(10, 40)
+      await view.click('Add this area to batch')
+    }
+    await draw(5, 95)
+    assert.match(view.text(), /Batch: 64 of 64 areas/)
+    assert.match(view.text(), /The batch is full/)
+    assert.equal(view.button('Add this area to batch').props.disabled, true)
+    assert.equal(view.button('Save image-only redacted PDF').props.disabled, true)
+    await view.act(() => view.button('Preview redacted physical page 2').props.onClick())
+    assert.deepEqual(calls, [])
+    await view.click('Remove area 3')
+    await view.click('Add this area to batch')
+    await view.click('Preview redacted physical page 2')
+    const expected = [
+      { page_index: 0, rect: [0.2, 0.2, 0.5, 0.5] },
+      { page_index: 1, rect: [0.6, 0.6, 0.8, 0.8] },
+      ...Array.from({ length: 61 }, () => ({ page_index: 1, rect: [0.1, 0.1, 0.4, 0.4] })),
+      { page_index: 1, rect: [0.05, 0.05, 0.95, 0.95] }
+    ]
+    assert.deepEqual(calls, [['batch preview', 'A', expected, 1]])
+  },
+  async 'CX52-8 clearing another page allows a single-area save'() {
+    const { view, calls, draw, go, select } = await startRedactionDrafts()
+    await draw(20, 50)
+    await go(1)
+    await draw(60, 80)
+    await view.click('Clear draft on page 1')
+    assert.equal(select().value, 1)
+    await view.click('Preview redacted copy')
+    await view.click('Save image-only redacted PDF')
+    assert.deepEqual(calls, [['preview', 'A', 1, [0.6, 0.6, 0.8, 0.8]], ['save', 'A', 'single-1']])
+    await go(0)
+    assert.equal(view.find(n => n.type === 'input' && n.props.type === 'number')[0].props.value, '')
+  },
+  async 'CX52-8 a partial edge blocks single-area work and stays a batch draft'() {
+    const { view, calls, draw, go } = await startRedactionDrafts()
+    const left = () => view.find(n => n.type === 'input' && n.props.type === 'number')[0].props
+    await view.act(() => left().onChange({ target: { value: '20' } }))
+    await go(1)
+    await draw(60, 80)
+    const preview = view.button('Preview redacted copy')
+    await view.act(() => preview.props.onClick())
+    assert.deepEqual(calls, [], 'single-area preview ignored a partly typed edge on page 1')
+    assert.equal(preview.props.disabled, true)
+    assert.match(view.text(), /unsaved marks on page 1/)
+    await view.click('Add more areas or pages')
+    const batchPreview = view.button('Preview redacted physical page 2')
+    assert.equal(batchPreview.props.disabled, true)
+    assert.equal(view.button('Save image-only redacted PDF').props.disabled, true)
+    await view.act(() => batchPreview.props.onClick())
+    assert.deepEqual(calls, [], 'batch preview ignored a partly typed edge on page 1')
+    await view.click('Go to draft on page 1')
+    assert.equal(left().value, '20')
+    await view.click('Clear this page’s draft and masks')
+    await view.click('Preview redacted physical page 2')
+    assert.deepEqual(calls, [['batch preview', 'A', [{ page_index: 1, rect: [0.6, 0.6, 0.8, 0.8] }], 1]])
+  },
+  async 'CX52-8 already saved marks warn without blocking the next single-area save'() {
+    const { view, calls, draw, go } = await startRedactionDrafts()
+    await draw(20, 50)
+    await view.click('Preview redacted copy')
+    await view.click('Save image-only redacted PDF')
+    await go(1)
+    await draw(60, 80)
+    assert.match(view.text(), /This copy starts from the original\. Areas saved on page 1 will still be visible/)
+    await view.click('Preview redacted copy')
+    await view.click('Save image-only redacted PDF')
+    assert.deepEqual(calls, [
+      ['preview', 'A', 0, [0.2, 0.2, 0.5, 0.5]], ['save', 'A', 'single-0'],
+      ['preview', 'A', 1, [0.6, 0.6, 0.8, 0.8]], ['save', 'A', 'single-1']
+    ])
+    await view.click('Add more areas or pages')
+    await view.click('Preview redacted physical page 2')
+    assert.deepEqual(calls.at(-1), ['batch preview', 'A', [
+      { page_index: 0, rect: [0.2, 0.2, 0.5, 0.5] },
+      { page_index: 1, rect: [0.6, 0.6, 0.8, 0.8] }
+    ], 1])
   },
   'CX50-5'() {
     const model = load('../session.ts')

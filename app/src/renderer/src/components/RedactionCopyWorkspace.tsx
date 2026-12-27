@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type PointerEvent } from 'react'
 import { useDiscardGuard } from './DiscardPrompt'
 import { createPortal } from 'react-dom'
 import type { ExtractSaved, ExtractSelection } from '../../../shared/extract-pages'
-import { redactionCopyRectSchema, type RedactionCopyInfo, type RedactionCopyPreview,
+import { redactionBatchLimit, redactionCopyRectSchema, type RedactionCopyInfo, type RedactionCopyPreview,
   type RedactionBatchArea, type RedactionBatchPreview } from '../../../shared/redaction-copy'
 import type { BinderPageOriginal } from '../edit-copy-original'
 
@@ -76,9 +76,13 @@ export function RedactionCopyWorkspace({ binderPage = null, onClose, onUnsavedCh
   const rect = selectedRect(fields)
   const plannedAreas: RedactionBatchArea[] = masks.map(({ page_index, rect: area }) => ({ page_index, rect: area }))
   const affectedPages = [...new Set(masks.map(mask => mask.page_index))].sort((a, b) => a - b)
-  const pendingDraftPages = Object.entries(drafts)
-    .filter(([page, values]) => values !== savedDrafts.current[Number(page)] && values.some(value => value.trim() !== ''))
+  const markedDraftPages = Object.entries(drafts)
+    .filter(([, values]) => values.some(value => value.trim() !== ''))
     .map(([page]) => Number(page)).sort((a, b) => a - b)
+  const pendingDraftPages = markedDraftPages.filter(page => drafts[page] !== savedDrafts.current[page])
+  const otherDraftPages = pendingDraftPages.filter(page => page !== index)
+  const otherSavedPages = Object.keys(savedDrafts.current).map(Number).filter(page => page !== index)
+  const showSingleNotice = !batchMode && (otherDraftPages.length > 0 || otherSavedPages.length > 0)
   const hasDraft = pendingDraftPages.length > 0
   const visibleReview = visibleReviewPage !== null && visiblePreview?.page_index === visibleReviewPage
     ? { preview: visiblePreview, loaded: visibleLoaded,
@@ -89,6 +93,10 @@ export function RedactionCopyWorkspace({ binderPage = null, onClose, onUnsavedCh
   const renderedPlanVersion = planVersion.current
 
   const setFields = (next: string[]): void => setDrafts(previous => ({ ...previous, [index]: next }))
+  const clearDraft = (page: number): void => {
+    setDrafts(previous => { const next = { ...previous }; delete next[page]; return next })
+    setEditingDrafts(previous => { const next = { ...previous }; delete next[page]; return next })
+  }
   const hideVisibleReview = (): void => {
     setVisibleReviewPage(null); setVisiblePreview(null); setVisibleLoaded(false)
   }
@@ -231,21 +239,29 @@ export function RedactionCopyWorkspace({ binderPage = null, onClose, onUnsavedCh
 
   const enterBatch = async (): Promise<void> => {
     if (busy || batchMode) return
+    const nextMasks: Mask[] = []
+    const remainingDrafts: Record<number, string[]> = {}
+    for (const page of markedDraftPages) {
+      const area = selectedRect(drafts[page])
+      if (area && nextMasks.length < redactionBatchLimit) {
+        nextMasks.push({ id: String(++nextMaskId.current), page_index: page, rect: area })
+      } else {
+        remainingDrafts[page] = drafts[page]
+      }
+    }
+    savedDrafts.current = {}
     setBatchMode(true)
-    const first: Mask[] = rect ? [{ id: String(++nextMaskId.current), page_index: index, rect }] : []
-    setDrafts(Object.fromEntries(pendingDraftPages.filter(page => page !== index || !rect)
-      .map(page => [page, drafts[page]])))
+    setDrafts(remainingDrafts)
     setEditingDrafts({})
-    await replaceMasks(first)
+    await replaceMasks(nextMasks)
   }
 
   const addMask = async (): Promise<void> => {
-    if (!source || !rect || busy || masks.length >= 64) return
+    if (!source || !rect || busy || masks.length >= redactionBatchLimit) return
     const editing = editingDrafts[index]
     const exactRect = editing && editing.fields.every((value, edge) => fields[edge] === value)
       ? editing.rect : rect
-    setDrafts(previous => { const next = { ...previous }; delete next[index]; return next })
-    setEditingDrafts(previous => { const next = { ...previous }; delete next[index]; return next })
+    clearDraft(index)
     await replaceMasks([...masks, { id: String(++nextMaskId.current), page_index: index, rect: exactRect }])
   }
 
@@ -265,8 +281,7 @@ export function RedactionCopyWorkspace({ binderPage = null, onClose, onUnsavedCh
 
   const clearPageMasks = async (): Promise<void> => {
     if (busy || changingPlan.current) return
-    setDrafts(previous => { const next = { ...previous }; delete next[index]; return next })
-    setEditingDrafts(previous => { const next = { ...previous }; delete next[index]; return next })
+    clearDraft(index)
     if (masks.some(mask => mask.page_index === index))
       await replaceMasks(masks.filter(mask => mask.page_index !== index))
   }
@@ -292,7 +307,7 @@ export function RedactionCopyWorkspace({ binderPage = null, onClose, onUnsavedCh
   }
 
   const review = async (): Promise<void> => {
-    if (!source || !rect || busy || drag.current) return
+    if (!source || !rect || busy || drag.current || otherDraftPages.length) return
     const run = ++serial.current
     setBusy('preview'); setMessage(''); setSaved(null); setPreview(null)
     try {
@@ -367,7 +382,7 @@ export function RedactionCopyWorkspace({ binderPage = null, onClose, onUnsavedCh
   }
 
   const save = async (): Promise<void> => {
-    if (!source || !preview || busy || saving.current) return
+    if (!source || !preview || busy || saving.current || otherDraftPages.length) return
     const run = ++serial.current
     saving.current = true
     setBusy('save'); setMessage('')
@@ -384,6 +399,13 @@ export function RedactionCopyWorkspace({ binderPage = null, onClose, onUnsavedCh
     }
   }
 
+  const addAreasButton = <button type="button" disabled={!!busy} onClick={() => void enterBatch()}>Add more areas or pages…</button>
+  const draftPageActions = source && otherDraftPages.map(page =>
+    <div key={page} className="redaction-draft-actions">
+      <button type="button" disabled={!!busy} onClick={() => void readPage(source, page)}>Go to draft on page {page + 1}</button>
+      {!batchMode && <button type="button" disabled={!!busy} onClick={() => clearDraft(page)}>Clear draft on page {page + 1}</button>}
+    </div>)
+
   return createPortal(<dialog ref={dialog} className="redaction-dialog" aria-labelledby="redaction-title"
     onCancel={event => { event.preventDefault(); close() }}>
     <section className="extract-pages-workspace redaction-workspace">
@@ -393,14 +415,14 @@ export function RedactionCopyWorkspace({ binderPage = null, onClose, onUnsavedCh
       </header>
       {discard.prompt}
       <p>The copy turns every page into a 144 dpi image. Searchable text, links, bookmarks and editable annotations are removed.
-        {batchMode ? ' Add up to 64 areas, then inspect and mark every affected physical page reviewed.'
+        {batchMode ? ` Add up to ${redactionBatchLimit} areas, then inspect and mark every affected physical page reviewed.`
           : ' Only the rectangle you select is blacked out. Check the other pages for repeated information.'}</p>
       <div className="extract-pages-actions">
         <button type="button" disabled={busy === 'save'} onClick={() => discard.guard(
           lost && `${lost} Another PDF replaces ${areaCount === 1 ? 'it' : 'them'}.`, 'Continue without saving', () => void chooseRef.current())}>{source ? 'Change source PDF…' : 'Choose source PDF…'}</button>
         {source && <bdi>{source.name}</bdi>}
-        {source && !batchMode && <button type="button" disabled={!!busy} onClick={() => void enterBatch()}>Add more areas or pages…</button>}
-        {batchMode && <strong>Batch: {masks.length} of 64 areas</strong>}
+        {source && !batchMode && !showSingleNotice && addAreasButton}
+        {batchMode && <strong>Batch: {masks.length} of {redactionBatchLimit} areas</strong>}
       </div>
       {source && <>
         <label>Physical page <select value={index} disabled={!!busy}
@@ -435,15 +457,27 @@ export function RedactionCopyWorkspace({ binderPage = null, onClose, onUnsavedCh
                 setFields(fields.map((value, j) => i === j ? event.target.value : value)) }} />
           </label>)}
         </fieldset>
-        {!batchMode ? <div><button type="button" disabled={!!busy || !rect} onClick={() => void review()}>
-          {busy === 'preview' ? 'Preparing preview…' : 'Preview redacted copy'}</button></div>
-          : <div className="redaction-draft-actions">
-            <button type="button" disabled={!!busy || !rect || masks.length >= 64} onClick={() => void addMask()}>Add this area to batch</button>
-            <button type="button" disabled={!!busy ||
-              !fields.some(value => value.trim() !== '') && !masks.some(mask => mask.page_index === index)}
-              onClick={() => void clearPageMasks()}>Clear this page’s draft and masks</button>
-          </div>}
       </>}
+      {showSingleNotice && <div className="redaction-pending-drafts">
+        <p role="status">
+          {!!otherDraftPages.length && <>You have unsaved marks on
+            {otherDraftPages.length === 1 ? ' page ' : ' pages '}{otherDraftPages.map(page => page + 1).join(', ')}.
+            Add or clear them before previewing or saving.</>}
+          {!!otherSavedPages.length && <> This copy starts from the original. Areas saved on
+            {otherSavedPages.length === 1 ? ' page ' : ' pages '}{otherSavedPages.map(page => page + 1).join(', ')} will still be visible.</>}
+        </p>
+        {addAreasButton}
+        {draftPageActions}
+      </div>}
+      {original?.before_png && (!batchMode
+        ? <div><button type="button" disabled={!!busy || !rect || !!otherDraftPages.length} onClick={() => void review()}>
+          {busy === 'preview' ? 'Preparing preview…' : 'Preview redacted copy'}</button></div>
+        : <div className="redaction-draft-actions">
+          <button type="button" disabled={!!busy || !rect || masks.length >= redactionBatchLimit} onClick={() => void addMask()}>Add this area to batch</button>
+          <button type="button" disabled={!!busy ||
+            !fields.some(value => value.trim() !== '') && !masks.some(mask => mask.page_index === index)}
+            onClick={() => void clearPageMasks()}>Clear this page’s draft and masks</button>
+        </div>)}
       {batchMode && source && <section className="redaction-batch" aria-label="Batch redaction plan">
         <h3>Areas to black out</h3>
         {!masks.length && <p>No areas added yet. Draw a rectangle or enter its edges, then add it.</p>}
@@ -457,10 +491,9 @@ export function RedactionCopyWorkspace({ binderPage = null, onClose, onUnsavedCh
         {hasDraft && <div className="redaction-pending-drafts" role="status">
           <p>Unadded {pendingDraftPages.length === 1 ? 'draft' : 'drafts'} on physical
             {pendingDraftPages.length === 1 ? ' page ' : ' pages '}{pendingDraftPages.map(page => page + 1).join(', ')}.
-            Add or clear {pendingDraftPages.length === 1 ? 'it' : 'them'} before reviewing or saving.</p>
-          {pendingDraftPages.filter(page => page !== index).map(page =>
-            <button key={page} type="button" disabled={!!busy} onClick={() => source && void readPage(source, page)}>
-              Go to draft on page {page + 1}</button>)}
+            {masks.length === redactionBatchLimit ? ' The batch is full. Remove an area or clear the remaining drafts.'
+              : ` Add or clear ${pendingDraftPages.length === 1 ? 'it' : 'them'} before reviewing or saving.`}</p>
+          {draftPageActions}
         </div>}
         {!!affectedPages.length && <>
           <h3>Review each affected page</h3>
@@ -477,7 +510,7 @@ export function RedactionCopyWorkspace({ binderPage = null, onClose, onUnsavedCh
         <h3 ref={reviewHeading} tabIndex={-1}>Redacted physical page {preview.page_index + 1}</h3>
         <img src={png(preview.after_png)} alt={`Redacted physical page ${preview.page_index + 1}, showing the final blacked-out area`} />
         <p>The preview fits within 1,200 pixels. Check the saved copy at full zoom for any visible edges or repeated information.</p>
-        <button type="button" disabled={!!busy} onClick={() => void save()}>{busy === 'save' ? 'Saving…' : 'Save image-only redacted PDF…'}</button>
+        <button type="button" disabled={!!busy || !!otherDraftPages.length} onClick={() => void save()}>{busy === 'save' ? 'Saving…' : 'Save image-only redacted PDF…'}</button>
       </section>}
       {batchMode && visibleReview && <section className="redaction-result redaction-batch-result" aria-label="Batch redaction preview">
         <h3 ref={reviewHeading} tabIndex={-1}>Review physical page {visibleReview.preview.page_index + 1}
