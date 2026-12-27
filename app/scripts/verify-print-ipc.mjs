@@ -749,6 +749,116 @@ async function main() {
     checks += 1
   }
 
+  // 9d. Hosts without O_NOFOLLOW (Windows). The flag is removed from every open print.ts makes, so an open
+  //     follows links as it does there. A link to the exact expected bytes must still be refused, for the
+  //     prepared source and for the first staged copy, whether it is there before the read, only while the
+  //     file is opened, or only afterwards. Digest and byte checks cannot catch any of these.
+  {
+    const noFollow = fsModule.constants.O_NOFOLLOW ?? 0
+    const withoutNoFollow = async (name, target = null, swap = {}) => {
+      const dir = newCase(`no-nofollow-${name}`)
+      const out = path.join(dir, 'out.pdf')
+      const realOpen = fsPromisesModule.open
+      const realLstat = fsPromisesModule.lstat
+      const realOpenSync = fsModule.openSync
+      const opens = { source: 0, staged: 0 }
+      let steps = 0
+      const step = (action, file) => {
+        if (!action) return
+        action(file)
+        steps += 1
+      }
+      const isStaged = (file) => String(file).includes(STAGE_MARKER)
+      fsPromisesModule.open = async (file, flags, mode) => {
+        const swapping = target === 'source' && file === lastExportPath && opens.source === 0
+        if (file === lastExportPath) opens.source += 1
+        if (swapping) step(swap.opening, file)
+        const handle = await realOpen(file, flags & ~noFollow, mode)
+        if (swapping) step(swap.opened, file)
+        return handle
+      }
+      // The generator checks its staged copy with this call, just before the staged read.
+      let stagedChecked = false
+      fsPromisesModule.lstat = async (file, options) => {
+        const info = await realLstat(file, options)
+        if (target === 'staged' && isStaged(file) && info.isFile() && !stagedChecked) {
+          stagedChecked = true
+          step(swap.before, file)
+        }
+        return info
+      }
+      fsModule.openSync = (file, flags, mode) => {
+        // Text flags come from this script's own readFileSync and writeFileSync calls.
+        if (typeof flags !== 'number') return realOpenSync(file, flags, mode)
+        const swapping = target === 'staged' && isStaged(file) && opens.staged === 0
+        if (isStaged(file)) opens.staged += 1
+        if (swapping) step(swap.opening, file)
+        const fd = realOpenSync(file, flags & ~noFollow, mode)
+        if (swapping) step(swap.opened, file)
+        return fd
+      }
+      try {
+        const result = await capture({
+          out,
+          afterPrepare: target === 'source' ? (file) => step(swap.before, file) : null
+        })
+        return { result, dir, out, opens, steps }
+      } finally {
+        fsPromisesModule.open = realOpen
+        fsPromisesModule.lstat = realLstat
+        fsModule.openSync = realOpenSync
+      }
+    }
+
+    // Untouched files still save, and both reads really went through the opens replaced above.
+    const intact = await withoutNoFollow('intact')
+    assertSaved(intact.result, intact.out, 'no O_NOFOLLOW, intact')
+    assert.equal(intact.opens.source, 1, 'the source open was intercepted')
+    assert.ok(intact.opens.staged > 0, 'the staged open was intercepted')
+    assert.deepEqual(listing(intact.dir), ['out.pdf'])
+    checks += 1
+
+    if (fileSymlinks) {
+      const linkToCopy = (file) => {
+        writeFileSync(`${file}.copy`, readFileSync(file))
+        fsModule.renameSync(file, `${file}.original`)
+        symlinkSync(`${file}.copy`, file)
+      }
+      // The link leads back to the very file that was opened, so its identity alone looks right.
+      const linkToOriginal = (file) => {
+        fsModule.renameSync(file, `${file}.original`)
+        symlinkSync(`${file}.original`, file)
+      }
+      const restoreOriginal = (file) => {
+        fsModule.unlinkSync(file)
+        fsModule.renameSync(`${file}.original`, file)
+      }
+      const swaps = [
+        { name: 'linked', before: linkToCopy },
+        { name: 'linked-while-opening', opening: linkToCopy, opened: restoreOriginal },
+        { name: 'linked-after-opening', opened: linkToOriginal }
+      ]
+      const targets = [
+        { name: 'source', reason: /changed after preflight/ },
+        { name: 'staged', reason: /not a regular file|changed while it was read/ }
+      ]
+      for (const target of targets) {
+        for (const swap of swaps) {
+          const label = `no O_NOFOLLOW, ${target.name} ${swap.name}`
+          const r = await withoutNoFollow(`${target.name}-${swap.name}`, target.name, swap)
+          const expectedSteps = [swap.before, swap.opening, swap.opened].filter(Boolean).length
+          assert.equal(r.steps, expectedSteps, `${label}: the link was really put in place`)
+          assertRefused(r.result, label)
+          assert.match(r.result.reason, target.reason, label)
+          assert.equal(verifiedPaths.length, 0, `${label}: refused before verification`)
+          assert.equal(lstatOrNull(r.out), null, `${label}: no recipient file`)
+          assert.deepEqual(listing(r.dir), [], `${label}: no staging folder or partial file left`)
+          checks += 1
+        }
+      }
+    }
+  }
+
   // 10. Cancellation: scripted and dialog-less paths claim nothing and write nothing.
   {
     const rCancelAction = await (async () => {

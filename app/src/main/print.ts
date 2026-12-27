@@ -7,7 +7,8 @@ import {
   lstatSync,
   openSync,
   readFileSync,
-  writeFileSync
+  writeFileSync,
+  type BigIntStats
 } from 'node:fs'
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -213,6 +214,19 @@ export interface VerifiedPrintSource {
 }
 
 /**
+ * True when the name itself (from lstat) is a regular file, not a link, and is
+ * the file behind the open handle. O_NOFOLLOW does not exist on Windows, so
+ * reads check this before and after instead of relying on the open to refuse.
+ *
+ * Only the file number is compared here: Windows can report the volume
+ * differently for a name and for a handle. Callers compare the volume between
+ * two readings of the name.
+ */
+function nameIsOpenedFile(name: BigIntStats, opened: BigIntStats): boolean {
+  return name.isFile() && opened.isFile() && name.ino === opened.ino
+}
+
+/**
  * Read the prepared PDF once, without following a link, and return its bytes
  * only if their digest is the preflight source digest. Anything else (a changed,
  * replaced, missing, linked or oversized file, or a digest that is not usable)
@@ -223,11 +237,15 @@ export async function readPreflightSource(sourcePdf: string, expectedSha256: unk
   if (!/^[0-9a-f]{64}$/.test(expected)) throw new Error(SOURCE_CHANGED)
   let handle: Awaited<ReturnType<typeof open>> | null = null
   try {
+    const nameBefore = await lstat(sourcePdf, { bigint: true })
+    if (!nameBefore.isFile()) throw new Error(SOURCE_CHANGED)
     handle = await open(sourcePdf, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0))
-    const info = await handle.stat()
-    if (!info.isFile() || info.size > MAX_SOURCE_BYTES) throw new Error(SOURCE_CHANGED)
+    const info = await handle.stat({ bigint: true })
+    if (!nameIsOpenedFile(nameBefore, info) || info.size > BigInt(MAX_SOURCE_BYTES)) throw new Error(SOURCE_CHANGED)
     const bytes = await handle.readFile()
-    if (bytes.length !== info.size || sha256Hex(bytes) !== expected) throw new Error(SOURCE_CHANGED)
+    if (BigInt(bytes.length) !== info.size || sha256Hex(bytes) !== expected) throw new Error(SOURCE_CHANGED)
+    const nameAfter = await lstat(sourcePdf, { bigint: true })
+    if (!nameIsOpenedFile(nameAfter, info) || nameAfter.dev !== nameBefore.dev) throw new Error(SOURCE_CHANGED)
     return { bytes, sha256: expected }
   } catch {
     throw new Error(SOURCE_CHANGED)
@@ -536,15 +554,22 @@ class PublicationUncertainError extends Error {
 
 /** Reads a whole regular file through one handle, without following a link, with that handle's identity. */
 function readRegularFile(file: string): { bytes: Buffer; dev: bigint; ino: bigint } {
+  const nameBefore = lstatSync(file, { bigint: true })
+  if (!nameBefore.isFile()) throw new Error('The PDF copy is not a regular file.')
   const fd = openSync(file, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0))
   try {
     const before = fstatSync(fd, { bigint: true })
     if (!before.isFile() || before.size > BigInt(MAX_SOURCE_BYTES)) {
       throw new Error('The PDF copy exceeds the supported size or is not a regular file.')
     }
+    if (!nameIsOpenedFile(nameBefore, before)) throw new Error('The PDF copy changed while it was read.')
     const bytes = readFileSync(fd)
     const after = fstatSync(fd, { bigint: true })
     if (BigInt(bytes.length) !== before.size || after.size !== before.size || after.mtimeNs !== before.mtimeNs) {
+      throw new Error('The PDF copy changed while it was read.')
+    }
+    const nameAfter = lstatSync(file, { bigint: true })
+    if (!nameIsOpenedFile(nameAfter, before) || nameAfter.dev !== nameBefore.dev) {
       throw new Error('The PDF copy changed while it was read.')
     }
     return { bytes, dev: before.dev, ino: before.ino }
