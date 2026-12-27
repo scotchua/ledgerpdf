@@ -30,33 +30,102 @@ def open_documents() -> int:
     return int(osascript(f'tell application "{ACROBAT_APP}" to count of documents', 20))
 
 
+def _script_string(text: str) -> str:
+    escaped = text.replace("\\", "\\\\").replace('"', '\\"').replace("\r", "\\r").replace("\n", "\\n")
+    return '"' + escaped + '"'
+
+
 def run(pdf: Path, code: str, save_as: Path | None = None):
     """Open one file out of view, run JavaScript in it, optionally save a copy, close it."""
     pdf = Path(pdf).resolve()
-    if open_documents():
-        raise RuntimeError("Acrobat has a document open. Close it and run this again.")
-    # AppleScript turns letters outside the Mac's own character set into dots, so text comes back escaped.
-    body = ("(function(){var r;try{r={ok:true,value:(function(){" + code + "}).call(this)};}"
-            "catch(e){r={ok:false,error:String(e)};}return escape(JSON.stringify(r));}).call(this);")
-    quoted = body.replace("\\", "\\\\").replace('"', '\\"')
+    source_path = _script_string(str(pdf))
+    # Acrobat's JavaScript path may include a volume name. Supply the full path in both forms.
+    body = (
+        '(function(expected,devicePath){'
+        'if(this.path!==expected && this.path!==devicePath)return "WRONG_DOCUMENT";'
+        'var r;try{r={ok:true,value:(function(){' + code + '}).call(this)};}'
+        'catch(e){r={ok:false,error:String(e)};}'
+        'return (r.ok?"OK:":"JS:")+escape(JSON.stringify(r));'
+        '}).call(this,' + json.dumps(str(pdf)) + ','
+    )
     save = ""
     if save_as is not None:
-        save_as = Path(save_as).resolve()
-        save = f'save document openName to (POSIX file "{save_as}")\n    set openName to "{save_as.name}"'
-    raw = osascript(f'''
+        output_path = _script_string(str(Path(save_as).resolve()))
+        save = f'''
+    if answer starts with "OK:" then
+      set targetDoc to my documentAtPath(sourcePath)
+      if targetDoc is missing value then error "Acrobat's source document changed."
+      save targetDoc to (POSIX file {output_path})
+      considering case
+        if (POSIX path of (file alias of targetDoc)) is {output_path} then set savedPath to {output_path}
+      end considering
+    end if'''
+    raw = osascript(r'''
+on replaceText(valueText, beforeText, afterText)
+  set oldDelimiters to AppleScript's text item delimiters
+  set AppleScript's text item delimiters to beforeText
+  set pieces to text items of valueText
+  set AppleScript's text item delimiters to afterText
+  set joinedText to pieces as text
+  set AppleScript's text item delimiters to oldDelimiters
+  return joinedText
+end replaceText
+
+on jsString(valueText)
+  set escapedText to my replaceText(valueText, "\\", "\\\\")
+  set escapedText to my replaceText(escapedText, "\"", "\\\"")
+  set escapedText to my replaceText(escapedText, linefeed, "\\n")
+  set escapedText to my replaceText(escapedText, return, "\\r")
+  return "\"" & escapedText & "\""
+end jsString
+''' + f'''
+on documentAtPath(targetPath)
+  tell application "{ACROBAT_APP}"
+    repeat with docIndex from 1 to (count of documents)
+      set candidate to a reference to document docIndex
+      try
+        considering case
+          if (POSIX path of (file alias of candidate)) is targetPath then return candidate
+        end considering
+      end try
+    end repeat
+  end tell
+  return missing value
+end documentAtPath
+
+on closeSource(sourcePath, savedPath)
+  tell application "{ACROBAT_APP}"
+    set targetDoc to missing value
+    if savedPath is not missing value then set targetDoc to my documentAtPath(savedPath)
+    if targetDoc is missing value then set targetDoc to my documentAtPath(sourcePath)
+    if targetDoc is not missing value then close targetDoc saving no
+  end tell
+end closeSource
+
+set sourcePath to {source_path}
+set sourceAlias to (POSIX file sourcePath) as alias
+set devicePath to "/" & my replaceText(sourceAlias as text, ":", "/")
+set javascript to {_script_string(body)} & my jsString(devicePath) & ");"
+set savedPath to missing value
 tell application "{ACROBAT_APP}"
-  set openName to "{pdf.name}"
-  open (POSIX file "{pdf}") invisible yes
+  if (count of documents) is not 0 then error "Acrobat has a document open. Close it and run this again."
+  open sourceAlias invisible yes
   try
-    set answer to do script "{quoted}"
+    set targetDoc to my documentAtPath(sourcePath)
+    if targetDoc is missing value then error "Acrobat did not open the requested PDF."
+    considering case
+      if (POSIX path of (file alias of (active doc))) is not sourcePath then error "Acrobat's active document changed."
+    end considering
+    set answer to do script javascript
+    if answer does not start with "OK:" and answer does not start with "JS:" then error "Acrobat's active document changed."
     {save}
-    close (document openName) saving no
-    return answer
-  on error message number code
+    my closeSource(sourcePath, savedPath)
+    return text 4 thru -1 of answer
+  on error errorMessage number errorNumber
     try
-      close (document openName) saving no
+      my closeSource(sourcePath, savedPath)
     end try
-    error message number code
+    error errorMessage number errorNumber
   end try
 end tell''')
     answer = json.loads(re.sub(r"%u([0-9A-Fa-f]{4})|%([0-9A-Fa-f]{2})",

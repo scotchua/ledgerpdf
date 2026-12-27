@@ -4,13 +4,14 @@
  */
 import assert from 'node:assert/strict'
 import path from 'node:path'
+import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 
 const APP = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const req = createRequire(path.join(APP, 'package.json'))
 const React = req('react')
-const { buildSync } = req('esbuild')
+const { buildSync, transformSync } = req('esbuild')
 
 class HTMLElement {
   matches() { return false }
@@ -416,11 +417,15 @@ const asks = (view) => !!view.button('Keep working')
   const { FormAuthorWorkspace } = load('FormAuthorWorkspace.tsx')
   const slow = defer()
   let closed = 0
+  let unsaved = false
   const adapter = { openOriginal: async () => ({ sourceId: 'A', name: 'A.pdf', pageIndex: 0 }), closeSource: async () => {},
     preview: () => slow, inspectPage: async (id, index) => ({ source_token: id, page_index: index, page_count: 1, png: 'AA==', width_pt: 612, height_pt: 792 }) }
-  const view = mount(FormAuthorWorkspace, { adapter, binderPage: opened, onClose: () => { closed += 1 } })
+  const view = mount(FormAuthorWorkspace, { adapter, binderPage: opened, onClose: () => { closed += 1 },
+    onUnsavedChange: value => { unsaved = value } })
   await view.act()
+  assert.equal(unsaved, false)
   await view.act(() => view.find((n) => n.props?.id === 'form-author-add-text')[0].props.onClick())
+  assert.equal(unsaved, true, 'authoring publishes its unsaved fields for native close')
   await view.act(() => view.find((n) => n.type === 'button' && /^Preview/.test([n.props.children].flat(9).join('')))[0].props.onClick())
   await view.act(() => view.find((n) => n.props?.id === 'form-author-close')[0].props.onClick())
   assert.ok(asks(view), 'Close during a preview showed nothing')
@@ -457,15 +462,18 @@ const asks = (view) => !!view.button('Keep working')
 {
   const { FormCopyWorkspace } = load('FormCopyWorkspace.tsx')
   let closed = 0
+  let unsaved = false
   const total = { id: 'f', name: 'tot', label: 'Total', kind: 'text', value: '5', rect: [0, 0, 0.1, 0.1], allow_override: true,
     calculation: { kind: 'sum', operation: 'sum', sources: ['x'], dependencies: ['x'], fields: ['x'], allow_override: true } }
   window.wpt = editorApi({ formCopyOpenOriginal: async () => ({ sourceId: 'A', name: 'A.pdf', sha256: 'a', pageIndex: 0 }),
     formCopyFields: async () => ({ source_sha256: 'a', page_index: 0, page_count: 1, page_png: '', fields: [total] }) })
-  const view = mount(FormCopyWorkspace, { binderPage: opened, onClose: () => { closed += 1 } })
+  const view = mount(FormCopyWorkspace, { binderPage: opened, onClose: () => { closed += 1 },
+    onUnsavedChange: value => { unsaved = value } })
   await view.act()
   await view.click('Total')
   await view.act(() => view.find((n) => n.type === 'input' && !['number', 'checkbox'].includes(n.props.type)).at(-1)
     .props.onChange({ target: { value: '900' } }))
+  assert.equal(unsaved, true, 'fill form publishes its unsaved entry for native close')
   await view.click('Close form copy')
   assert.equal(closed, 0)
   assert.match(view.text(), /1 change is not saved in a copy yet/)
@@ -475,6 +483,7 @@ const asks = (view) => !!view.button('Keep working')
 {
   const { RedactionCopyWorkspace } = load('RedactionCopyWorkspace.tsx')
   let closed = 0
+  let unsaved = false
   const box = { getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 100 }), setPointerCapture() {}, releasePointerCapture() {} }
   const start = async () => {
     closed = 0
@@ -483,7 +492,8 @@ const asks = (view) => !!view.button('Keep working')
       redactionPage: async (id, index) => ({ before_png: 'AA==', page_index: index }),
       redactionBatchPreview: async (id, areas, index) => ({ page_index: index, before_png: 'a', after_png: 'b', batch_id: 'b1', page_preview_id: 'p1' }),
       redactionBatchSave: async () => ({ output: '/synthetic/x.pdf', output_path: '/synthetic/x.pdf' }) })
-    const view = mount(RedactionCopyWorkspace, { binderPage: opened, onClose: () => { closed += 1 } })
+    const view = mount(RedactionCopyWorkspace, { binderPage: opened, onClose: () => { closed += 1 },
+      onUnsavedChange: value => { unsaved = value } })
     await view.act()
     await view.act()
     return view
@@ -503,6 +513,7 @@ const asks = (view) => !!view.button('Keep working')
   await view.click('Close')
   assert.equal(closed, 0)
   assert.match(view.text(), /1 marked area is not saved/)
+  assert.equal(unsaved, true, 'redaction publishes its unsaved area for native close')
   await view.click('Keep working')
   await view.click('Add more areas')
   await view.click('Preview redacted physical page 1')
@@ -512,6 +523,7 @@ const asks = (view) => !!view.button('Keep working')
     : view.find((n) => n.type === 'input' && n.props.type === 'checkbox')[0].props.onChange({ target: { checked: true } }))
   await view.click('Save image-only redacted PDF')
   assert.match(view.text(), /Saved redacted copy to/)
+  assert.equal(unsaved, false, 'saved redaction clears native close protection')
   await drag(view, 60, 80)
   await view.click('Close')
   assert.equal(closed, 0, 'an area drawn after a save was dropped')
@@ -580,6 +592,201 @@ const asks = (view) => !!view.button('Keep working')
   assert.match(view.text(), /B\.pdf/)
   await view.click('Choose another PDF')
   assert.doesNotMatch(view.text(), /A\.pdf/)
+}
+
+const auditCases = {
+  async 'CX52-3'() {
+    const { DocumentIntelligenceWorkspace } = load('DocumentIntelligence/DocumentIntelligenceWorkspace.tsx')
+    const slow = defer()
+    const response = { ok: true, result: { tables: { items: [{ tableId: 't', pageIndex: 0,
+      matrix: [['Label', 'Amount'], ['Rent', '100']] }] } } }
+    let extracts = 0
+    const client = { renderPagePngDataUrl: async () => '', invokeTool: () => ++extracts === 1 ? response : slow }
+    const view = mount(DocumentIntelligenceWorkspace, { client, initialFilePath: '/synthetic/a.pdf', initialTab: 'tables' })
+    await view.click('Extract Tables')
+    const editor = () => view.find(n => typeof n.props?.onStateChange === 'function')[0]
+    await view.click('Extract Tables')
+    const corrected = { matrix: [['Label', 'Amount'], ['Rent', '125']] }
+    await view.act(() => editor().props.onStateChange({ config: corrected, undoStack: [{}], redoStack: [] }))
+    slow.resolve(response)
+    await view.act()
+    assert.deepEqual(editor().props.initialState?.config.matrix, corrected.matrix)
+  },
+  async 'CX52-11'() {
+    const { DocumentIntelligenceWorkspace } = load('DocumentIntelligence/DocumentIntelligenceWorkspace.tsx')
+    const { createInitialTableEditorState, editCellValue, undoTableEdit } =
+      load('DocumentIntelligence/InteractiveTableCorrector.tsx')
+    const response = { ok: true, result: { tables: { items: [{ tableId: 't', pageIndex: 0,
+      matrix: [['Label', 'Amount'], ['Rent', '100']] }] } } }
+    const client = { renderPagePngDataUrl: async () => '',
+      chooseSave: async () => ({ path: '/synthetic/out.xlsx', name: 'out.xlsx', exists: false }),
+      invokeTool: async (tool, args) => tool === 'document_tables_extract' ? response
+        : { ok: true, result: args.preview_only ? { confirmToken: 'token', plannedOutput: '/synthetic/out.xlsx' }
+          : { outputPath: '/synthetic/out.xlsx' } } }
+    let closed = 0
+    let unsaved = false
+    const view = mount(DocumentIntelligenceWorkspace, { client, initialFilePath: '/synthetic/a.pdf', initialTab: 'tables',
+      onClose: () => { closed++ }, onUnsavedChange: value => { unsaved = value } })
+    const editor = () => view.find(n => typeof n.props?.onStateChange === 'function')[0]
+    const state = createInitialTableEditorState(response.result.tables.items[0].matrix, { tableId: 't' })
+    const savedState = editCellValue(state, 1, 1, '125')
+    const change = state => view.act(() => editor().props.onStateChange(state))
+    await view.click('Extract Tables')
+    await change(savedState)
+    assert.equal(unsaved, true, 'table corrections protect native close')
+    await view.act(() => editor().props.onExportCorrectedTable(savedState.config))
+    await view.click('Choose Destination')
+    await view.click('Preview Export')
+    await view.click('Confirm & Write')
+    await view.click('Table Extraction')
+    const changed = editCellValue(savedState, 1, 1, '130')
+    await change(changed)
+    assert.equal(unsaved, true)
+    const undone = undoTableEdit(changed)
+    assert.notEqual(undone.config, savedState.config)
+    await change(undone)
+    assert.equal(unsaved, false, 'undo to the export clears native close protection')
+    await view.click('Close Document Intelligence')
+    assert.equal(closed, 1, 'undo restored the exported contents')
+  },
+  async 'CX52-9'() {
+    const { FormCopyWorkspace } = load('FormCopyWorkspace.tsx')
+    const ordinary = { id: 'x', name: 'x', label: 'Amount', kind: 'text', value: '5', rect: [0, 0, 0.1, 0.1] }
+    const total = { ...ordinary, id: 'f', name: 'tot', label: 'Total', allow_override: true,
+      calculation: { kind: 'sum', operation: 'sum', sources: ['x'], dependencies: ['x'], fields: ['x'], allow_override: true } }
+    let saves = 0
+    window.wpt = editorApi({
+      formCopyOpenOriginal: async () => ({ sourceId: 'A', name: 'A.pdf', sha256: 'a', pageIndex: 0 }),
+      formCopyFields: async () => ({ source_sha256: 'a', page_index: 0, page_count: 1, page_png: '', fields: [ordinary, total] }),
+      formCopyBatchPreview: async () => ({ source_sha256: 'a', preview_id: 'p', changes: [{
+        field_id: 'x', page_index: 0, label: 'Amount', kind: 'text', before: '5', after: '6', rect: ordinary.rect }] }),
+      formCopyBatchSave: async () => { saves++; return { output: '/synthetic/out.pdf' } }
+    })
+    const view = mount(FormCopyWorkspace, { binderPage: opened, onClose })
+    const type = (label, value) => view.act(() => view.find(n => n.type === 'input' && n.props['aria-label'] === label)[0]
+      .props.onChange({ target: { value } }))
+    await view.act()
+    await view.click('Amount')
+    await type('New text', '6')
+    await view.click('Add to queue')
+    await view.click('Total')
+    await view.click('Preview filled form')
+    await type('Override calculated value', '900')
+    await view.click('Save filled copy')
+    assert.equal(saves, 0, 'save omitted the typed override')
+    assert.match(view.text(), /Queue the override/)
+  },
+  async 'CX52-8'() {
+    const { RedactionCopyWorkspace } = load('RedactionCopyWorkspace.tsx')
+    window.wpt = editorApi({
+      extractPagesOpenOriginal: async () => ({ sourceId: 'A', name: 'A.pdf', pageIndex: 0, page_count: 2, labels: ['1', '2'] }),
+      redactionPage: async (id, index) => ({ before_png: 'AA==', page_index: index }),
+      redactionPreview: async () => ({ preview_id: 'p', before_png: 'a', after_png: 'b', page_index: 0 }),
+      redactionSave: async () => ({ output: '/synthetic/redacted.pdf' })
+    })
+    const view = mount(RedactionCopyWorkspace, { binderPage: opened, onClose })
+    const box = { getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 100 }), setPointerCapture() {}, releasePointerCapture() {} }
+    const at = x => ({ isPrimary: true, button: 0, pointerId: 1, clientX: x, clientY: x, currentTarget: box })
+    const surface = () => view.find(n => n.props?.className === 'redaction-surface')[0].props
+    const draw = async (from, to) => {
+      await view.act(() => surface().onPointerDown(at(from)))
+      await view.act(() => surface().onPointerUp(at(to)))
+    }
+    const page = value => view.act(() => view.find(n => n.type === 'select')[0].props.onChange({ target: { value } }))
+    await view.act()
+    await draw(20, 50)
+    await page('1')
+    await page('0')
+    await view.click('Preview redacted copy')
+    await view.click('Save image-only redacted PDF')
+    await draw(60, 80)
+    await page('1')
+    assert.ok(view.button('Preview redacted copy').props.disabled, 'page 1 draft appeared on page 2')
+    await page('0')
+    assert.equal(view.button('Preview redacted copy').props.disabled, false, 'new page 1 draft disappeared')
+    await view.click('Close')
+    assert.ok(asks(view))
+  },
+  'CX50-5'() {
+    const model = load('../session.ts')
+    const app = readFileSync(path.join(APP, 'src/renderer/src/App.tsx'), 'utf8')
+    const start = app.indexOf('  const tapeKey = useCallback(')
+    const end = app.indexOf('  const editTapeEntry', start)
+    const { code } = transformSync(app.slice(start, end), { loader: 'tsx' })
+    const entries = Array.from({ length: 68 }, () => model.toTapeEntry(1))
+    const page = { id: 'p', w: 612, h: 792, rotate: 0 }
+    const tape = { id: 't', page: 'p', entries, nx: 0.5, ny: 0.5 }
+    const session = { ...model.newSession(), pages: [page], tapes: [tape] }
+    let status = ''
+    let buffer = '1'
+    let applied = session
+    const run = new Function('model', 'session', 'setStatus', 'setTapeBuffer', 'apply', `
+      const { tapeKeyPress, tapeFitError, tapeTotal, formatAmount, updateTape } = model
+      const useCallback = fn => fn, tapeBuffer = '1', tapeOp = '+', activeTapeId = 't'
+      const setTapeOp = () => {}
+      ${code}
+      tapeKey('=')
+    `)
+    run(model, session, value => { status = value }, value => { buffer = value }, value => { applied = value })
+    assert.equal(applied, session, 'the keypad added a line that could not fit')
+    assert.equal(buffer, '1', 'the typed amount remains available')
+    assert.match(status, /This calculator tape is larger than the page/)
+  },
+  async 'CX50-9'() {
+    const { DocumentIntelligenceWorkspace } = load('DocumentIntelligence/DocumentIntelligenceWorkspace.tsx')
+    const renders = []
+    const client = { renderPagePngDataUrl: () => { const next = defer(); renders.push(next); return next },
+      chooseFile: async () => ({ path: '/synthetic/a.pdf', name: 'a.pdf' }) }
+    const view = mount(DocumentIntelligenceWorkspace, { client, initialFilePath: '/synthetic/a.pdf' })
+    const image = () => view.find(n => n.type === 'img' && n.props.alt?.startsWith('PDF page'))[0]?.props.src
+    await view.click('Next')
+    renders[1].resolve('page-2')
+    await view.act()
+    renders[0].resolve('old-page-1')
+    await view.act()
+    const afterLatePage = image()
+    await view.click('Prev')
+    await view.click('Choose')
+    renders[3].resolve('new-selection')
+    await view.act()
+    renders[2].resolve('old-selection')
+    await view.act()
+    assert.deepEqual([afterLatePage, image()], ['page-2', 'new-selection'])
+  },
+  async 'CX50-10'() {
+    const { DocumentProductionWorkspace } = load('DocumentProductionWorkspace.tsx')
+    const file = name => ({ path: `/synthetic/${name}.pdf`, name: `${name}.pdf`, sha256: name })
+    const slow = defer()
+    const picks = [file('B'), file('C')]
+    let audits = 0
+    window.wpt = editorApi({ productionOpenOriginal: async () => file('A'),
+      productionChooseFile: async () => picks.shift(),
+      productionInspect: async op => op === 'production_space_analyze' && ++audits === 2 ? slow
+        : { ok: true, result: { pageCount: 123 } } })
+    const view = mount(DocumentProductionWorkspace, { binderPage: opened, onClose })
+    const hasReport = () => !!view.find(n => n.props?.['aria-label'] === 'Space usage breakdown')[0]
+    await view.act()
+    await view.click('Analyze Space Usage')
+    assert.ok(hasReport())
+    await view.click('Choose Source PDF')
+    const afterPick = hasReport()
+    await view.click('Analyze Space Usage')
+    await view.click('Choose Source PDF')
+    slow.resolve({ ok: true, result: { pageCount: 456 } })
+    await view.act()
+    assert.match(view.text(), /C\.pdf/)
+    assert.deepEqual([afterPick, hasReport()], [false, false])
+  }
+}
+
+for (const [id, run] of Object.entries(auditCases)) {
+  try {
+    await run()
+    console.log(`${id}: PASS`)
+  } catch (error) {
+    console.error(id, error)
+    process.exitCode = 1
+  }
 }
 
 console.log('verify-late-answers: PASS (fill form, edit PDF, split, compare, Document Intelligence, cancelled pickers, unsaved work)')

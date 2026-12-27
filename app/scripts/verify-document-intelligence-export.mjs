@@ -127,11 +127,12 @@ function mount(Component, props) {
       if (changed(held.deps, deps)) Object.assign(held, { fn, deps })
       return held.fn
     },
+    useLayoutEffect(fn, deps) { hooks.useEffect(fn, deps) },
     useEffect(fn, deps) {
       const [held] = slot(() => ({ deps: null }))
       if (changed(held.deps, deps)) {
         held.deps = deps
-        effects.push(fn)
+        effects.push(() => { held.cleanup?.(); held.cleanup = fn() })
       }
     }
   }

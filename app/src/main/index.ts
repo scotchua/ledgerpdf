@@ -443,6 +443,7 @@ function openedBinderPath(binder: unknown): string {
   return absolute
 }
 let rendererDirty = false
+let rendererWorkspaceDirty = false
 /** Live access started once by whichever dev seam fires first. */
 let liveAnnounced = false
 const trustedWebContents = new Set<number>()
@@ -1955,9 +1956,10 @@ function registerIpc(): void {
     agentSessionCanonical.clear()
   })
 
-  ipcMain.on('session:setDirty', (_e, dirty: unknown) => {
+  ipcMain.on('session:setDirty', (_e, dirty: unknown, workspaceDirty: unknown) => {
     assertTrustedIpc(_e)
     rendererDirty = dirty === true
+    rendererWorkspaceDirty = workspaceDirty === true
   })
 
   ipcMain.handle('shell:reveal', (_e, p: unknown) => {
@@ -2206,7 +2208,7 @@ function createWindow(): void {
   win.on('close', (event) => {
     if (
       allowWindowClose ||
-      !rendererDirty ||
+      (!rendererDirty && !rendererWorkspaceDirty) ||
       (isDev && process.env.WPT_DEV_EXIT) ||
       packageUiSmoke
     ) {
@@ -2229,8 +2231,8 @@ function createWindow(): void {
         const result = await dialog.showMessageBox(win, {
           type: 'warning',
           title: 'Unsaved workpaper changes',
-          message: 'This binder has changes that have not been saved.',
-          detail: 'Keep editing and save the session before closing.',
+          message: rendererWorkspaceDirty ? 'There is unsaved work in an open workspace.' : 'This binder has changes that have not been saved.',
+          detail: 'Keep editing to save your work before closing.',
           buttons: ['Keep editing', 'Discard changes'],
           defaultId: 0,
           cancelId: 0,
@@ -2262,6 +2264,7 @@ function createWindow(): void {
     liveWindowReady = false
     liveWindowBlock = null
     rendererDirty = false
+    rendererWorkspaceDirty = false
     // Live access belongs to the exact binder window that enabled it. A fresh
     // window starts with newSession(); keeping the socket alive would let an
     // agent believe it was still editing the closed binder.

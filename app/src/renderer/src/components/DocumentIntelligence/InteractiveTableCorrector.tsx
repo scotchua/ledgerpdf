@@ -12,7 +12,7 @@
  * configs.
  */
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useLayoutEffect, useRef, useState } from 'react';
 import type { MergedCellSpan, TableCorrectionConfig } from '../../../../shared/document-intelligence/types';
 import {
   addColumnBoundary,
@@ -112,7 +112,7 @@ export const InteractiveTableCorrector: React.FC<InteractiveTableCorrectorProps>
   const [dragColIdx, setDragColIdx] = useState<number | null>(null);
   const onStateChangeRef = useRef(onStateChange);
   onStateChangeRef.current = onStateChange;
-  useEffect(() => {
+  useLayoutEffect(() => {
     onStateChangeRef.current?.(state);
   }, [state]);
 

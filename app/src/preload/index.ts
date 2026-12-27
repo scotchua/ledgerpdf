@@ -617,7 +617,7 @@ const api = {
     ipcRenderer.invoke('dialog:relinkSource', sourceName),
 
   documentReplaced: (): void => ipcRenderer.send('session:documentReplaced'),
-  setDirty: (dirty: boolean): void => ipcRenderer.send('session:setDirty', dirty),
+  setDirty: (dirty: boolean, workspaceDirty: boolean): void => ipcRenderer.send('session:setDirty', dirty, workspaceDirty),
 
   reveal: (filePath: string): Promise<void> => ipcRenderer.invoke('shell:reveal', filePath),
 

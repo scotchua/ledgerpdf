@@ -1573,6 +1573,15 @@ export function cropPages(
       const stroke = shape.kind === 'highlight' ? 0 : shape.width
       const outer = around(shape.page, (nx + nx2) / 2, (ny + ny2) / 2,
         Math.abs(nx2 - nx) * size.w + stroke, Math.abs(ny2 - ny) * size.h + stroke)
+      if (shape.kind === 'arrow') {
+        const head = arrowHeadVertices(nx * size.w, ny * size.h, nx2 * size.w, ny2 * size.h, stroke)
+        for (const [x, y] of head) {
+          outer[0] = Math.min(outer[0], x / size.w)
+          outer[1] = Math.min(outer[1], y / size.h)
+          outer[2] = Math.max(outer[2], x / size.w)
+          outer[3] = Math.max(outer[3], y / size.h)
+        }
+      }
       check('drawing', shape.page, outer)
     }
     const a = inside(shape.page, nx, ny)
@@ -2298,6 +2307,15 @@ export function statusStampAnchor(corner: StatusParts['corner']): { nx: number; 
 
 // --------------------------------------------------------------------- shapes
 
+export function arrowHeadVertices(x1: number, y1: number, x2: number, y2: number, stroke: number, scale = 1): [number, number][] {
+  const length = Math.max(stroke * 4, 6) * scale
+  const angle = Math.atan2(y2 - y1, x2 - x1)
+  const spread = 24 * Math.PI / 180
+  return [angle - spread, angle + spread].map(direction => [
+    x2 - length * Math.cos(direction), y2 - length * Math.sin(direction)
+  ])
+}
+
 const clamp01 = (v: number): number => Math.min(1, Math.max(0, v))
 
 export function addShape(
@@ -2725,6 +2743,15 @@ export function tapeSize(tape: Tape): { w: number; h: number } {
     w: maxChars * tapeMetrics(tape.size).charW + 2 * tapeMetrics(tape.size).pad,
     h: lines.length * tapeMetrics(tape.size).lineH + 2 * tapeMetrics(tape.size).pad
   }
+}
+
+export function tapeFitError(tape: Tape, page: BinderPage | undefined): string | null {
+  if (!page) return null
+  const size = pageSize(page)
+  const card = tapeSize(tape)
+  return card.w > size.w || card.h > size.h
+    ? 'This calculator tape is larger than the page, so amounts would be cut off. Split it into shorter tapes.'
+    : null
 }
 
 export function addTape(

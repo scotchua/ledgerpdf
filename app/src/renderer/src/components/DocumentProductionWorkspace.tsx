@@ -180,7 +180,6 @@ export function DocumentProductionWorkspace({ binderPage = null, onClose }: Docu
   const [prefs, setPrefs] = useState<ProductionPreferences>(DEFAULT_PRODUCTION_PREFS)
   const [source, setSource] = useState<SelectedFile | null>(null)
   const sourceRef = useRef(source)
-  sourceRef.current = source
   const [batchFiles, setBatchFiles] = useState<SelectedFile[]>([])
   const [outputPath, setOutputPath] = useState<string>('')
   const [outputDir, setOutputDir] = useState<string>('')
@@ -261,6 +260,26 @@ export function DocumentProductionWorkspace({ binderPage = null, onClose }: Docu
     taskId: string
   } | null>(null)
 
+  const selectSource = useCallback((file: SelectedFile) => {
+    sourceRef.current = file
+    setSource(file)
+    setLastResult(null)
+    setSpaceData(null)
+    setPageBoxes(null)
+    setMarksPreviewPng(null)
+    setMarksCollisions(0)
+    setA11yAudit(null)
+    setA11yTree(null)
+    setStdInfo(null)
+    setPreflightRes(null)
+    setAttachments(null)
+    setCleanupClassify(null)
+    setCleanupBlanks(null)
+    setCleanupPreview(null)
+    setPendingConfirm(null)
+    setTimedOutWorkflowArgs(null)
+  }, [])
+
   const refreshHandoffs = useCallback(async () => {
     try {
       const list = await window.wpt.productionHandoffList()
@@ -330,7 +349,7 @@ export function DocumentProductionWorkspace({ binderPage = null, onClose }: Docu
       try {
         const opened = await window.wpt.productionOpenOriginal(initial.request)
         if (seq !== choiceSeqRef.current) return
-        setSource(opened)
+        selectSource(opened)
         setStatusMsg({ kind: 'info', text: `Loaded ${opened.name} (SHA-256 ${opened.sha256.slice(0, 12)}…)` })
       } catch (e) {
         if (seq === choiceSeqRef.current) setStatusMsg({ kind: 'info', text: cleanProdError(e) })
@@ -339,7 +358,7 @@ export function DocumentProductionWorkspace({ binderPage = null, onClose }: Docu
     return () => {
       choiceSeqRef.current += 1
     }
-  }, [openAgain])
+  }, [openAgain, selectSource])
 
   const pickSource = useCallback(async () => {
     const seq = ++choiceSeqRef.current
@@ -350,12 +369,12 @@ export function DocumentProductionWorkspace({ binderPage = null, onClose }: Docu
         if (!sourceRef.current) setOpenAgain(n => n + 1)
         return
       }
-      setSource(chosen)
+      selectSource(chosen)
       setStatusMsg({ kind: 'info', text: `Loaded ${chosen.name} (SHA-256 ${chosen.sha256.slice(0, 12)}…)` })
     } catch (e) {
       if (seq === choiceSeqRef.current) setStatusMsg({ kind: 'error', text: cleanProdError(e) })
     }
-  }, [])
+  }, [selectSource])
 
   const pickBatchFiles = useCallback(async () => {
     const seq = ++choiceSeqRef.current
@@ -367,12 +386,12 @@ export function DocumentProductionWorkspace({ binderPage = null, onClose }: Docu
         return
       }
       setBatchFiles(list)
-      setSource((prev) => prev ?? list[0])
+      if (!sourceRef.current) selectSource(list[0])
       setStatusMsg({ kind: 'info', text: `Selected ${list.length} PDF file(s).` })
     } catch (e) {
       if (seq === choiceSeqRef.current) setStatusMsg({ kind: 'error', text: cleanProdError(e) })
     }
-  }, [])
+  }, [selectSource])
 
   const pickOutput = useCallback(async (suggested = 'production-output.pdf') => {
     try {
@@ -407,6 +426,7 @@ export function DocumentProductionWorkspace({ binderPage = null, onClose }: Docu
     setStatusMsg(null)
     try {
       const res = await window.wpt.productionInspect(op, { ...(source ? { path: source.path } : {}), ...args })
+      if (sourceRef.current !== source) return
       if (!res.ok || !res.result) {
         setStatusMsg({ kind: 'error', text: res.error || `${op} failed.` })
         return
@@ -414,6 +434,8 @@ export function DocumentProductionWorkspace({ binderPage = null, onClose }: Docu
       onData(res.result)
       setLastResult(res.result)
       setStatusMsg({ kind: 'ok', text: `Completed ${op}.` })
+    } catch (e) {
+      if (sourceRef.current === source) setStatusMsg({ kind: 'error', text: cleanProdError(e) })
     } finally {
       setBusy(false)
     }
@@ -426,6 +448,7 @@ export function DocumentProductionWorkspace({ binderPage = null, onClose }: Docu
     taskId: string,
     confirmLosses: boolean
   ) => {
+    const requestedSource = sourceRef.current
     setBusy(true)
     setActiveTaskId(taskId)
     setPendingConfirm(null)
@@ -435,6 +458,7 @@ export function DocumentProductionWorkspace({ binderPage = null, onClose }: Docu
         { ...payload, previewId, ...(confirmLosses ? { confirmLosses: true } : {}) },
         taskId
       )
+      if (sourceRef.current !== requestedSource) return
       if (!res.ok) {
         const errMsg = res.error || `${op} refused.`
         if (op === 'production_workflow_run' && /timed out/i.test(errMsg)) {
@@ -492,6 +516,8 @@ export function DocumentProductionWorkspace({ binderPage = null, onClose }: Docu
         return
       }
       setStatusMsg({ kind: 'ok', text: `done: Saved separate output from ${op}.` })
+    } catch (e) {
+      if (sourceRef.current === requestedSource) setStatusMsg({ kind: 'error', text: cleanProdError(e) })
     } finally {
       setBusy(false)
       setActiveTaskId(null)
@@ -512,6 +538,7 @@ export function DocumentProductionWorkspace({ binderPage = null, onClose }: Docu
     try {
       const payload = buildDesktopWritePayload(op, args, { source, outputPath, outputDir }, needsDir)
       const prev = await window.wpt.productionPreview(op, payload, taskId)
+      if (sourceRef.current !== source) return
       if (!prev.ok || !prev.result) {
         setStatusMsg({ kind: 'error', text: prev.error || 'Preview validation failed.' })
         return
@@ -533,6 +560,8 @@ export function DocumentProductionWorkspace({ binderPage = null, onClose }: Docu
         return
       }
       await executeConfirmedWrite(op, payload, prev.result.previewId, taskId, false)
+    } catch (e) {
+      if (sourceRef.current === source) setStatusMsg({ kind: 'error', text: cleanProdError(e) })
     } finally {
       setBusy(false)
       setActiveTaskId(null)

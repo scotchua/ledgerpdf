@@ -39,13 +39,13 @@ function dragFields(first: Point, last: Point): string[] {
   return edges.map((v, index) => String((index < 2 ? Math.floor(v * 100000) : Math.ceil(v * 100000)) / 1000))
 }
 
-export function RedactionCopyWorkspace({ binderPage = null, onClose }: { binderPage?: BinderPageOriginal | null; onClose: () => void }): React.JSX.Element {
+export function RedactionCopyWorkspace({ binderPage = null, onClose, onUnsavedChange }: { binderPage?: BinderPageOriginal | null; onClose: () => void; onUnsavedChange?: (unsaved: boolean) => void }): React.JSX.Element {
   const dialog = useRef<HTMLDialogElement>(null)
   const serial = useRef(0)
   const closeRef = useRef<() => void>(() => {})
-  /** What the last saved copy holds; the same list or draft means nothing new is unsaved. */
+  /** Saved areas, tracked separately for each single-area draft. */
   const savedMasks = useRef<Mask[] | null>(null)
-  const savedDrafts = useRef<Record<number, string[]> | null>(null)
+  const savedDrafts = useRef<Record<number, string[]>>({})
   const chooseRef = useRef<() => Promise<void>>(async () => {})
   const selected = useRef<ExtractSelection | null>(null)
   const initialBinderPage = useRef(binderPage)
@@ -77,7 +77,7 @@ export function RedactionCopyWorkspace({ binderPage = null, onClose }: { binderP
   const plannedAreas: RedactionBatchArea[] = masks.map(({ page_index, rect: area }) => ({ page_index, rect: area }))
   const affectedPages = [...new Set(masks.map(mask => mask.page_index))].sort((a, b) => a - b)
   const pendingDraftPages = Object.entries(drafts)
-    .filter(([, values]) => values.some(value => value.trim() !== ''))
+    .filter(([page, values]) => values !== savedDrafts.current[Number(page)] && values.some(value => value.trim() !== ''))
     .map(([page]) => Number(page)).sort((a, b) => a - b)
   const hasDraft = pendingDraftPages.length > 0
   const visibleReview = visibleReviewPage !== null && visiblePreview?.page_index === visibleReviewPage
@@ -110,7 +110,7 @@ export function RedactionCopyWorkspace({ binderPage = null, onClose }: { binderP
     const run = ++serial.current
     drag.current = null
     setIndex(pageIndex)
-    if (!batchMode) { setDrafts({}); setEditingDrafts({}); setPreview(null) }
+    if (!batchMode) setPreview(null)
     else hideVisibleReview()
     setOriginal(null); setSaved(null)
     setMessage(''); setBusy('page')
@@ -141,6 +141,7 @@ export function RedactionCopyWorkspace({ binderPage = null, onClose }: { binderP
         }
         selected.current = file
         ++planVersion.current
+        savedDrafts.current = {}
         setDrafts({}); setEditingDrafts({}); setMasks([]); setPageReviews({}); hideVisibleReview()
         setPreview(null); setSaved(null)
         setSource(file)
@@ -154,10 +155,10 @@ export function RedactionCopyWorkspace({ binderPage = null, onClose }: { binderP
   }, [openAgain])
 
   const areaCount = (masks === savedMasks.current ? 0 : masks.length) +
-    (drafts === savedDrafts.current ? 0 : pendingDraftPages.length)
+    pendingDraftPages.length
   const lost = !areaCount ? null
     : `${areaCount} marked ${areaCount === 1 ? 'area is' : 'areas are'} not saved in a redacted copy yet.`
-  const discard = useDiscardGuard(busy === 'save', !!lost)
+  const discard = useDiscardGuard(busy === 'save', !!lost, onUnsavedChange)
   const close = (): void => {
     if (saving.current) return
     if (discard.asking) { discard.keep(); return }
@@ -194,6 +195,7 @@ export function RedactionCopyWorkspace({ binderPage = null, onClose }: { binderP
       }
       selected.current = file
       ++planVersion.current
+      savedDrafts.current = {}
       setDrafts({}); setEditingDrafts({}); setMasks([]); setPageReviews({}); hideVisibleReview()
       setPreview(null); setSaved(null)
       setSource(file)
@@ -231,7 +233,9 @@ export function RedactionCopyWorkspace({ binderPage = null, onClose }: { binderP
     if (busy || batchMode) return
     setBatchMode(true)
     const first: Mask[] = rect ? [{ id: String(++nextMaskId.current), page_index: index, rect }] : []
-    setDrafts({}); setEditingDrafts({})
+    setDrafts(Object.fromEntries(pendingDraftPages.filter(page => page !== index || !rect)
+      .map(page => [page, drafts[page]])))
+    setEditingDrafts({})
     await replaceMasks(first)
   }
 
@@ -370,7 +374,7 @@ export function RedactionCopyWorkspace({ binderPage = null, onClose }: { binderP
     try {
       const result = await window.wpt.redactionSave(source.sourceId, preview.preview_id)
       if (run !== serial.current) return
-      if (result) { savedDrafts.current = drafts; setSaved(result); setPreview(null) }
+      if (result) { savedDrafts.current[index] = fields; setSaved(result); setPreview(null) }
       else setMessage('Save canceled. The preview is ready.')
     } catch (error) {
       if (run === serial.current) { setPreview(null); setMessage(errorText(error)) }
