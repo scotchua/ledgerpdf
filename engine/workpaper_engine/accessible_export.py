@@ -8,7 +8,8 @@ Design guarantees:
   cannot be mapped to real page text runs.
 - Keeps source painting intact. Only text proven wholly outside the effective clip is
   marked `/Artifact` and omitted from the logical structure. Never substitutes
-  placeholder `/ActualText` or applies a blanket single-tag wrapper.
+  placeholder `/ActualText` or applies a blanket single-tag wrapper. Text whose ink cannot
+  be bounded is refused unless its possible extent is clear of every page edge.
 - Parses actual page content streams, decodes text runs in visual reading order
   (accounting for `/CropBox` and `/Rotate`, and for each page's printed reading direction taken from
   the text and graphics matrices: upright, 90/270 degrees sideways or upside down; mixed, skewed or
@@ -60,7 +61,7 @@ import pikepdf
 from pikepdf import Array, Dictionary, Name, Operator, Stream
 
 from .geometry import PageGeom, user_to_visual
-from .native_editor.fonts import MAX_FONT_BYTES, TrueTypeFace
+from .native_editor.fonts import MAX_FONT_BYTES, TrueTypeFace, _simple_outline, _TrueTypeInk
 from .pdfa_export import run_verapdf
 
 PROFILE = "PDF/UA-1"
@@ -79,6 +80,8 @@ _CROP_STATE_NUMBERS = {
     "BT": (0, 0), "ET": (0, 0), "q": (0, 0), "Q": (0, 0),
     "T*": (0, 0), "Tj": (1, 1), "'": (1, 1),
 }
+# Operators that set the text position outright, discarding any earlier advance.
+_TEXT_POSITION_OPS = frozenset({"BT", "Tm", "Td", "TD", "T*", "'", '"'})
 _STANDARD_PDF17_STRUCT_TYPES = frozenset({
     "Document", "Part", "Art", "Sect", "Div", "BlockQuote", "Caption", "TOC",
     "TOCI", "Index", "NonStruct", "Private",
@@ -488,7 +491,8 @@ def _parse_cid_widths(cid_font: Dictionary) -> tuple[dict[int, float], float]:
 def _font_glyph_width_1000(
     font_obj: Any,
     code: int,
-    cid_cache: dict[int, tuple[dict[int, float], float]],
+    resource: str,
+    cid_cache: dict[str, tuple[dict[int, float], float]],
 ) -> tuple[float, bool]:
     """Return the layout width and whether a simple font specifies it explicitly."""
     if not isinstance(font_obj, Dictionary):
@@ -496,11 +500,10 @@ def _font_glyph_width_1000(
     if font_obj.get("/Subtype") == Name("/Type0"):
         descendants = font_obj.get("/DescendantFonts")
         if isinstance(descendants, Array) and len(descendants) > 0 and isinstance(descendants[0], Dictionary):
-            cid_font = descendants[0]
-            key = id(cid_font)
-            if key not in cid_cache:
-                cid_cache[key] = _parse_cid_widths(cid_font)
-            wmap, dw = cid_cache[key]
+            # Key by resource name: ids of temporary wrappers are reused across fonts.
+            if resource not in cid_cache:
+                cid_cache[resource] = _parse_cid_widths(descendants[0])
+            wmap, dw = cid_cache[resource]
             return wmap.get(code, dw), False
         return 1000.0, False
     widths = font_obj.get("/Widths")
@@ -527,7 +530,93 @@ def _finite_number(value: Any) -> float | None:
     return number if math.isfinite(number) else None
 
 
-def _crop_font_bounds(font: Any) -> tuple[float, float, float, float] | None:
+def _number_array(value: Any, count: int) -> list[float] | None:
+    if not isinstance(value, Array) or len(value) != count:
+        return None
+    numbers = [_finite_number(v) for v in value]
+    return None if any(v is None for v in numbers) else numbers
+
+
+def _cid_widths_valid(font: Any) -> bool:
+    """Whether a Type0 font's /DW and /W hold only readable numbers."""
+    if not isinstance(font, Dictionary):
+        return False
+    descendants = font.get("/DescendantFonts")
+    if not isinstance(descendants, Array) or len(descendants) != 1 or not isinstance(descendants[0], Dictionary):
+        return False
+    cid_font = descendants[0]
+    widths = cid_font.get("/W")
+    if _finite_number(cid_font.get("/DW", 1000)) is None:
+        return False
+    return widths is None or (isinstance(widths, Array) and all(
+        all(_finite_number(w) is not None for w in item) if isinstance(item, Array)
+        else _finite_number(item) is not None
+        for item in widths
+    ))
+
+
+_Box = tuple[float, float, float, float]
+
+
+@dataclass
+class _CropFont:
+    """An embedded TrueType program whose outlines can bound the ink it paints, in ems."""
+
+    bounds: _Box  # covers every glyph of the font
+    face: TrueTypeFace
+    glyphs: dict[int, int]  # code -> glyph, only where viewers cannot disagree
+    outlines: _TrueTypeInk
+    boxes: dict[int, _Box | tuple[()] | None] = field(default_factory=dict)
+
+    def glyph_box(self, code: int) -> _Box | tuple[()] | None:
+        """One code's ink box, () for a blank glyph, or None when it cannot be proven."""
+        if code not in self.boxes:
+            try:
+                self.boxes[code] = self._measure(code)
+            except (ValueError, IndexError, struct.error):
+                self.boxes[code] = None
+        return self.boxes[code]
+
+    def _measure(self, code: int) -> _Box | tuple[()] | None:
+        gid = self.glyphs.get(code)
+        if gid is None or not 0 < gid < self.face.num_glyphs:
+            return None
+        data = self.face.glyph_bytes(gid)
+        if not data:
+            return ()
+        contours, hx0, hy0, hx1, hy1 = struct.unpack_from(">5h", data)
+        if contours <= 0 or not self.outlines.has_ink(gid):
+            return None  # Composite placement rules vary; keep the whole-font box.
+        # A quadratic outline stays inside its control points. Include the glyph header too,
+        # and the shift a rasterizer applies when the side bearing disagrees with it.
+        _, _, xs, ys = _simple_outline(data)
+        shift = self.face.advance_and_lsb(gid)[1] - hx0
+        upem = self.face.upem
+        return ((min(hx0, *xs) + min(0, shift)) / upem, min(hy0, *ys) / upem,
+                (max(hx1, *xs) + max(0, shift)) / upem, max(hy1, *ys) / upem)
+
+
+def _direct_glyphs(font: Dictionary, descriptor: Dictionary, face: TrueTypeFace) -> dict[int, int]:
+    """Code to glyph for a symbolic font with no /Encoding and one byte-coded (1, 0) cmap.
+
+    With nothing else to consult, every viewer reads this one table directly. Any other
+    arrangement depends on viewer encoding rules, so it yields no map. The font's
+    /ToUnicode text labels are never used to pick a glyph.
+    """
+    flags = descriptor.get("/Flags")
+    # Symbolic (4) set, with nonsymbolic (32) and force-bold (0x40000) clear.
+    if "/Encoding" in font or not _is_int(flags) or (flags & 0x40024) != 4:
+        return {}
+    cmap = face.table_bytes(b"cmap") or b""
+    if len(cmap) < 12 or struct.unpack_from(">H", cmap, 2)[0] != 1:
+        return {}
+    platform, encoding, offset = struct.unpack_from(">HHI", cmap, 4)
+    if (platform, encoding) != (1, 0) or struct.unpack_from(">H", cmap, offset)[0] not in (0, 6):
+        return {}
+    return face.viewer_cmaps()[1]
+
+
+def _crop_font(font: Any) -> _CropFont | None:
     """Bound a simple horizontal TrueType font's outlines in ems.
 
     Type 3 glyph programs, composite encodings and unsupported font programs are
@@ -569,6 +658,7 @@ def _crop_font_bounds(font: Any) -> tuple[float, float, float, float] | None:
         if len(data) != length:
             return None
         face = TrueTypeFace(data)
+        glyphs = _direct_glyphs(font, fd, face)
     except (pikepdf.PdfError, ValueError, RuntimeError, struct.error, zlib.error):
         return None
     if any(tag in face.tables for tag in (b"fvar", b"SVG ", b"COLR", b"CBDT", b"EBDT", b"sbix")):
@@ -576,10 +666,8 @@ def _crop_font_bounds(font: Any) -> tuple[float, float, float, float] | None:
     fx0, fy0, fx1, fy1 = (v / face.upem for v in face.bbox)
     if not (fx0 < fx1 and fy0 < fy1):
         return None
-    return min(0.0, x0, fx0), min(0.0, y0, fy0), max(0.0, x1, fx1), max(0.0, y1, fy1)
-
-
-_Box = tuple[float, float, float, float]
+    bounds = min(0.0, x0, fx0), min(0.0, y0, fy0), max(0.0, x1, fx1), max(0.0, y1, fy1)
+    return _CropFont(bounds, face, glyphs, _TrueTypeInk(face))
 
 
 def _clip_refusal(page_num: int) -> AccessibleExportRefusal:
@@ -588,6 +676,23 @@ def _clip_refusal(page_num: int) -> AccessibleExportRefusal:
         f"Page {page_num} has partially clipped text or a clipping path whose text visibility "
         "cannot be verified. Make the text fully visible or remove the hidden text in the "
         "source, then export again. No output was written.",
+    )
+
+
+def _sheet_refusal(page_num: int) -> AccessibleExportRefusal:
+    return AccessibleExportRefusal(
+        "UNCERTAIN_TEXT_CLIP",
+        f"Page {page_num} has text at or beyond the page edge, or text whose position cannot be "
+        "verified. Move the text so it is fully visible inside the page, or remove the hidden text "
+        "in the source, then export again. No output was written.",
+    )
+
+
+def _malformed_text_refusal(page_num: int, op: str) -> AccessibleExportRefusal:
+    return AccessibleExportRefusal(
+        "UNPARSEABLE_CONTENT",
+        f"Page {page_num} has a malformed text operator ({op}) that viewers may show differently. "
+        "Recreate the page from its source, then export again. No output was written.",
     )
 
 
@@ -633,6 +738,78 @@ def _text_box(trm: tuple[float, ...], xs: tuple[float, float], ys: tuple[float, 
     a, b, c, d, e, f = trm
     ux, uy = zip(*[(a * x + c * y + e, b * x + d * y + f) for x in xs for y in ys])
     return min(ux), min(uy), max(ux), max(uy)
+
+
+def _shown_ink_box(
+    font: _CropFont, shown: list[tuple[float, int, str]], size: float, tz: float, rise: float,
+    trm: tuple[float, ...],
+) -> _Box | None:
+    """Box the outlines of the shown glyphs, or None when any one of them is not proven.
+
+    `shown` holds each glyph's origin along the baseline, its code and its mapped text.
+    """
+    xs: list[float] = []
+    ys: list[float] = []
+    for origin, code, text in shown:
+        box = font.glyph_box(code)
+        if box is None or (not box and text.strip()):
+            return None  # Unproven, or a blank glyph that claims to be a character.
+        if box:
+            xs += (origin + box[0] * size * tz, origin + box[2] * size * tz)
+            ys += (rise + box[1] * size, rise + box[3] * size)
+    return _text_box(trm, (min(xs), max(xs)), (min(ys), max(ys))) if xs else None
+
+
+def _advance_range(
+    font: Any, code_bytes: int, width: float, explicit: bool, cid_widths_valid: bool,
+) -> tuple[float, float]:
+    """The least and greatest real advance of one code, in ems.
+
+    Equal ends mean the PDF states the advance. A guessed layout width is widened to a
+    0 to 2 em range, and an unmodelled writing direction or font matrix is unbounded.
+    """
+    unbounded = (-math.inf, math.inf)
+    if not isinstance(font, Dictionary):
+        return unbounded
+    exact = width / 1000.0
+    subtype = font.get("/Subtype")
+    if subtype == Name("/Type0"):
+        encoding = font.get("/Encoding")
+        if not isinstance(encoding, Name) or not str(encoding).endswith("-H"):
+            return unbounded
+        # Only Identity-H makes the code the CID that /W describes.
+        if encoding == Name("/Identity-H") and code_bytes == 2 and cid_widths_valid and exact >= 0:
+            return exact, exact
+        return 0.0, 2.0
+    if subtype == Name("/Type3"):
+        matrix = _number_array(font.get("/FontMatrix"), 6)
+        if matrix is None or matrix[1] or not explicit or code_bytes != 1:
+            return unbounded
+        exact = width * matrix[0]
+    if explicit and code_bytes == 1 and exact >= 0:
+        return exact, exact
+    return 0.0, 2.0 * code_bytes
+
+
+def _nominal_text_box(
+    font: Any, cells: tuple[float, float], size: float, tz: float, rise: float, trm: tuple[float, ...],
+) -> _Box | None:
+    """The room a run needs when its ink cannot be measured.
+
+    Covers every possible glyph origin and advance, a quarter em beyond each end, and from a
+    quarter em below to one em above the baseline. It screens text; it proves no outline.
+    """
+    low, high = -0.25, 1.0
+    if isinstance(font, Dictionary) and font.get("/Subtype") == Name("/Type3"):
+        # Type 3 glyph space has no conventional em, so honor the declared height too.
+        matrix = _number_array(font.get("/FontMatrix"), 6)
+        bbox = _number_array(font.get("/FontBBox"), 4)
+        if matrix is not None and bbox is not None:
+            low = min(low, matrix[3] * bbox[1], matrix[3] * bbox[3])
+            high = max(high, matrix[3] * bbox[1], matrix[3] * bbox[3])
+    pad = 0.25 * abs(size * tz)
+    y0, y1 = sorted((low * size, high * size))
+    return _text_box(trm, (cells[0] - pad, cells[1] + pad), (rise + y0, rise + y1))
 
 
 def _outside(box: _Box, clip: _Box) -> bool:
@@ -822,8 +999,9 @@ def _parse_page_content(page: Any, page_index: int) -> _PagePlan:
     font_dict = resources.get("/Font") if isinstance(resources, Dictionary) else Dictionary()
     cmap_cache: dict[str, tuple[dict[int, str], int]] = {}
     simple_cache: dict[str, dict[int, str]] = {}
-    cid_cache: dict[int, tuple[dict[int, float], float]] = {}
-    crop_font_cache: dict[str, tuple[float, float, float, float] | None] = {}
+    cid_cache: dict[str, tuple[dict[int, float], float]] = {}
+    cid_widths_valid: dict[str, bool] = {}
+    crop_font_cache: dict[str, _CropFont | None] = {}
 
     def get_font(fname: str) -> tuple[Any, dict[int, str], int, dict[int, str]]:
         fobj = font_dict.get(fname) if isinstance(font_dict, Dictionary) else None
@@ -861,6 +1039,12 @@ def _parse_page_content(page: Any, page_index: int) -> _PagePlan:
     user_unit = _finite_number(page.obj.get("/UserUnit", 1))
     crop_geometry_known = user_unit is not None and user_unit >= 1
     position_known = True
+    # Weaker than crop_geometry_known: an unmatched Q or odd UserUnit proves no ink bounds,
+    # but every viewer still places the text where this model does.
+    placement_known = True
+    uncertain_sheet = False
+    # How far the real text position may be from the modelled one, along the baseline.
+    drift = (0.0, 0.0)
 
     in_text = False
     cur_bt_idx = -1
@@ -929,9 +1113,11 @@ def _parse_page_content(page: Any, page_index: int) -> _PagePlan:
             if len(operands) != count or any(
                 _finite_number(operands[i]) is None for i in range(first, stop)
             ):
-                crop_geometry_known = False
+                crop_geometry_known = placement_known = False
+        if op in _TEXT_POSITION_OPS:
+            drift = (0.0, 0.0)
         if op == "Tf" and (not operands or not isinstance(operands[0], Name)):
-            crop_geometry_known = False
+            crop_geometry_known = placement_known = False
         elif op == "gs":
             ext = resources.get("/ExtGState") if isinstance(resources, Dictionary) else None
             state = None
@@ -939,6 +1125,8 @@ def _parse_page_content(page: Any, page_index: int) -> _PagePlan:
                 state = ext.get(operands[0])
             if not isinstance(state, Dictionary) or "/Font" in state:
                 crop_geometry_known = False
+                # A missing state changes nothing; a font set here is not modelled.
+                placement_known = placement_known and not isinstance(state, Dictionary)
 
         if op == "q":
             gs_stack.append((ctm, current_font, font_size, tc, tw, tz, tl, rise, render_mode, clip))
@@ -1055,14 +1243,17 @@ def _parse_page_content(page: Any, page_index: int) -> _PagePlan:
             pieces: list[str] = []
             advance = 0.0
             min_origin, max_origin = math.inf, -math.inf
-            if op == "TJ" and operands and isinstance(operands[0], Array):
+            cell_min, cell_max = math.inf, -math.inf
+            shown: list[tuple[float, int, str]] = []
+            if op == "TJ" and len(operands) == 1 and isinstance(operands[0], Array):
                 items = operands[0]
-                position_known = position_known and len(operands) == 1
             elif op != "TJ" and operands and isinstance(operands[-1], pikepdf.String):
                 items = [operands[-1]]
             else:
-                position_known = False
-                items = []
+                # Some viewers still paint a bare string, so it cannot be skipped.
+                raise _malformed_text_refusal(page_num, op)
+            if current_font not in cid_widths_valid:
+                cid_widths_valid[current_font] = _cid_widths_valid(fobj)
             for item in items:
                 if isinstance(item, pikepdf.String):
                     txt, codes = _decode_pdf_string(bytes(item), fobj, cmap, code_len, simple_table)
@@ -1070,10 +1261,19 @@ def _parse_page_content(page: Any, page_index: int) -> _PagePlan:
                     for code, blen in codes:
                         min_origin = min(min_origin, advance)
                         max_origin = max(max_origin, advance)
-                        w0, explicit_width = _font_glyph_width_1000(fobj, code, cid_cache)
+                        w0, explicit_width = _font_glyph_width_1000(fobj, code, current_font, cid_cache)
                         position_known = position_known and simple_truetype and explicit_width and blen == 1 and w0 >= 0
                         tw_add = tw if (blen == 1 and code == 32) else 0.0
                         tx = ((w0 / 1000.0) * font_size + tc + tw_add) * tz
+                        shown.append((advance, code, cmap.get(code) or simple_table.get(code, "")))
+                        # Glyph cells exclude Tc and Tw, which may be negative and hide a glyph's width.
+                        scale = font_size * tz
+                        near, far = sorted(v * scale for v in _advance_range(
+                            fobj, blen, w0, explicit_width, cid_widths_valid[current_font]))
+                        cell_min = min(cell_min, advance + drift[0], advance + drift[0] + near)
+                        cell_max = max(cell_max, advance + drift[1], advance + drift[1] + far)
+                        modelled = (w0 / 1000.0) * scale
+                        drift = (drift[0] + near - modelled, drift[1] + far - modelled)
                         advance += tx
                         tm = _mat_mul((1.0, 0.0, 0.0, 1.0, tx, 0.0), tm)
                 elif (adj := _finite_number(item)) is not None:
@@ -1083,7 +1283,7 @@ def _parse_page_content(page: Any, page_index: int) -> _PagePlan:
                     advance += tx
                     tm = _mat_mul((1.0, 0.0, 0.0, 1.0, tx, 0.0), tm)
                 else:
-                    position_known = False
+                    raise _malformed_text_refusal(page_num, op)
 
             # The origin envelope includes each glyph after intervening TJ adjustments.
             # Crop proof is separate from layout and is restricted to ordinary fill text.
@@ -1105,28 +1305,41 @@ def _parse_page_content(page: Any, page_index: int) -> _PagePlan:
                     "be verified. Use fully visible, fill-only text or a verified tagged source "
                     "before exporting. No output was written.",
                 )
-            bounds = None
+            bounds = ink = None
             if (crop_geometry_known and position_known and font_size and tz
                     and min_origin <= max_origin):
                 if current_font not in crop_font_cache:
-                    crop_font_cache[current_font] = _crop_font_bounds(fobj)
-                bbox = crop_font_cache[current_font]
-                if bbox is not None:
+                    crop_font_cache[current_font] = _crop_font(fobj)
+                crop_font = crop_font_cache[current_font]
+                if crop_font is not None:
+                    bbox = crop_font.bounds
                     gx0, gx1 = sorted((bbox[0] * font_size * tz, bbox[2] * font_size * tz))
                     gy0, gy1 = sorted((bbox[1] * font_size, bbox[3] * font_size))
                     bounds = _text_box(trm_start, (min_origin + gx0, max_origin + gx1),
                                        (rise + gy0, rise + gy1))
+                    if bounds is not None:
+                        # The whole-font box still governs what may be called hidden. The
+                        # shown glyphs' own outlines, when proven, decide what is fully visible.
+                        ink = _shown_ink_box(crop_font, shown, font_size, tz, rise, trm_start) or bounds
             effective = clip if clip is not None else geom.crop
             if not all(math.isfinite(v) and abs(v) <= 1_000_000 for v in effective):
                 raise _clip_refusal(page_num)
-            if bounds and _outside(bounds, effective):
+            if bounds and _outside(bounds, effective) and _outside(ink, effective):
                 cropped_ops[inst_idx] = cur_bt_idx
                 continue
-            if clip is not None and (bounds is None or not _inside(bounds, clip)):
+            if clip is not None and (bounds is None or not _inside(ink, clip)):
                 raise _clip_refusal(page_num)
-            if (bounds is None and cropped_page) or (bounds and not _inside(bounds, geom.crop)):
+            if (bounds is None and cropped_page) or (bounds and not _inside(ink, geom.crop)):
                 # Preserve the more specific mixed-direction diagnosis when applicable.
                 uncertain_crop = True
+            elif bounds is None and shown:
+                # An uncropped sheet still has edges. Without ink bounds, accept only a run
+                # whose whole possible extent is clear of them, and never call it an artifact.
+                extent = None
+                if placement_known and font_size and tz:
+                    extent = _nominal_text_box(fobj, (cell_min, cell_max), font_size, tz, rise, trm_start)
+                if extent is None or not _inside(extent, geom.crop):
+                    uncertain_sheet = True
             trm_end = _mat_mul(tm, ctm)
             end_nx, end_ny = user_to_visual(geom, trm_end[4], trm_end[5])
             vx_pt = start_nx * dw
@@ -1174,6 +1387,8 @@ def _parse_page_content(page: Any, page_index: int) -> _PagePlan:
         axes = next(iter(visible_axes))
     if uncertain_crop:
         raise _clip_refusal(page_num)
+    if uncertain_sheet:
+        raise _sheet_refusal(page_num)
     if axes != _UPRIGHT_AXES:
         for o in all_text_ops:
             sx, sy = _to_readable(axes, dw, dh, *o.disp_start)
