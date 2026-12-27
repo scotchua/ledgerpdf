@@ -307,6 +307,9 @@ function setup({
   pdf = FIXTURE,
   pages = PAGE_SPECS.length,
   raster = [],
+  hybrid = [],
+  unknown = [],
+  rawReport = null,
   hiddenDevTest = false,
   hooks = {},
   removeFolder
@@ -344,16 +347,18 @@ function setup({
         const bytes = readFileSync(cmd.path)
         const digest = sha256(bytes)
         if (hooks.mutateDuringVerify) hooks.mutateDuringVerify(cmd.path)
-        return {
-          ok: true,
-          result: {
-            spool_sha256: hooks.wrongDigest ? '1'.repeat(64) : digest,
-            pageCount: hooks.wrongPageCount ?? pages,
-            vectorPages: Array.from({ length: pages }, (_, i) => i + 1).filter((p) => !raster.includes(p)),
-            rasterWrappedPages: raster,
-            isVectorPreserved: raster.length === 0
-          }
+        const notVector = [...raster, ...hybrid, ...unknown]
+        const report = {
+          spool_sha256: hooks.wrongDigest ? '1'.repeat(64) : digest,
+          pageCount: hooks.wrongPageCount ?? pages,
+          vectorPages: Array.from({ length: pages }, (_, i) => i + 1).filter((p) => !notVector.includes(p)),
+          rasterWrappedPages: raster,
+          hybridPages: hybrid,
+          unknownPages: unknown,
+          isVectorPreserved: notVector.length === 0
         }
+        // rawReport replaces the classification fields, for reports an older or faulty engine could send.
+        return { ok: true, result: rawReport ? { ...report, ...rawReport(report) } : report }
       }
       throw new Error(`Unexpected engine command in a vector print: ${cmd.cmd}`)
     }
@@ -648,6 +653,93 @@ async function main() {
       check('raster image fixture is not mistaken for vector')
       const rasterPdf = buildPdf([{ media: [0, 0, 612, 792], rotate: 0, image: true, content: 'q 612 0 0 792 0 0 cm /Im1 Do Q' }])
       assert.equal(parseGeometry(rasterPdf).images, 1)
+    }
+
+    // 7b. An empty scanned-page list is not proof of vector. A blank, hybrid or unconfirmed page sits in
+    //     no scanned list, so the system print must not claim vector for it. The print is still allowed
+    //     and the exact verified bytes still reach the (fake) dialog; only the claim changes.
+    {
+      const unverified = [
+        {
+          name: 'blank page',
+          options: { unknown: [2] },
+          reason: [/Page\(s\) 2 could not be confirmed as vector or image content/, /source is not verified as fully vector/]
+        },
+        {
+          name: 'hybrid page',
+          options: { hybrid: [1] },
+          reason: [/Page\(s\) 1 combine vector content with images/, /source is not fully vector/]
+        },
+        {
+          name: 'scanned, hybrid and unknown pages together',
+          options: { raster: [1], hybrid: [2], unknown: [3] },
+          reason: [
+            /Page\(s\) 1 are scanned images/,
+            /Page\(s\) 2 combine vector content with images/,
+            /Page\(s\) 3 could not be confirmed/,
+            /source is not fully vector/
+          ]
+        },
+        {
+          name: 'empty scanned list with a page in no list',
+          options: { rawReport: () => ({ vectorPages: [1, 3], rasterWrappedPages: [], isVectorPreserved: true }) },
+          reason: [/did not confirm vector content on every page/, /not verified as fully vector/]
+        },
+        {
+          name: 'flag true but an unknown page is listed',
+          options: { unknown: [2], rawReport: () => ({ isVectorPreserved: true }) },
+          reason: [/Page\(s\) 2 could not be confirmed/]
+        },
+        {
+          name: 'report without page lists',
+          options: { rawReport: () => ({ vectorPages: undefined, isVectorPreserved: true }) },
+          reason: [/did not confirm vector content on every page/, /not verified as fully vector/]
+        },
+        {
+          name: 'repeated page number',
+          options: { rawReport: () => ({ vectorPages: [1, 1, 3], isVectorPreserved: true }) },
+          reason: [/did not confirm vector content on every page/]
+        }
+      ]
+      for (const u of unverified) {
+        check(`unverified page is not labelled vector: ${u.name}`)
+        const adapter = makeAdapter()
+        const h = setup({ adapter, ...u.options })
+        const ev = makeFakeEvent(7)
+        const prepared = await h.prepare(ev)
+        const folder = path.dirname(h.exportedPaths[0])
+        const result = await h.execute(ev, { spoolId: prepared.spoolId, action: 'system_print' })
+        assert.equal(result.outcome, 'printed', u.name)
+        assert.equal(result.printed, true, u.name)
+        assert.equal(result.vectorMode, false, `${u.name}: no vector claim for an unconfirmed page`)
+        for (const pattern of u.reason) assert.match(result.reason, pattern, u.name)
+        assert.equal(adapter.calls.length, 1, u.name)
+        assert.ok(adapter.calls[0].bytes.equals(FIXTURE), `${u.name}: the dialog still gets the exact verified bytes`)
+        assert.equal(result.cleanedUp, true, u.name)
+        assert.equal(existsSync(folder), false, `${u.name}: folder removed`)
+        assert.equal(h.mod.pendingPrintSpoolCount(), 0, u.name)
+      }
+
+      // A report that confirms every page as vector keeps the vector claim and adds no note.
+      check('every page confirmed as vector keeps the claim')
+      const confirmedAdapter = makeAdapter()
+      const hc = setup({ adapter: confirmedAdapter })
+      const evC = makeFakeEvent(7)
+      const preparedC = await hc.prepare(evC)
+      const resultC = await hc.execute(evC, { spoolId: preparedC.spoolId, action: 'system_viewer' })
+      assert.equal(resultC.vectorMode, true)
+      assert.doesNotMatch(resultC.reason, /not verified|not fully vector|did not confirm/)
+
+      // Cancelling inside the dialog never claims vector, whatever the report said.
+      check('cancelled print with an unconfirmed page claims nothing')
+      const cancelAdapter = makeAdapter({ behavior: async () => ({ status: 'cancelled' }) })
+      const hx = setup({ adapter: cancelAdapter, unknown: [2] })
+      const evX = makeFakeEvent(7)
+      const preparedX = await hx.prepare(evX)
+      const resultX = await hx.execute(evX, { spoolId: preparedX.spoolId, action: 'system_print' })
+      assert.equal(resultX.outcome, 'cancelled')
+      assert.equal(resultX.vectorMode, false)
+      assert.equal(resultX.printed, false)
     }
 
     // 8. Trust, source restriction, sender binding, one-use, cleanup after the consumer finishes.

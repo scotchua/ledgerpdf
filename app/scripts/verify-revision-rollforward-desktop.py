@@ -18,7 +18,7 @@ import sys
 
 APP_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = APP_DIR.parent
-ENGINE_PY = REPO_ROOT / "engine" / ".venv" / "bin" / "python"
+ENGINE_PY = REPO_ROOT / "engine" / ".venv" / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
 sys.path.insert(0, str(APP_DIR / "scripts" / "lib"))
 
 from hidden_cdp import hidden_electron, hidden_test_directory  # noqa: E402

@@ -3959,17 +3959,21 @@ export default function App(): React.JSX.Element {
       if (action === 'cancel') {
         setPrintPreflight(null)
         setPrintPreflightResult(null)
-        setStatus('Print cancelled before opening the print dialog or writing a virtual vector spool file.')
+        setStatus('Print cancelled before opening the print dialog or saving a PDF copy.')
         return
       }
       setPrintPreflightResult(res)
       if (res.outcome === 'virtual_captured' && res.virtualCapture) {
+        // The DPI is only what was requested, never a measured resolution. Report only what the check observed:
+        // some vector text or paths on each page, which does not rule out images.
         setStatus(
-          `Saved ${res.virtualCapture.dpi} DPI virtual vector PDF spool (${res.virtualCapture.mode}) to ${res.virtualCapture.spoolPath}. No physical print job was submitted.`
+          res.vectorMode
+            ? `Saved a PDF copy (${res.virtualCapture.dpi} DPI requested, not measured) to ${res.virtualCapture.spoolPath}. The check detected vector text or paths on each page and no image-only page; images may still be present. No physical print job was submitted.`
+            : `${res.reason ?? `Saved a PDF copy without confirmed vector text or paths on every page (${res.virtualCapture.dpi} DPI requested, not measured).`} Saved to ${res.virtualCapture.spoolPath}.`
         )
       } else if (res.outcome === 'printed') {
         setStatus(
-          `Print dialog submitted ${res.pages} page(s) from the verified ${res.vectorMode ? 'vector ' : ''}PDF to the system print queue (not proof of physical paper output).`
+          `Print dialog submitted ${res.pages} page(s) from the verified PDF${res.vectorMode ? ' (no image-only pages found; images may still be present)' : ''} to the system print queue (not proof of physical paper output).`
         )
       } else if (res.outcome === 'cancelled') {
         setStatus(res.reason ?? 'Print cancelled; no print job was submitted.')
