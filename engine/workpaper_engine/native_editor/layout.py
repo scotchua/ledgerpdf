@@ -54,6 +54,7 @@ class InlineStyleSpan:
     color_rgb: tuple[float, float, float]
     alpha: float
     color_ops: tuple[tuple[str, tuple[Any, ...]], ...] = ()
+    require_substitution: bool = False
 
 
 def _make_line(page_index: int, idx: int, group: list[TextRun]) -> TextLine:
