@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import {
   appendFileSync,
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -15,9 +16,12 @@ import {
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import Module, { createRequire } from 'node:module'
+import { promisify } from 'node:util'
 
 const require = createRequire(import.meta.url)
 const esbuild = require('esbuild')
+// The same mutable module object the bundled code calls through, so linkSync can be intercepted.
+const fsModule = require('node:fs')
 
 // Bundle app/src/main/print.ts in memory with a strict mock Electron module so
 // we verify DP-02 IPC semantics (cancel, error, virtual capture, headless
@@ -35,6 +39,9 @@ const esbuild = require('esbuild')
 // digest check (a changed prepared PDF is refused before anything is written).
 // The platform is pinned to linux so the
 // system PDF filter (cupsfilter) never runs and the output bytes are exact.
+// The publication cases also run the macOS filter path, with a stand-in for the
+// filter program that returns different synthetic bytes, and they change files
+// immediately around the real filesystem hard link.
 // No window, dialog, printer, shell or network is touched.
 const root = path.resolve(import.meta.dirname, '..')
 const printTsPath = path.join(root, 'src', 'main', 'print.ts')
@@ -84,9 +91,24 @@ const fakeElectron = {
   }
 }
 
+// Stand-in for the macOS PDF filter. No program is ever started from print.ts here.
+let filterOutput = null
+const filterCalls = []
+const fakeExecFile = () => {
+  throw new Error('Only the promisified execFile is expected.')
+}
+fakeExecFile[promisify.custom] = async (file, args) => {
+  filterCalls.push({ file, input: readFileSync(args.at(-1)) })
+  if (!filterOutput) throw new Error('Simulated filter failure.')
+  return { stdout: filterOutput, stderr: Buffer.alloc(0) }
+}
+
 const origLoad = Module._load
 Module._load = function patched(request, parent, isMain) {
   if (request === 'electron') return fakeElectron
+  if (request === 'node:child_process' && parent?.filename === printTsPath) {
+    return { ...origLoad.call(this, request, parent, isMain), execFile: fakeExecFile }
+  }
   return origLoad.call(this, request, parent, isMain)
 }
 
@@ -351,6 +373,7 @@ async function main() {
     assert.equal(r.spoolVerification, undefined, `${label}: no verification claim`)
     assert.equal(r.cleanedUp, true, label)
     assert.match(r.reason, /nothing was saved/i, label)
+    assert.ok(!r.reason.includes(workDir) && !r.reason.includes(STAGE_MARKER), `${label}: no file path in the refusal`)
     assert.equal(printMod.pendingPrintSpoolCount(), 0, label)
   }
   const assertSaved = (r, out, label) => {
@@ -955,6 +978,386 @@ async function main() {
     assert.deepEqual(listing(dir), ['owned.pdf', 'picked.pdf'])
     assert.equal(printMod.pendingPrintSpoolCount(), 0)
     checks += 1
+  }
+
+  // 13b. The real hard link boundary. Files are changed immediately before or after the actual linkSync, for
+  //      the unchanged copy and for macOS filter output that differs from the source. Success is reported only
+  //      when the destination holds the verified bytes; otherwise the result says what is and is not known.
+  {
+    const FILTERED = Buffer.from('%PDF-1.4\n% synthetic filter output, not the source bytes\n%%EOF\n')
+    const runsAsRoot = process.getuid?.() === 0
+    // Asked of the real host, not the simulated print platform. Root has mode bits but is not bound by them.
+    const unixHost = typeof process.geteuid === 'function'
+    const windowsHost = platformDescriptor.value === 'win32'
+    const enforcesModes = unixHost && process.geteuid() !== 0
+    const isDenied = (err) => ['EACCES', 'EPERM'].includes(err?.code)
+    const forceWrite = (file, bytes) => {
+      chmodSync(file, 0o600)
+      writeFileSync(file, bytes)
+    }
+    const modes = [
+      { name: 'passthrough', platform: 'linux', filter: null, expected: EXPORT_BYTES, mode: 'vector_pdf_passthrough' },
+      { name: 'filtered', platform: 'darwin', filter: FILTERED, expected: FILTERED, mode: 'cupsfilter_pdf' }
+    ]
+    for (const m of modes) {
+      // Same length as the verified bytes, so only a content check can tell them apart.
+      const different = Buffer.from(m.expected)
+      different[different.length - 3] ^= 0x01
+      assert.ok(!different.equals(m.expected) && different.length === m.expected.length)
+
+      /** Runs one capture with `atLink(from, to, link)` in place of the hard link call. */
+      const boundary = async (name, atLink, { reachesLink = true } = {}) => {
+        const label = `${m.name} ${name}`
+        const dir = newCase(`link-${m.name}-${name}`)
+        const input = path.join(dir, 'input.pdf')
+        writeFileSync(input, SENTINEL)
+        const beforeInput = snapshotFile(input)
+        const out = path.join(dir, 'out.pdf')
+        const realLink = fsModule.linkSync
+        const links = []
+        filterCalls.length = 0
+        filterOutput = m.filter
+        fsModule.linkSync = (from, to) => {
+          links.push({ from, to })
+          return atLink({ from, to, input, link: () => realLink(from, to) })
+        }
+        Object.defineProperty(process, 'platform', { value: m.platform, configurable: true })
+        let result
+        try {
+          result = (await capture2({ out })).result
+        } finally {
+          Object.defineProperty(process, 'platform', { value: 'linux', configurable: true })
+          fsModule.linkSync = realLink
+          filterOutput = null
+        }
+        assert.equal(verifiedPaths.length, 1, `${label}: verified once, never retried`)
+        if (reachesLink) {
+          assert.equal(links.length, 1, `${label}: the link boundary was reached exactly once`)
+          assert.equal(links[0].to, out, label)
+          assert.notEqual(
+            path.dirname(links[0].from),
+            path.dirname(verifiedPaths[0]),
+            `${label}: published from its own private folder, not the file the engine read`
+          )
+        } else assert.equal(links.length, 0, `${label}: refused before any link was attempted`)
+        assert.equal(filterCalls.length, m.filter ? 1 : 0, label)
+        if (m.filter) assert.ok(filterCalls[0].input.equals(EXPORT_BYTES), `${label}: the filter read the preflight bytes`)
+        assertUnchanged(input, beforeInput, `${label}: unrelated PDF`)
+        assert.deepEqual(
+          listing(dir).filter((n) => n !== 'out.pdf'),
+          ['input.pdf'],
+          `${label}: every staging folder removed`
+        )
+        assert.equal(result.cleanedUp, true, label)
+        assert.equal(printMod.pendingPrintSpoolCount(), 0, label)
+        checks += 1
+        return { result, out, input, label }
+      }
+      const assertPublished = ({ result, out, label }) => {
+        assert.equal(result.outcome, 'virtual_captured', `${label}: ${result.reason}`)
+        assert.ok(readFileSync(out).equals(m.expected), `${label}: the destination holds the verified bytes`)
+        assert.equal(result.spoolVerification.spool_sha256, sha256(readFileSync(out)), `${label}: reported digest`)
+        assert.equal(result.virtualCapture.bytes, m.expected.length, label)
+        assert.equal(result.virtualCapture.mode, m.mode, label)
+        assert.equal(result.virtualCapture.spoolPath, out, label)
+      }
+      // Something may be at the destination: a failure with no saved-file claim and no false "nothing was saved".
+      const assertUncertain = ({ result, label }) => {
+        assert.equal(result.outcome, 'failed', label)
+        assert.equal(result.printed, false, label)
+        assert.equal(result.vectorMode, false, label)
+        assert.equal(result.virtualCapture, undefined, `${label}: no saved-file claim`)
+        assert.equal(result.spoolVerification, undefined, `${label}: no verification claim`)
+        assert.match(result.reason, /could not be confirmed.*may now be at the chosen destination/, label)
+        assert.doesNotMatch(result.reason, /nothing (was|is) saved/i, `${label}: no false assurance`)
+      }
+
+      // Undisturbed: saved, with the permissions of any newly written file.
+      {
+        const r = await boundary('undisturbed', ({ from, link }) => {
+          if (unixHost) {
+            assert.equal(lstatSync(from).mode & 0o222, 0, 'the file is non-writable while it is linked')
+            assert.equal(lstatSync(path.dirname(from)).mode & 0o222, 0, 'its folder is non-writable while it is linked')
+          }
+          link()
+        })
+        assertPublished(r)
+        const control = path.join(path.dirname(r.out), 'control.pdf')
+        writeFileSync(control, SENTINEL)
+        assert.equal(lstatSync(r.out).mode & 0o777, lstatSync(control).mode & 0o777, `${r.label}: normal permissions`)
+      }
+
+      // The reported defect: the verified staged PDF is overwritten immediately before the link.
+      assertPublished(
+        await boundary('staged-overwritten', ({ link }) => {
+          writeFileSync(verifiedPaths[0], different)
+          link()
+        })
+      )
+
+      // An ordinary write to the file being linked is stopped before anything is published.
+      {
+        const r = await boundary('link-source-overwritten', ({ from, link }) => {
+          writeFileSync(from, different)
+          link()
+        })
+        if (runsAsRoot) assertUncertain(r) // root ignores the read-only mode
+        else {
+          assertRefused(r.result, r.label)
+          assert.equal(lstatOrNull(r.out), null, `${r.label}: different bytes never reach the destination`)
+        }
+      }
+
+      // Ordinary substitutions, with no permission change first. Each one is really attempted against the file
+      // about to be linked, and the link then goes ahead. Where the host enforces Unix permissions every attempt
+      // must be denied and the verified bytes published. Elsewhere (Windows, root) an attempt may succeed, and
+      // then the result must be the uncertainty warning.
+      const outside = newCase(`outside-${m.name}`)
+      const ordinary = [
+        { name: 'write-in-place', attempt: ({ from }) => writeFileSync(from, different) },
+        {
+          name: 'rename-from-outside',
+          decoy: different,
+          attempt: ({ from, decoy }) => fsModule.renameSync(decoy, from)
+        },
+        {
+          name: 'rename-same-bytes-from-outside',
+          decoy: m.expected,
+          attempt: ({ from, decoy }) => fsModule.renameSync(decoy, from)
+        },
+        {
+          name: 'rename-from-inside',
+          attempt: ({ from }) => {
+            writeFileSync(`${from}.new`, different)
+            fsModule.renameSync(`${from}.new`, from)
+          }
+        },
+        {
+          name: 'remove-then-symlink',
+          requiresSymlink: true,
+          attempt: ({ from, input }) => {
+            fsModule.unlinkSync(from)
+            symlinkSync(input, from)
+          }
+        },
+        {
+          name: 'rename-symlink-from-outside',
+          requiresSymlink: true,
+          attempt: ({ from, input }) => {
+            const link = path.join(outside, 'link-to-input.pdf')
+            symlinkSync(input, link)
+            fsModule.renameSync(link, from)
+          }
+        }
+      ]
+      for (const o of ordinary) {
+        if (o.requiresSymlink && !fileSymlinks) continue
+        const decoy = path.join(outside, `${o.name}.pdf`)
+        if (o.decoy) writeFileSync(decoy, o.decoy)
+        const beforeDecoy = o.decoy ? snapshotFile(decoy) : null
+        let attempted = false
+        let denial = null
+        const r = await boundary(o.name, ({ from, input, link }) => {
+          attempted = true
+          try {
+            o.attempt({ from, input, decoy })
+          } catch (err) {
+            denial = err
+          }
+          link()
+        })
+        assert.ok(attempted, `${r.label}: the substitution was attempted`)
+        if (enforcesModes) assert.ok(isDenied(denial), `${r.label}: the substitution must be denied (${denial?.code ?? 'it succeeded'})`)
+        if (denial === null) assertUncertain(r)
+        else {
+          assertPublished(r)
+          assert.ok(!lstatSync(r.out).isSymbolicLink(), `${r.label}: a regular file was published`)
+          if (beforeDecoy) assertUnchanged(decoy, beforeDecoy, `${r.label}: the unrelated file stays where it was`)
+        }
+      }
+
+      // The same denial surfacing as the failure of the save itself: refused, with no path in the message.
+      if (enforcesModes) {
+        const decoy = path.join(outside, 'denied-swap.pdf')
+        writeFileSync(decoy, different)
+        const r = await boundary('denied-swap-reported', ({ from, link }) => {
+          fsModule.renameSync(decoy, from)
+          link()
+        })
+        assertRefused(r.result, r.label)
+        assert.equal(lstatOrNull(r.out), null, `${r.label}: nothing reached the destination`)
+        assert.ok(readFileSync(decoy).equals(different), `${r.label}: the unrelated file is intact`)
+      }
+
+      // Forced overrides: the permissions are changed back first. That cannot be prevented here, so the result
+      // must be the uncertainty warning, never a success, and whatever arrived is left in place.
+      {
+        const r = await boundary('link-source-forced', ({ from, link }) => {
+          forceWrite(from, different)
+          link()
+        })
+        assertUncertain(r)
+        assert.ok(readFileSync(r.out).equals(different), `${r.label}: the change really crossed the link`)
+      }
+      for (const swapped of [
+        { name: 'forced-swap-different', bytes: different },
+        { name: 'forced-swap-same-bytes', bytes: m.expected }
+      ]) {
+        let blockedByWindows = false
+        let linked = false
+        const r = await boundary(swapped.name, ({ from, link }) => {
+          chmodSync(path.dirname(from), 0o700)
+          // Made beside the original first, so the replacement cannot reuse its inode.
+          writeFileSync(`${from}.new`, swapped.bytes)
+          try {
+            fsModule.renameSync(`${from}.new`, from)
+          } catch (err) {
+            // Real Windows can refuse to rename onto the open, read-only file. Still thrown, so no link runs.
+            blockedByWindows = windowsHost && err.code === 'EPERM' && err.syscall === 'rename'
+            throw err
+          }
+          linked = true
+          link()
+        })
+        if (blockedByWindows) {
+          assert.equal(linked, false, `${r.label}: the link never ran`)
+          assertRefused(r.result, r.label)
+          assert.equal(lstatOrNull(r.out), null, `${r.label}: nothing reached the destination`)
+          continue
+        }
+        assertUncertain(r)
+        assert.ok(readFileSync(r.out).equals(swapped.bytes), `${r.label}: the arrived file is not removed or written`)
+      }
+      if (fileSymlinks) {
+        // Whether link() follows it or not, the unrelated PDF is never written (checked in boundary).
+        assertUncertain(
+          await boundary('forced-swap-symlink', ({ from, input, link }) => {
+            chmodSync(path.dirname(from), 0o700)
+            rmSync(from, { force: true })
+            symlinkSync(input, from)
+            link()
+          })
+        )
+      }
+
+      // Protection that cannot be set, or is not real, refuses the save before the link is ever attempted.
+      if (unixHost) {
+        const realFchmod = fsModule.fchmodSync
+        const realOpen = fsModule.openSync
+        const isFolder = (fd) => fsModule.fstatSync(fd).isDirectory()
+        /** Interferes only with calls that make the file or the folder non-writable. */
+        const brokenFchmod = (folder, instead) => (fd, mode) =>
+          (mode & 0o222) === 0 && isFolder(fd) === folder ? instead() : realFchmod(fd, mode)
+        const failure = () => {
+          throw Object.assign(new Error(`EPERM: simulated, fchmod '${workDir}'`), { code: 'EPERM' })
+        }
+        /** Stands in for a filesystem that reports the modes but does not enforce them. */
+        const permissiveOpen = (creating) => (file, flags, mode) => {
+          try {
+            return realOpen(file, flags, mode)
+          } catch (err) {
+            if (!isDenied(err) || Boolean(flags & fsModule.constants.O_CREAT) !== creating) throw err
+            return realOpen('/dev/null', 'r')
+          }
+        }
+        const broken = [
+          { name: 'folder-mode-fails', fchmod: brokenFchmod(true, failure) },
+          { name: 'folder-mode-ignored', fchmod: brokenFchmod(true, () => undefined) },
+          { name: 'file-mode-fails', fchmod: brokenFchmod(false, failure) },
+          { name: 'file-mode-ignored', fchmod: brokenFchmod(false, () => undefined) }
+        ]
+        // Root is never denied, so there is no denial to disguise.
+        if (enforcesModes) {
+          broken.push(
+            { name: 'folder-still-writable', open: permissiveOpen(true) },
+            { name: 'file-still-writable', open: permissiveOpen(false) }
+          )
+        }
+        for (const b of broken) {
+          let r
+          fsModule.fchmodSync = b.fchmod ?? realFchmod
+          fsModule.openSync = b.open ?? realOpen
+          try {
+            r = await boundary(b.name, ({ link }) => link(), { reachesLink: false })
+          } finally {
+            fsModule.fchmodSync = realFchmod
+            fsModule.openSync = realOpen
+          }
+          assertRefused(r.result, r.label)
+          assert.match(r.result.reason, /could not be protected/, r.label)
+          assert.equal(lstatOrNull(r.out), null, `${r.label}: nothing reached the destination`)
+        }
+      }
+
+      // An entry that arrives at the last moment wins, and is not touched.
+      {
+        let before = null
+        const r = await boundary('late-file', ({ to, link }) => {
+          writeFileSync(to, SENTINEL)
+          before = snapshotFile(to)
+          link()
+        })
+        assertRefused(r.result, r.label)
+        assert.match(r.result.reason, /overwrite an existing file/i, r.label)
+        assertUnchanged(r.out, before, r.label)
+      }
+      if (fileSymlinks) {
+        const r = await boundary('late-symlink', ({ to, input, link }) => {
+          symlinkSync(input, to)
+          link()
+        })
+        assertRefused(r.result, r.label)
+        assert.match(r.result.reason, /overwrite an existing file/i, r.label)
+        assert.ok(lstatSync(r.out).isSymbolicLink(), `${r.label}: the link is still a link`)
+      }
+
+      // Changes right after the link: an unrelated replacement survives, changed contents are not a success.
+      {
+        let before = null
+        const r = await boundary('replaced-after-link', ({ to, link }) => {
+          link()
+          writeFileSync(`${to}.new`, SENTINEL)
+          // Windows will not rename onto the still read-only, open file, so its name is removed first.
+          if (windowsHost) fsModule.unlinkSync(to)
+          fsModule.renameSync(`${to}.new`, to)
+          before = snapshotFile(to)
+        })
+        assertUncertain(r)
+        assertUnchanged(r.out, before, `${r.label}: the replacement is not deleted or written`)
+      }
+      assertUncertain(
+        await boundary('changed-after-link', ({ to, link }) => {
+          link()
+          forceWrite(to, different)
+        })
+      )
+
+      // A link that reports an error: honest whether or not the file actually arrived.
+      const ioError = () => Object.assign(new Error('EIO: simulated i/o error, link'), { code: 'EIO' })
+      {
+        const r = await boundary('error-after-link', ({ link }) => {
+          link()
+          throw ioError()
+        })
+        assertUncertain(r)
+        assert.ok(readFileSync(r.out).equals(m.expected), `${r.label}: the file is there, so the result must not deny it`)
+      }
+      {
+        // A retried request can report a collision with the very file it just linked.
+        const r = await boundary('collision-with-own-file', ({ link }) => {
+          link()
+          link()
+        })
+        assertUncertain(r)
+      }
+      {
+        const r = await boundary('error-without-link', () => {
+          throw ioError()
+        })
+        assertRefused(r.result, r.label)
+        assert.equal(lstatOrNull(r.out), null, r.label)
+      }
+    }
   }
 
   // 14. No physical printing and no print window anywhere in the virtual capture paths.

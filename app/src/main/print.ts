@@ -1,5 +1,14 @@
 import { chmod, lstat, mkdtemp, open, readFile, realpath, rm, writeFile } from 'node:fs/promises'
-import { constants as fsConstants } from 'node:fs'
+import {
+  closeSync,
+  constants as fsConstants,
+  fchmodSync,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  writeFileSync
+} from 'node:fs'
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { promisify } from 'node:util'
@@ -17,7 +26,8 @@ import {
   cleanupEditCopyStage,
   createEditCopyStage,
   publishEditCopyStage,
-  sha256FileSync
+  sha256FileSync,
+  type EditCopyStage
 } from '../mcp/edit-copy-file'
 import type {
   PrintBinderResult,
@@ -510,13 +520,255 @@ async function isInsideFolder(file: string, folder: string): Promise<boolean> {
   }
 }
 
+const STAGED_COPY_CHANGED = 'The prepared PDF changed before publication. Try again.'
+
+/** Fixed text, never a path or file name. */
+const PUBLICATION_UNCERTAIN =
+  'The save could not be confirmed. A file may now be at the chosen destination, but it was not confirmed to hold the checked PDF, so do not use it. LedgerPDF did not remove anything there. Check that location, then save again under a new name.'
+
+/** Something may be at the destination, so the result must not say that nothing was saved. */
+class PublicationUncertainError extends Error {
+  constructor() {
+    super(PUBLICATION_UNCERTAIN)
+    this.name = 'PublicationUncertainError'
+  }
+}
+
+/** Reads a whole regular file through one handle, without following a link, with that handle's identity. */
+function readRegularFile(file: string): { bytes: Buffer; dev: bigint; ino: bigint } {
+  const fd = openSync(file, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0))
+  try {
+    const before = fstatSync(fd, { bigint: true })
+    if (!before.isFile() || before.size > BigInt(MAX_SOURCE_BYTES)) {
+      throw new Error('The PDF copy exceeds the supported size or is not a regular file.')
+    }
+    const bytes = readFileSync(fd)
+    const after = fstatSync(fd, { bigint: true })
+    if (BigInt(bytes.length) !== before.size || after.size !== before.size || after.mtimeNs !== before.mtimeNs) {
+      throw new Error('The PDF copy changed while it was read.')
+    }
+    return { bytes, dev: before.dev, ino: before.ino }
+  } finally {
+    closeSync(fd)
+  }
+}
+
+/** True only when the destination is the very file that was written here and holds exactly the checked bytes. */
+function publishedAsChecked(target: string, own: { dev: bigint; ino: bigint }, bytes: Buffer): boolean {
+  try {
+    const published = readRegularFile(target)
+    const entry = lstatSync(target, { bigint: true })
+    return (
+      published.dev === own.dev &&
+      published.ino === own.ino &&
+      entry.isFile() &&
+      entry.ino === own.ino &&
+      published.bytes.equals(bytes)
+    )
+  } catch {
+    return false
+  }
+}
+
+/**
+ * After a link attempt that reported an error: false only when the file written
+ * here is confirmed not to be at the destination. A name collision is somebody
+ * else's entry unless it is this very file (a link can succeed and still report
+ * an error). Anything that cannot be read counts as possibly published.
+ */
+function mayBePublished(target: string, own: { ino: bigint }, fd: number, collided: boolean): boolean {
+  try {
+    if (fstatSync(fd).nlink > 1) return true
+    return lstatSync(target, { bigint: true }).ino === own.ino || !collided
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== 'ENOENT'
+  }
+}
+
+/** Fixed text, never a path or file name. */
+const PROTECTION_UNAVAILABLE =
+  'The PDF copy could not be protected from changes while it was being saved, so nothing was saved. Choose another folder, then try again.'
+
+/**
+ * True when the host enforces Unix permission bits. Read from the host itself:
+ * Windows has no user ids, and its folder access is not described by mode bits.
+ */
+const hasUnixPermissions = (): boolean => typeof process.geteuid === 'function'
+
+/** Changes a mode through an open handle, best effort. */
+function trySetMode(fd: number, mode: number): void {
+  try {
+    fchmodSync(fd, mode)
+  } catch {
+    // Callers that depend on the new mode check it themselves.
+  }
+}
+
+/** Closes a handle once the outcome is decided; a failed close must not change that outcome. */
+function closeQuietly(fd: number): void {
+  try {
+    closeSync(fd)
+  } catch {
+    // Nothing further can be done with the handle.
+  }
+}
+
+/** True only when the open is really refused for lack of permission. Mode bits alone do not show that. */
+function openIsDenied(file: string, flags: number): boolean {
+  let fd: number
+  try {
+    fd = openSync(file, flags | (fsConstants.O_NOFOLLOW ?? 0), 0o600)
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code
+    return code === 'EACCES' || code === 'EPERM'
+  }
+  closeQuietly(fd)
+  return false
+}
+
+/** Opens the private folder itself, refusing a link or any folder other than the one that was made. */
+function openStageFolder(stage: EditCopyStage): number {
+  let fd: number
+  try {
+    fd = openSync(stage.directory, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW)
+  } catch {
+    throw new Error(PROTECTION_UNAVAILABLE)
+  }
+  try {
+    const info = fstatSync(fd)
+    if (info.isDirectory() && info.dev === stage.directoryIdentity.dev && info.ino === stage.directoryIdentity.ino) {
+      return fd
+    }
+  } catch {
+    // Refused below.
+  }
+  closeQuietly(fd)
+  throw new Error(PROTECTION_UNAVAILABLE)
+}
+
+/**
+ * Makes the private file and then its folder non-writable, through their open
+ * handles only, and proves both took effect: the modes are read back, and
+ * opening the file for writing and adding a file to the folder must both be
+ * refused. Any doubt is a refusal. A probe file that could be created stays in
+ * the private folder and is removed with it.
+ *
+ * Root is not bound by permission bits, so the two attempts prove nothing there
+ * and are skipped. The modes are still set and checked.
+ */
+function protectStage(stage: EditCopyStage, folderFd: number, fileFd: number): void {
+  let effective = false
+  try {
+    fchmodSync(fileFd, 0o400)
+    fchmodSync(folderFd, 0o500)
+    effective =
+      (fstatSync(fileFd).mode & 0o222) === 0 &&
+      (fstatSync(folderFd).mode & 0o222) === 0 &&
+      (process.geteuid?.() === 0 ||
+        (openIsDenied(stage.file, fsConstants.O_WRONLY) &&
+          openIsDenied(
+            path.join(stage.directory, 'write-check'),
+            fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL
+          )))
+  } catch {
+    effective = false
+  }
+  if (!effective) throw new Error(PROTECTION_UNAVAILABLE)
+}
+
+/**
+ * Publish the checked buffer, not the file the engine read. The buffer is
+ * written to a new file in `stage`, a private folder nothing else was told
+ * about, and that file is linked into an absent destination name. Runs in one
+ * turn with no await.
+ *
+ * On macOS and other Unix hosts both the file and its folder are non-writable
+ * from before the final hash check until after the link. An ordinary write to
+ * the file, or a rename, link or removal at its name, therefore fails instead
+ * of reaching the destination. If that protection cannot be set and shown to
+ * work, nothing is published. The folder is made writable again through the
+ * same handle, so cleanup can remove it.
+ *
+ * Limits. Permission bits do not bind root, or a process of the same user that
+ * first changes them back. They also do not stop the private folder itself from
+ * being renamed within the destination folder, which has to stay writable. On
+ * Windows only the file is marked read-only, best effort, and a swap in that
+ * window is detected rather than prevented. The read-back below covers all of
+ * these.
+ *
+ * The hash check before the link is not trusted alone: the destination is then
+ * read back, and its identity and every byte must match. If they do not, the
+ * destination is left as it is (removing by name could delete an unrelated
+ * replacement) and `PublicationUncertainError` is thrown. Any other error means
+ * nothing was published. All writes go through the handle that created the
+ * file, never through a name that could have become a link.
+ */
+function publishCheckedBytes(stage: EditCopyStage, target: string, bytes: Buffer, sha256: string): void {
+  const folderFd = hasUnixPermissions() ? openStageFolder(stage) : null
+  try {
+    const fd = openSync(
+      stage.file,
+      fsConstants.O_RDWR | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0),
+      0o666
+    )
+    try {
+      writeFileSync(fd, bytes)
+      const own = fstatSync(fd, { bigint: true })
+      let linkAttempted = false
+      try {
+        if (folderFd === null) trySetMode(fd, 0o400)
+        else protectStage(stage, folderFd, fd)
+        publishEditCopyStage(stage, target, sha256, () => {
+          if (lstatSync(stage.file, { bigint: true }).ino !== own.ino) throw new Error(STAGED_COPY_CHANGED)
+          linkAttempted = true
+        })
+      } catch (err) {
+        const collided = /overwrite an existing/i.test((err as Error).message)
+        if (linkAttempted && mayBePublished(target, own, fd, collided)) throw new PublicationUncertainError()
+        if (collided) throw new Error(OVERWRITE_REFUSAL)
+        throw err
+      } finally {
+        trySetMode(fd, Number(own.mode) & 0o777)
+      }
+      if (!publishedAsChecked(target, own, bytes)) throw new PublicationUncertainError()
+    } finally {
+      closeQuietly(fd)
+    }
+  } finally {
+    if (folderFd !== null) {
+      // If this fails the folder cannot be removed, and cleanup reports that.
+      trySetMode(folderFd, 0o700)
+      closeQuietly(folderFd)
+    }
+  }
+}
+
+/** Why a save failed. Operating system errors quote full paths, so only their code is passed on. */
+function saveFailureText(err: unknown): string {
+  const code = (err as NodeJS.ErrnoException).code
+  if (typeof code !== 'string') return (err as Error).message.trim()
+  return `The PDF copy could not be written to the chosen destination${/^[A-Z0-9_]+$/.test(code) ? ` (${code})` : ''}.`
+}
+
+/** Removes one private staging folder. False when it is not confirmed gone. */
+function removeStage(stage: EditCopyStage): boolean {
+  try {
+    return cleanupEditCopyStage(stage)
+  } catch {
+    return false
+  }
+}
+
 /**
  * Generate in a private staging folder beside the destination, verify the
- * actual staged bytes, then publish to a NEW name only. Nothing reaches the
- * destination unless the digest and page count match the engine's report, and
- * an existing file or link (including one that appears during verification) is
- * never replaced. The staging folder is removed whatever happens. A refused
- * publish is final: the unchanged-copy fallback applies only to generation.
+ * actual staged bytes, then publish those same bytes to a NEW name only.
+ * Nothing reaches the destination unless the digest and page count match the
+ * engine's report, and an existing file or link (including one that appears
+ * during verification) is never replaced. The bytes are held in memory from
+ * before verification and published from a second private folder, so a later
+ * change to the staged file cannot reach the destination (see
+ * `publishCheckedBytes`). Both staging folders are removed whatever happens. A
+ * refused publish is final: the unchanged-copy fallback applies only to generation.
  *
  * Before any of that, the prepared PDF is read once and its digest must equal
  * the preflight source digest; generation then consumes those exact bytes from
@@ -529,7 +781,7 @@ async function captureAndPublish(
   entry: PendingSpool,
   target: string,
   dpi: number,
-  /** Set to the real result of removing the staging folder, on success and on every failure. */
+  /** Set to the real result of removing the staging folders, on success and on every failure. */
   state: { stageRemoved: boolean }
 ): Promise<{ captured: VirtualSpoolCaptureResult; assessed: StagedAssessment }> {
   // Early refusal for the common case; the exclusive link below is the real guard.
@@ -542,27 +794,32 @@ async function captureAndPublish(
   const stage = createEditCopyStage(target)
   state.stageRemoved = false
   const sourceState = { sourceStageRemoved: true }
+  let finalStage: EditCopyStage | null = null
   try {
     const generated = await captureVectorPrintSpool(source, stage.file, dpi, entry.pages, sourceState)
-    const stagedSha256 = sha256FileSync(stage.file)
+    // The one copy that is checked against the engine's report and later published.
+    const checkedBytes = readRegularFile(stage.file).bytes
+    const stagedSha256 = sha256Hex(checkedBytes)
     const check = await runEngine({ cmd: 'verify_vector_spool', path: stage.file })
     if (!check.ok) throw new Error(check.error ?? 'Vector spool verification failed.')
     const assessed = assessStagedVerification(check.result, stagedSha256, entry.pages)
-    // Re-hashes the staged bytes against the verified digest and links them into
-    // an absent final name in the same turn (EEXIST means something is there now).
-    try {
-      publishEditCopyStage(stage, target, stagedSha256, () => undefined)
-    } catch (err) {
-      if (/overwrite an existing/i.test((err as Error).message)) throw new Error(OVERWRITE_REFUSAL)
-      throw err
+    // A staged file that changed during verification is still refused outright.
+    if (sha256FileSync(stage.file) !== stagedSha256) throw new Error(STAGED_COPY_CHANGED)
+    finalStage = createEditCopyStage(target)
+    if (
+      finalStage.parent !== stage.parent ||
+      finalStage.parentIdentity.dev !== stage.parentIdentity.dev ||
+      finalStage.parentIdentity.ino !== stage.parentIdentity.ino
+    ) {
+      throw new Error('The destination folder changed while preparing this copy. Try again.')
     }
-    return { captured: { ...generated, spoolPath: target }, assessed }
+    publishCheckedBytes(finalStage, target, checkedBytes, stagedSha256)
+    return { captured: { ...generated, spoolPath: target, bytes: checkedBytes.length }, assessed }
   } finally {
-    try {
-      state.stageRemoved = cleanupEditCopyStage(stage) && sourceState.sourceStageRemoved
-    } catch {
-      state.stageRemoved = false
-    }
+    // Every removal is attempted, whatever the others report.
+    const finalRemoved = finalStage === null || removeStage(finalStage)
+    const draftRemoved = removeStage(stage)
+    state.stageRemoved = finalRemoved && draftRemoved && sourceState.sourceStageRemoved
   }
 }
 
@@ -576,8 +833,11 @@ async function captureAndPublish(
  *        - `virtual_capture` -> generates a PDF in a private staging folder (the DPI is
  *                               a request, not a measured resolution), verifies the staged
  *                               bytes (digest and page count against the engine report),
- *                               and only then links them into a NEW destination name. An
- *                               existing file or link is never replaced. Deletes the temp
+ *                               and only then links a private copy of those same bytes into a
+ *                               NEW destination name and reads it back before reporting
+ *                               success. An existing file or link is never replaced. If the
+ *                               saved file cannot be confirmed the outcome is `failed` and the
+ *                               reason says a file may be there. Deletes the temp
  *                               dir; `outcome: 'virtual_captured'`, with `vectorMode` true
  *                               only when the report lists every page once as having vector
  *                               text or paths and none as only an image (images may still be
@@ -816,15 +1076,17 @@ export function registerPrintIpc({
           reason: describeCapture(captured, assessed, entry.pages)
         }
       } catch (err) {
-        // Publication is the last step, so any error here means no output was saved.
-        const why = (err as Error).message.trim()
+        // Publication is the last step, so an error here means no output was saved,
+        // except when the publication itself could not be confirmed. That is said as it is.
+        const why = saveFailureText(err)
+        const settled = err instanceof PublicationUncertainError || /nothing was saved/i.test(why)
         captureResult = {
           ...base,
           outcome: 'failed',
           viewerHandoff: false,
           vectorMode: false,
           cleanedUp: false,
-          reason: /nothing was saved/i.test(why) ? why : `${why}${/[.!?]$/.test(why) ? '' : '.'} Nothing was saved.`
+          reason: settled ? why : `${why}${/[.!?]$/.test(why) ? '' : '.'} Nothing was saved.`
         }
       }
       // cleanedUp reports the real removals (spool folder and staging folder), never an assumption.
