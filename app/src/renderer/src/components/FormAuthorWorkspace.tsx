@@ -90,6 +90,7 @@ export interface FormAuthorWorkspaceProps {
   adapter: FormAuthorAdapter
   binderPage?: BinderPageOriginal | null
   onClose: () => void
+  onUnsavedChange?: (unsaved: boolean) => void
 }
 
 type Axis = 'x' | 'y' | 'w' | 'h'
@@ -332,7 +333,7 @@ const STYLES = `
 }
 `
 
-export function FormAuthorWorkspace({ adapter, binderPage = null, onClose }: FormAuthorWorkspaceProps): React.JSX.Element {
+export function FormAuthorWorkspace({ adapter, binderPage = null, onClose, onUnsavedChange }: FormAuthorWorkspaceProps): React.JSX.Element {
   const adapterRef = useRef(adapter)
   adapterRef.current = adapter
   const initialBinderPageRef = useRef(binderPage)
@@ -495,7 +496,7 @@ export function FormAuthorWorkspace({ adapter, binderPage = null, onClose }: For
 
   const lost = saved || !drafts.length ? null
     : `${drafts.length} ${drafts.length === 1 ? 'field is' : 'fields are'} not saved in a PDF yet.`
-  const guard = useDiscardGuard(saving || previewing || draftTesting, !!lost)
+  const guard = useDiscardGuard(saving || previewing || draftTesting, !!lost, onUnsavedChange)
 
   const close = (): void => {
     if (saveInFlight.current) return

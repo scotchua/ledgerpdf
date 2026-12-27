@@ -71,7 +71,7 @@ import { imageRefuseScaleField, imageResizeApplySchema, imageResizeForbiddenSche
 import { formApplySchema, formBatchApplySchema, formBatchChangesSchema,
   formBatchMatchesRequest, formBatchPreviewSchema, formCalcMatchesRequest, formFieldIdSchema,
   formFieldsSchema, formFillMatchesMeta, formOverridesSchema, formPageFieldKey,
-  formPageNumberSchema, formPreviewSchema, formResetOverridesSchema, formShaSchema,
+  formPageNumberSchema, formPreserveInputPrecisionSchema, formPreviewSchema, formResetOverridesSchema, formShaSchema,
   formValueSchema, parseFormCalcManifest, parseFormCalcReply, publicFormApply,
   publicFormBatchApply, publicFormBatchPreview, publicFormCalcPreview, publicFormFields,
   publicFormPreview, safeFormError, type FormCalcGuard } from './form-copy'
@@ -188,6 +188,7 @@ import {
   tapeTotal,
   tapeRunningCents,
   tapeSize,
+  tapeFitError,
   tapeSourceIdentity,
   tapeSourceAvailable,
   toTapeEntry,
@@ -3086,11 +3087,12 @@ registerTool(
       sourceSha256: formShaSchema,
       changes: formBatchChangesSchema.optional(),
       overrides: formOverridesSchema,
+      preserve_input_precision: formPreserveInputPrecisionSchema,
       resetOverrides: formResetOverridesSchema
     },
     annotations: { readOnlyHint: true, openWorldHint: false }
   },
-  async ({ path: requested, sourceSha256, changes, overrides, resetOverrides }) => {
+  async ({ path: requested, sourceSha256, changes, preserve_input_precision, overrides, resetOverrides }) => {
     try {
       const source = resolveEditCopyPdf(requested, 'previewing PDF form calculations')
       const info = statSync(source)
@@ -3115,6 +3117,7 @@ registerTool(
         changes: changeList.map(({ pageNumber, fieldId, value }) => ({
           page_index: pageNumber - 1, field_id: fieldId, value
         })),
+        preserve_input_precision,
         ...(overrides ? { overrides } : {}),
         ...(resetOverrides ? { reset_overrides: resetOverrides } : {})
       })
@@ -3144,10 +3147,11 @@ registerTool(
       sourceSha256: formShaSchema,
       changes: formBatchChangesSchema,
       overrides: formOverridesSchema,
+      preserve_input_precision: formPreserveInputPrecisionSchema,
       resetOverrides: formResetOverridesSchema
     }
   },
-  async ({ path: requested, sourceSha256, changes, overrides, resetOverrides }) => {
+  async ({ path: requested, sourceSha256, changes, preserve_input_precision, overrides, resetOverrides }) => {
     try {
       if ((changes.length === 0 && (!overrides || Object.keys(overrides).length === 0) && (!resetOverrides || resetOverrides.length === 0)) ||
           (overrides && resetOverrides && resetOverrides.some(n => Object.prototype.hasOwnProperty.call(overrides, n)))) {
@@ -3169,13 +3173,14 @@ registerTool(
         source_sha256: expected, changes: changes.map(({ pageNumber, fieldId, value }) => ({
           page_index: pageNumber - 1, field_id: fieldId, value
         })), include_images: false,
+        preserve_input_precision,
         ...(overrides ? { overrides } : {}),
         ...(resetOverrides ? { reset_overrides: resetOverrides } : {}) })
       if (!res.ok) return fail(safeFormError(res.error))
       const parsed = formBatchPreviewSchema.parse(res.result)
       if (parsed.source_sha256 !== expected || parsed.page_count !== meta.pageCount ||
           !formBatchMatchesRequest(parsed, changes, {
-            overrides, resetOverrides, metaByPageField: meta.metaByPageField, ...meta.calc
+            overrides, resetOverrides, preserve_input_precision, metaByPageField: meta.metaByPageField, ...meta.calc
           }) ||
           resolveEditCopyPdf(requested, 'previewing a PDF form fill') !== source ||
           !sameEditCopyFile(source, info.dev, info.ino) || sha256FileSync(source) !== expected) {
@@ -3198,12 +3203,13 @@ registerTool(
       sourceSha256: formShaSchema,
       changes: formBatchChangesSchema,
       overrides: formOverridesSchema,
+      preserve_input_precision: formPreserveInputPrecisionSchema,
       resetOverrides: formResetOverridesSchema,
       previewId: z.string().min(1).max(256),
       output: editCopyPathSchema
     }
   },
-  async ({ path: requested, sourceSha256, changes, overrides, resetOverrides, previewId, output }) => {
+  async ({ path: requested, sourceSha256, changes, preserve_input_precision, overrides, resetOverrides, previewId, output }) => {
     if (owner) return fail(editCopyLiveRefusal)
     let cleaned = true
     try {
@@ -3232,6 +3238,7 @@ registerTool(
           source_sha256: expected, changes: changes.map(({ pageNumber, fieldId, value }) => ({
             page_index: pageNumber - 1, field_id: fieldId, value
           })), preview_id: previewId, output_path: stage.file, include_images: false,
+          preserve_input_precision,
           ...(overrides ? { overrides } : {}),
           ...(resetOverrides ? { reset_overrides: resetOverrides } : {}) })
         if (!res.ok) throw new Error(safeFormError(res.error))
@@ -3239,7 +3246,7 @@ registerTool(
         if (prepared.output_path !== stage.file || prepared.source_sha256 !== expected ||
             prepared.preview_id !== previewId || prepared.page_count !== meta.pageCount ||
             !formBatchMatchesRequest(prepared, changes, {
-              overrides, resetOverrides, metaByPageField: meta.metaByPageField, ...meta.calc
+              overrides, resetOverrides, preserve_input_precision, metaByPageField: meta.metaByPageField, ...meta.calc
             })) {
           throw new Error('FORM_SOURCE_CHANGED')
         }
@@ -5023,13 +5030,11 @@ registerTool(
     }
   },
   async ({ pageId, nx, ny, entries, title }) => {
-    if (!session.pages.some((p) => p.id === pageId)) return fail(`unknown page id: ${pageId}`)
+    const page = session.pages.find((p) => p.id === pageId)
+    if (!page) return fail(`unknown page id: ${pageId}`)
     const lines = entries.map((e) => toTapeEntry(e as never))
-    const page = pageSize(session.pages.find((p) => p.id === pageId)!)
-    const card = tapeSize({ id: '', page: pageId, nx, ny, entries: lines, created: '', author: '', ...(title ? { title } : {}) })
-    if (card.w > page.w || card.h > page.h) {
-      return fail('This calculator tape is larger than the page, so amounts would be cut off. Split it into shorter tapes.')
-    }
+    const fitError = tapeFitError({ id: '', page: pageId, nx, ny, entries: lines, created: '', author: '', ...(title ? { title } : {}) }, page)
+    if (fitError) return fail(fitError)
     mutating(
       'add_tape',
       `Tape on ${pageId}${title ? ` ("${title}")` : ''}: ${lines.length} line(s), total ${formatAmount(tapeTotal(lines))}`
@@ -5086,13 +5091,16 @@ registerTool(
     const entry = { value: Math.abs(cents) / 100, op: negative ? '-' as const : '+' as const,
       addedBy: 'agent' as const,
       source: { ...source, ...(context ? { context } : {}) } }
-    const line = currentTape.entries.length + 1
+    const entries = [...currentTape.entries, entry]
+    const fitError = tapeFitError({ ...currentTape, entries }, session.pages.find(page => page.id === currentTape.page))
+    if (fitError) return fail(fitError)
+    const line = entries.length
     // This modifies a pre-existing artifact, so run-level revert cannot
     // surgically subtract the line without risking later human edits.
     mutating('append_found_figure', `Appended ${negative ? '-' : '+'}${formatAmount(entry.value)} to tape ${tapeId} line ${line}; ` +
       `printed source ${JSON.stringify({ page: source.page, sourceIndex: source.sourceIndex,
         fingerprint: source.fingerprint, rect: source.rect, text: source.text })}; by agent`, true)
-    session = updateTape(session, tapeId, { entries: [...currentTape.entries, entry] })
+    session = updateTape(session, tapeId, { entries })
     focus(currentTape.page)
     return text(`Added ${source.text} to tape ${tapeId}, line ${line} (${negative ? '-' : '+'}${formatAmount(entry.value)}). This in-place tape edit cannot be undone by agent-run revert.`)
   }
@@ -6686,11 +6694,12 @@ registerTool(
       title: label.slice(0, 28), footing: { expectedCents: stated, toleranceCents: toleranceCents ?? 0,
         ...(boundStated ? { statedSource: boundStated } : {}),
         ...(requestId ? { requestId, requestDigest } : {}) } }
-    const dimensions = pageSize(session.pages.find((page) => page.id === pageId)!)
-    const card = tapeSize({ ...tapeDraft, id: '', created: '', author: '' })
-    if (card.w > dimensions.w || card.h > dimensions.h) {
-      return fail('This calculator tape is larger than the page, so amounts would be cut off. Foot a shorter column.')
-    }
+    const page = session.pages.find((page) => page.id === pageId)!
+    const candidate = { ...tapeDraft, id: '', created: '', author: '' }
+    const fitError = tapeFitError(candidate, page)
+    if (fitError) return fail(fitError)
+    const dimensions = pageSize(page)
+    const card = tapeSize(candidate)
     // The tape is drawn whole on the page, so the stamp goes by where it really sits.
     const drawnAt = centerOnPage(nx, ny, card.w, card.h, dimensions.w, dimensions.h)
     const stampSize = 20

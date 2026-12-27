@@ -2,7 +2,13 @@
 
 These four synthetic PDFs live under `docs/form-calculations/corpus/`. None contain real taxpayer data or custom JavaScript, only allowlisted Adobe Acrobat built-in `AFSimple_Calculate`, `AFNumber_*`, and `AFPercent_*` scripts.
 
-**Last run: 2026-12-24, Acrobat 26.003.22210 (macOS), all steps below pass.** On a Mac with Acrobat, `python tools/delivery_validation/verify_acrobat_forms.py` repeats them on temporary copies.
+The single-edit results below were recorded on 2026-12-24 with Acrobat 26.003.22210 on macOS. To run only the calculation checks in a configured Acrobat test environment, close any documents first. From the repository root, run this command using the engine environment.
+
+```sh
+(cd tools/delivery_validation && python -c 'from verify_acrobat_forms import form05_same_results_on_the_fixed_forms as verify; print(verify())')
+```
+
+The verifier compares both the saved numeric values and the displayed text of all the fields in these four fixtures. For forms 01 through 03 it then starts with each Acrobat save, changes only the inputs needed to match each other saved version of that form, and reverses the changes in another copy. The 80 pairs of saves check stored numbers, painted text, and values displayed on reopening. The test keeps extra decimal places and checks that the input files stay unchanged. Worksheet 04 has separate expectations for calculations that run only in LedgerPDF.
 
 To check by hand, open each PDF in **Adobe Acrobat Pro / Reader** (not a browser preview), edit the single input field listed below, press `Tab` to trigger recalculation, and record the exact result.
 
@@ -30,14 +36,18 @@ To check by hand, open each PDF in **Adobe Acrobat Pro / Reader** (not a browser
    - Clear `price_1`, press `Tab`. Confirm `line1_total` shows `$0.00`, not the quantity.
 
 3. **`03_percent_rounding_and_cap.pdf`**
-   - Initial check: `tax_rate` = `21.00%`, `yoy_change` = `-5.25%`, `zero_pct` = `0.00%`, `tentative_ded` = `$18,450.56` (rounded half-up from `18450.555`), `statutory_cap` = `$15,000.00`, `allowed_ded` = `$15,000.00`, `base_amt` = `$100.55` (rounded down from `100.554`), `carryover` = blank, `ded_total` = `$15,100.55`.
+   - Initial check: `tax_rate` = `21.00%`, `yoy_change` = `-5.25%`, `zero_pct` = `0.00%`, `tentative_ded` = `$18,450.56` (stored as `18450.56`), `statutory_cap` = `$15,000.00`, `allowed_ded` = `$15,000.00`, `base_amt` = `$100.55` (stored as `100.55`), `carryover` = blank, `ded_total` = `$15,100.55`.
    - Edit `tentative_ded` to `12000.00`, press `Tab`.
    - Confirm `allowed_ded` updates to `$12,000.00` and `ded_total` updates to `$12,100.55`.
    - Clear `statutory_cap`, press `Tab`. Confirm `allowed_ded` shows `$0.00`.
-   - Type `100.554` in `base_amt`, press `Tab`, and write down `ded_total`. LedgerPDF rounds what is typed to the decimals the box shows. Acrobat may add the unrounded number. With one unrounded box the totals shown agree. With several, they can differ by a cent.
+   - Start again from an unchanged original for the fractional-cent check. Enter `200.554` in `base_amt` and `0.004` in `carryover`. Acrobat shows `$200.55` and `$0.00`, but adds the extra digits and stores `15200.558` for a displayed total of `$15,200.56`.
+   - In LedgerPDF, queue the same two changes in **Fill a form**. With the default rounding, expect `$15,200.55`. Select **Keep extra decimal places for calculations** and preview again. Verify `$15,200.56` before and after saving a separate copy. Changing the setting requires another preview.
+   - Agents can request the same behavior by passing `preserve_input_precision: true` to `form_calc_preview`, `form_batch_preview` and `form_batch_apply`. Repeat the exact input strings and setting when applying the preview. Use this option for number and currency inputs to supported Acrobat calculations.
 
 4. **`04_ledgerpdf_only_tax_worksheet.pdf`**
    - Initial check: `net_income` = `$75,000.00`, `tax_due` = `$15,750.00`, `eff_rate` = `15.75%`, `eff_credit` = `$500.00`.
    - Edit `gross_income` to `120000.00`, press `Tab`.
    - Confirm Acrobat leaves `net_income`, `tax_due`, `eff_rate`, and `eff_credit` unchanged (no `/AA /C` scripts were written because `difference`, fractional `product`, `percent`, and `if_blank` are labeled `LedgerPDF only`).
    - Re-open the saved PDF in LedgerPDF and confirm LedgerPDF recomputes exact cent results listed in the table above.
+
+   - In a fresh copy, change only `opt_credit` to `625.00`. Acrobat leaves `eff_credit` at `$500.00`. LedgerPDF recalculates it to `$625.00` while the other three calculated amounts stay at their original values.

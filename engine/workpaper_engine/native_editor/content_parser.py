@@ -424,27 +424,21 @@ def _build_simple_encoding(
         for idx, gname in enumerate(enc_seq):
             if gname:
                 glyph_names[idx] = str(gname)
-                if base_name == "MacRomanEncoding":
+                ch = _glyph_name_to_char(str(gname))
+                if ch != "\ufffd":
+                    table[idx] = ch
+                elif base_name in (None, "WinAnsiEncoding"):
                     try:
-                        table[idx] = bytes([idx]).decode("mac_roman")
+                        table[idx] = bytes([idx]).decode("cp1252")
                     except UnicodeDecodeError:
-                        table[idx] = _glyph_name_to_char(str(gname))
-                else:
-                    ch = _glyph_name_to_char(str(gname))
-                    if ch != "\ufffd":
-                        table[idx] = ch
-                    elif base_name in (None, "WinAnsiEncoding"):
-                        try:
-                            table[idx] = bytes([idx]).decode("cp1252")
-                        except UnicodeDecodeError:
-                            table[idx] = "\ufffd"
+                        table[idx] = "\ufffd"
     except Exception:
-        codec = "mac_roman" if base_name == "MacRomanEncoding" else "cp1252"
-        for b in range(256):
-            try:
-                table[b] = bytes([b]).decode(codec)
-            except UnicodeDecodeError:
-                pass
+        if base_name != "MacRomanEncoding":
+            for b in range(256):
+                try:
+                    table[b] = bytes([b]).decode("cp1252")
+                except UnicodeDecodeError:
+                    pass
 
     if diffs is not None:
         code = 0
@@ -541,6 +535,7 @@ def inspect_font_resource(res_name: str, font_dict: Dictionary) -> FontInfo:
     tounicode_map: dict[int, str] = {}
     code_lengths: tuple[int, ...] = (2,) if is_cid else (1,)
     has_tounicode = False
+    named_codes = False
     tu = font_dict.get(Name("/ToUnicode"))
     if isinstance(tu, Stream):
         try:
@@ -592,6 +587,10 @@ def inspect_font_resource(res_name: str, font_dict: Dictionary) -> FontInfo:
             if ad is not None and not isinstance(descriptor, Dictionary):
                 ascent, descent = ad
         unicode_map = dict(enc_table)
+        # Without /ToUnicode, a standard encoding still says which character every used code is.
+        named_codes = encoding_name in ("WinAnsiEncoding", "MacRomanEncoding", "StandardEncoding") and all(
+            unicode_map.get(code, "\ufffd") != "\ufffd" for code, width in widths.items() if width
+        )
         for k, v in tounicode_map.items():
             if 0 <= k <= 0xFF:
                 unicode_map[k] = v
@@ -604,7 +603,7 @@ def inspect_font_resource(res_name: str, font_dict: Dictionary) -> FontInfo:
         capability = "exact-preservation" if (has_tounicode or not is_cid) else "inspect-only"
     elif embedded_format in ("cff", "type1c", "cidfonttype0c", "opentype"):
         license_status = "unknown"
-        capability = "exact-preservation" if has_tounicode else "inspect-only"
+        capability = "exact-preservation" if has_tounicode or named_codes else "inspect-only"
     else:
         license_status = "unknown"
         capability = "inspect-only"
@@ -974,6 +973,9 @@ def _count_image_xobject_uses(pdf: pikepdf.Pdf) -> Counter[tuple[int, int]]:
     return counts
 
 
+SEVERAL_PARAGRAPHS = "This looks like more than one paragraph, and an edit could run them together."
+
+
 def _build_lines_and_paragraphs(
     page_index: int,
     runs: list[TextRun],
@@ -1131,6 +1133,9 @@ def inspect_page(pdf: pikepdf.Pdf, page_index: int) -> PageModel:
 
     warnings: list[str] = []
     truncated = False
+    unlisted_drawing = False
+    unlisted_paints: list[tuple[int, int, Rect]] = []
+    open_transform_streams: set[int] = set()
 
     # Collect raw /Contents streams individually so operator spans are exact per stream
     contents_obj = page.obj.get(Name("/Contents"))
@@ -1264,7 +1269,7 @@ def inspect_page(pdf: pikepdf.Pdf, page_index: int) -> PageModel:
         q_start_stack: list[tuple[int, int]],
         clip_path: _ClipPath,
     ) -> _GState:
-        nonlocal truncated
+        nonlocal truncated, unlisted_drawing
         cur_path_pts: list[tuple[float, float]] = []
         cur_path_is_rect = True
         path_op_start: int | None = None
@@ -1726,6 +1731,20 @@ def inspect_page(pdf: pikepdf.Pdf, page_index: int) -> PageModel:
                 cur_path_is_rect = True
                 path_op_start = None
                 clip_path.finish(gstate)
+            elif op_name in ("sh", "INLINE IMAGE"):
+                unlisted_drawing = True
+                # A form paints at its outermost Do. Its internal operation numbers
+                # cannot be compared with those of the paragraph on the page.
+                paint_op = form_chain[0][0] if form_chain else op_idx
+                if op_name == "INLINE IMAGE":
+                    corners = [_transform_pt(gstate.ctm, x, y) for x, y in ((0, 0), (1, 0), (1, 1), (0, 1))]
+                    bounds, _ = _user_points_to_visual_rect(geom, user_unit, corners)
+                elif gstate.clip_rects_user:
+                    # Each active clip contains the intersection. One suffices as an outer bound.
+                    bounds, _ = _user_points_to_visual_rect(geom, user_unit, gstate.clip_rects_user[-1])
+                else:
+                    bounds = Rect(0, 0, display_w, display_h)
+                unlisted_paints.append((stream_index, paint_op, bounds))
             elif op_name == "Do" and len(operands) == 1:
                 xname = str(operands[0]).lstrip("/")
                 xtable = res_dict.get(Name("/XObject"))
@@ -1849,7 +1868,6 @@ def inspect_page(pdf: pikepdf.Pdf, page_index: int) -> PageModel:
             ops = pikepdf.parse_content_stream(stream)
         except Exception as exc:
             raise NativeEditRefusal("CORRUPT_CONTENT_STREAM", "Page content stream is corrupt or unreadable.") from exc
-        first_run = len(runs)
         gstate = parse_stream_ops(
             ops,
             s_idx,
@@ -1862,13 +1880,8 @@ def inspect_page(pdf: pikepdf.Pdf, page_index: int) -> PageModel:
             q_start_stack,
             clip_path,
         )
-        # Replacement operators are appended to the target stream in page user
-        # coordinates. An unreverted CTM would transform the new text again.
-        if gstate.ctm != [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]:
-            for run in runs[first_run:]:
-                if run.editable:
-                    run.editable = False
-                    run.refusal_reason = "The content stream leaves an active page transform after the text."
+        if not all(abs(a - b) < 1e-9 for a, b in zip(gstate.ctm, (1.0, 0.0, 0.0, 1.0, 0.0, 0.0))):
+            open_transform_streams.add(s_idx)
         if truncated:
             break
 
@@ -1929,6 +1942,28 @@ def inspect_page(pdf: pikepdf.Pdf, page_index: int) -> PageModel:
         for p in paragraphs:
             p.editable = False
             p.refusal_reason = "The page could not be fully inspected."
+    from .layout import exact_alignment, has_stretched_word_spaces, has_uneven_line_gaps, may_hold_several_texts
+
+    # Pages printed from a browser scale the whole page and never undo it. Their paragraphs often sit
+    # close enough to be read as one, and an edit would then run them together.
+    for p in paragraphs:
+        if not p.editable or not any(r.stream_index in open_transform_streams for ln in p.lines for r in ln.runs):
+            continue
+        middle = (p.bbox_visual.left + p.bbox_visual.right) / 2.0
+        if len(p.lines) == 1:
+            p.center_x = middle
+            continue
+        p.alignment = exact_alignment(p)
+        p.center_x = middle
+        if has_uneven_line_gaps(p):
+            p.editable = False
+            p.refusal_reason = SEVERAL_PARAGRAPHS
+        elif has_stretched_word_spaces(p):
+            p.editable = False
+            p.refusal_reason = "This text looks justified. Editing it could join separate paragraphs."
+        elif may_hold_several_texts(p):
+            p.keeps_line_breaks = True
+            p.flow_text = "\n".join(ln.text.strip() for ln in p.lines)
     if tagged:
         for p in paragraphs:
             if p.editable and not p.mcids:
@@ -1956,6 +1991,8 @@ def inspect_page(pdf: pikepdf.Pdf, page_index: int) -> PageModel:
         editable_objects=editable_objects,
         warnings=warnings,
         truncated=truncated,
+        unlisted_drawing=unlisted_drawing,
+        unlisted_paints=unlisted_paints,
     )
 
 

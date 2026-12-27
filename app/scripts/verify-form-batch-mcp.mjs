@@ -22,6 +22,7 @@ const source = path.join(root, 'packet.pdf')
 const outside = path.join(deniedRoot, 'packet.pdf')
 const output = path.join(root, 'packet-filled.pdf')
 const gateEngine = path.join(root, 'delayed-engine.py')
+const displayFaultPath = path.join(root, 'display-fault.json')
 const digest = (file) => createHash('sha256').update(readFileSync(file)).digest('hex')
 let client
 try {
@@ -54,7 +55,24 @@ if command.get('cmd') == 'form_batch_apply' and changes and changes[0].get('valu
         time.sleep(.02)
 reply = subprocess.run([${JSON.stringify(PY)}, *sys.argv[1:]], input=json.dumps(command),
     text=True, capture_output=True)
-sys.stdout.write(reply.stdout); sys.stderr.write(reply.stderr); sys.exit(reply.returncode)
+fault_path = pathlib.Path(${JSON.stringify(displayFaultPath)})
+stdout = reply.stdout
+if fault_path.exists() and reply.returncode == 0:
+    fault = json.loads(fault_path.read_text())
+    if command.get('cmd') == fault['command']:
+        parsed = json.loads(stdout)
+        result = parsed.get('result') or {}
+        rows = result.get('fields' if fault['command'] == 'form_fields' else 'changes', [])
+        key = 'display_value' if fault['command'] == 'form_fields' else 'display_before'
+        row = next((row for row in rows if key in row), None)
+        if row is None:
+            raise ValueError(f'Fixture did not produce {key}')
+        if fault['value'] is None:
+            del row[key]
+        else:
+            row[key] = fault['value']
+        stdout = json.dumps(parsed)
+sys.stdout.write(stdout); sys.stderr.write(reply.stderr); sys.exit(reply.returncode)
 `)
     chmodSync(gateEngine, 0o700)
   }
@@ -66,7 +84,7 @@ sys.stdout.write(reply.stdout); sys.stderr.write(reply.stderr); sys.exit(reply.r
       ...(process.platform === 'win32' ? {} : { WPT_ENGINE_PYTHON: gateEngine }) } }))
   const names = (await client.listTools()).tools.map((tool) => tool.name)
   for (const name of ['form_fields', 'form_fill_preview', 'form_fill_apply',
-    'form_batch_preview', 'form_batch_apply']) assert(names.includes(name), name)
+    'form_batch_preview', 'form_batch_apply', 'form_calc_preview']) assert(names.includes(name), name)
   async function call(name, args) {
     const reply = await client.callTool({ name, arguments: args })
     const body = (reply.content ?? []).map((part) => part.text ?? '').join('\n')
@@ -173,11 +191,143 @@ sys.stdout.write(reply.stdout); sys.stderr.write(reply.stderr); sys.exit(reply.r
     sourceSha256: first.source_sha256, value: 'Single still works'
   })
   assert.equal(single.after, 'Single still works')
+
+  // The checked-in Acrobat corpus fixture has a closed MIN → SUM chain.
+  const precisionSource = path.join(root, 'precision.pdf')
+  copyFileSync(path.resolve(APP, '../docs/form-calculations/corpus/03_percent_rounding_and_cap.pdf'),
+    precisionSource)
+  const precisionFields = await success('form_fields', { path: precisionSource, pageNumber: 1 })
+  const precisionSha = digest(precisionSource)
+  assert.equal(precisionFields.source_sha256, precisionSha)
+  const precisionChanges = Object.entries({ base_amt: '200.554', carryover: '0.004' })
+    .map(([name, value]) => {
+      const found = precisionFields.fields.find((item) => item.name === name)
+      assert(found, `missing precision field ${name}`)
+      return { pageNumber: 1, fieldId: found.id, value }
+    })
+  const precisionBase = { path: precisionSource, sourceSha256: precisionSha, changes: precisionChanges }
+  const precisionPlan = { ...precisionBase, preserve_input_precision: true }
+  const total = (result) => {
+    const entry = result.recalculated.find((item) => item.name === 'ded_total')
+    assert(entry, 'missing recalculated total')
+    return entry.after
+  }
+  const defaultPreview = await success('form_batch_preview', precisionBase)
+  const legacy = { ...precisionBase, preserve_input_precision: false }
+  const legacyPreview = await success('form_batch_preview', legacy)
+  assert.deepEqual(legacyPreview, defaultPreview)
+  assert.equal(total(defaultPreview), '$15,200.55')
+  const typedPreview = await success('form_batch_preview', precisionPlan)
+  assert.equal(total(typedPreview), '$15,200.56')
+  assert.deepEqual(typedPreview.changes, legacyPreview.changes)
+  assert.notEqual(typedPreview.preview_id, legacyPreview.preview_id)
+  for (const [args, expected] of [[precisionBase, '$15,200.55'], [legacy, '$15,200.55'],
+    [precisionPlan, '$15,200.56']]) {
+    assert.equal(total(await success('form_calc_preview', args)), expected)
+  }
+
+  const typedOutput = path.join(root, 'precision-filled.pdf')
+  const typedApply = { ...precisionPlan, previewId: typedPreview.preview_id, output: typedOutput }
+  assert.match(await denied('form_batch_apply', { ...typedApply, preserve_input_precision: false },
+    'changed precision mode'), /FORM_SOURCE_CHANGED/)
+  assert.match(await denied('form_batch_apply', { ...typedApply, previewId: legacyPreview.preview_id },
+    'legacy token in precision mode'), /FORM_SOURCE_CHANGED/)
+  const differentExactInput = { ...precisionPlan,
+    changes: [{ ...precisionChanges[0], value: '200.553' }, precisionChanges[1]] }
+  const sameDisplayPreview = await success('form_batch_preview', differentExactInput)
+  assert.deepEqual(sameDisplayPreview.changes, typedPreview.changes)
+  assert.equal(total(sameDisplayPreview), total(typedPreview))
+  assert.notEqual(sameDisplayPreview.preview_id, typedPreview.preview_id)
+  assert.match(await denied('form_batch_apply', { ...typedApply, changes: differentExactInput.changes },
+    'different exact input with the same formatted amount and total'), /FORM_SOURCE_CHANGED/)
+  for (const invalid of ['true', 1, null]) {
+    for (const tool of ['form_calc_preview', 'form_batch_preview', 'form_batch_apply']) {
+      assert.match(await denied(tool, { ...(tool === 'form_batch_apply' ? typedApply : precisionPlan),
+        preserve_input_precision: invalid }, 'nonboolean precision flag'), /preserve_input_precision/)
+    }
+  }
+  assert(!existsSync(typedOutput), 'a rejected precision plan left an output')
+  const typedResult = await success('form_batch_apply', typedApply)
+  assert.equal(typedResult.output_sha256, digest(typedOutput))
+  assert.equal(typedResult.preview_id, typedPreview.preview_id)
+  assert.equal(total(typedResult), total(typedPreview))
+  assert.deepEqual(typedResult.changes, typedPreview.changes)
+  const typedReadback = await success('form_fields', { path: typedOutput, pageNumber: 1 })
+  const typedValues = Object.fromEntries(typedReadback.fields.map((item) => [item.name, item.value]))
+  assert.equal(typedValues.base_amt, '$200.55')
+  assert.equal(typedValues.carryover, '$0.00')
+  assert.equal('display_value' in typedReadback.fields.find(item => item.name === 'carryover'), false)
+  assert.equal(typedValues.ded_total, '$15,200.56')
+  const stored = spawnSync(PY, ['-c', `
+import json, pikepdf, sys
+with pikepdf.open(sys.argv[1]) as pdf:
+    print(json.dumps({str(f.T): str(f.V) for f in pdf.Root.AcroForm.Fields
+                      if str(f.T) in {'base_amt', 'carryover', 'ded_total'}}))
+`, typedOutput], { encoding: 'utf8' })
+  assert.equal(stored.status, 0, stored.stderr)
+  assert.deepEqual(JSON.parse(stored.stdout), { base_amt: '200.554', carryover: '0.004', ded_total: '15200.558' })
+  const tiny = { ...precisionPlan, changes: precisionChanges.map(change => ({ ...change, value: '-0.004' })) }
+  const tinyPreview = await success('form_batch_preview', tiny)
+  assert.equal(total(tinyPreview), '$14,999.99')
+  assert.deepEqual(tinyPreview.changes.map(row => row.after), ['-$0.00', '-$0.00'])
+  const tinySaved = await success('form_batch_apply', {
+    ...tiny, previewId: tinyPreview.preview_id, output: path.join(root, 'tiny-signed.pdf')
+  })
+  assert.equal(total(tinySaved), '$14,999.99')
+  // On a second edit, compare against the authoritative listing of the saved PDF.
+  const signedPath = path.join(root, 'tiny-signed.pdf')
+  const signedFields = await success('form_fields', { path: signedPath, pageNumber: 1 })
+  const carry = signedFields.fields.find(field => field.name === 'carryover')
+  assert.equal(carry.label, typedReadback.fields.find(item => item.name === 'carryover').label)
+  assert.equal(carry.value, '$0.00')
+  assert.equal(carry.display_value, '-$0.00')
+  const revise = { path: signedPath, sourceSha256: digest(signedPath), preserve_input_precision: true,
+    changes: [{ pageNumber: 1, fieldId: carry.id, value: '-0.003' }] }
+  const again = await success('form_batch_preview', revise)
+  assert.equal(again.changes[0].before, carry.value)
+  assert.equal(again.changes[0].display_before, carry.display_value)
+  assert.equal(again.changes[0].after, '-$0.00')
+  const revisedParams = { ...revise, previewId: again.preview_id, output: path.join(root, 'tiny-revised.pdf') }
+  if (process.platform !== 'win32') {
+    async function denyDisplayFault(command, args, value) {
+      writeFileSync(displayFaultPath, JSON.stringify({ command, value }))
+      try { await denied(command, args, 'altered signed display value') }
+      finally { rmSync(displayFaultPath) }
+    }
+    await denyDisplayFault('form_fields', { path: signedPath, pageNumber: 1 }, '-$1.00')
+    for (const invalid of [null, '-$1.00']) {
+      await denyDisplayFault('form_batch_preview', revise, invalid)
+      await denyDisplayFault('form_batch_apply', revisedParams, invalid)
+      assert(!existsSync(revisedParams.output), 'a mismatched signed display was published')
+    }
+  }
+  const revised = await success('form_batch_apply', revisedParams)
+  assert.equal(total(revised), '$14,999.99')
+  assert.deepEqual(revised.changes, again.changes)
+  const clearing = { ...revise, changes: [{ ...revise.changes[0], value: '' }] }
+  const blank = await success('form_batch_preview', clearing)
+  assert.equal(blank.changes[0].display_before, carry.display_value)
+  assert.equal(blank.changes[0].after, '')
+  assert.equal(total(blank), '$15,000.00')
+  const blankPath = path.join(root, 'cleared.pdf')
+  const blankSaved = await success('form_batch_apply', { ...clearing, previewId: blank.preview_id, output: blankPath })
+  assert.deepEqual(blankSaved.changes, blank.changes)
+  const blankFields = await success('form_fields', { path: blankPath, pageNumber: 1 })
+  const blankCarry = blankFields.fields.find(field => field.name === 'carryover')
+  assert.equal(blankCarry.label, carry.label)
+  assert.equal(blankCarry.value, '')
+  assert.equal('display_value' in blankCarry, false)
+  assert.equal(digest(signedPath), revise.sourceSha256)
+  const legacyOutput = path.join(root, 'precision-legacy.pdf')
+  const legacyResult = await success('form_batch_apply', { ...legacy,
+    previewId: defaultPreview.preview_id, output: legacyOutput })
+  assert.equal(total(legacyResult), '$15,200.55')
+  assert.equal(digest(precisionSource), precisionSha)
   assert.equal((await call('binder_status', {})).body, binderBefore,
     'form packet unexpectedly changed the open binder')
   assert.deepEqual(readdirSync(root).filter((name) => name.startsWith('.ledgerpdf-edit-copy-')), [],
     'a private staged form copy was left behind')
-  console.log('Public form batch MCP: cross-page atomic plan, guards, exact token, original/control preservation, and single-field compatibility OK')
+  console.log('Public form batch MCP: cross-page atomic plan, guards, exact token, original/control preservation, single-field compatibility, and opt-in exact typed precision OK')
 } finally {
   if (client) await client.close()
   rmSync(root, { recursive: true, force: true })

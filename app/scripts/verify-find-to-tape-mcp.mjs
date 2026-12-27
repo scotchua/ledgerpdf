@@ -294,6 +294,16 @@ try {
   }, true), /no folder has been approved/)
   writeFileSync(profile.rootsFile, JSON.stringify({ roots: [root] }))
   assert.equal(await call('binder_tape_rows', { tapeId }), beforeRefusals)
+  // CX50-5: An untitled Letter tape fits 68 lines, including its total.
+  const full = Array(68).fill(1)
+  await call('binder_add_tape', { pageId: first, nx: 0.5, ny: 0.5, entries: full })
+  const fullTapeId = [...(await call('binder_annotations')).matchAll(/\b(tp_\d+)\b/g)].at(-1)[1]
+  const fullRows = await call('binder_tape_rows', { tapeId: fullTapeId })
+  const creationRefusal = await call('binder_add_tape', { pageId: first, nx: 0.5, ny: 0.5, entries: [...full, 1] }, true)
+  const appendRefusal = await call('binder_append_found_figure', { tapeId: fullTapeId, pageId: first,
+    hitId: february, amount: '8,175.00', context: 'February receipt' }, true)
+  assert.equal(appendRefusal, creationRefusal)
+  assert.equal(await call('binder_tape_rows', { tapeId: fullTapeId }), fullRows)
   await verifyLiveRace(february)
   const saved = path.join(root, 'editable-binder.pdf')
   await call('binder_save', { path: saved })

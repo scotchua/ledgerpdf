@@ -1573,6 +1573,15 @@ export function cropPages(
       const stroke = shape.kind === 'highlight' ? 0 : shape.width
       const outer = around(shape.page, (nx + nx2) / 2, (ny + ny2) / 2,
         Math.abs(nx2 - nx) * size.w + stroke, Math.abs(ny2 - ny) * size.h + stroke)
+      if (shape.kind === 'arrow') {
+        const head = arrowHeadVertices(nx * size.w, ny * size.h, nx2 * size.w, ny2 * size.h, stroke)
+        for (const [x, y] of head) {
+          outer[0] = Math.min(outer[0], x / size.w)
+          outer[1] = Math.min(outer[1], y / size.h)
+          outer[2] = Math.max(outer[2], x / size.w)
+          outer[3] = Math.max(outer[3], y / size.h)
+        }
+      }
       check('drawing', shape.page, outer)
     }
     const a = inside(shape.page, nx, ny)
@@ -2298,6 +2307,15 @@ export function statusStampAnchor(corner: StatusParts['corner']): { nx: number; 
 
 // --------------------------------------------------------------------- shapes
 
+export function arrowHeadVertices(x1: number, y1: number, x2: number, y2: number, stroke: number, scale = 1): [number, number][] {
+  const length = Math.max(stroke * 4, 6) * scale
+  const angle = Math.atan2(y2 - y1, x2 - x1)
+  const spread = 24 * Math.PI / 180
+  return [angle - spread, angle + spread].map(direction => [
+    x2 - length * Math.cos(direction), y2 - length * Math.sin(direction)
+  ])
+}
+
 const clamp01 = (v: number): number => Math.min(1, Math.max(0, v))
 
 export function addShape(
@@ -2727,6 +2745,17 @@ export function tapeSize(tape: Tape): { w: number; h: number } {
   }
 }
 
+export const TAPE_FIT_ERROR = 'This calculator tape is larger than the page, so amounts would be cut off. Split it into shorter tapes.'
+
+export function tapeFitError(tape: Tape, page: BinderPage | undefined): string | null {
+  if (!page) return null
+  const size = pageSize(page)
+  const card = tapeSize(tape)
+  return card.w > size.w || card.h > size.h
+    ? TAPE_FIT_ERROR
+    : null
+}
+
 export function addTape(
   session: Session,
   tape: Omit<Tape, 'id' | 'created' | 'author'> & { author?: string }
@@ -2800,8 +2829,10 @@ export function compareTapeToStated(session: Session, tapeId: string, expectedTo
     if (error) return { error }
     if (!tapeSourceAvailable(session, statedSource)) return { error: 'The stated-total source is unavailable. Select the printed figure again.' }
   }
-  const checked = updateTape(session, tape.id, { footing: { expectedCents: expected.cents, toleranceCents: 0,
-    ...(statedSource ? { statedSource } : {}) } })
+  const footing = { expectedCents: expected.cents, toleranceCents: 0, ...(statedSource ? { statedSource } : {}) }
+  const fitError = tapeFitError({ ...tape, footing }, session.pages.find(page => page.id === tape.page))
+  if (fitError) return { error: fitError }
+  const checked = updateTape(session, tape.id, { footing })
   const linked = statedSource ? { ...checked, formatVersion: STATED_SOURCE_SESSION_VERSION } : checked
   if (sum === expected.cents) return { session: linked }
   const detail = `${tape.title || 'Calculator tape'} — DOES NOT FOOT. The lines add to ${formatCents(sum)}, ` +

@@ -20,6 +20,25 @@ try {
     bundle: true, platform: 'node', format: 'cjs', outfile: sharedCopyBundle, logLevel: 'silent'
   })
   const { valuesMatchFormRequest } = require(sharedCopyBundle)
+  for (const kind of ['currency', 'number', 'percent']) {
+    const spec = { format: { kind, decimals: 2 } }
+    assert.equal(valuesMatchFormRequest('text', '', '', spec), true)
+    assert.equal(valuesMatchFormRequest('text', ' ', '', spec), false)
+    assert.equal(valuesMatchFormRequest('text', '0', '', spec), false)
+    assert.equal(valuesMatchFormRequest('text', '', '0.00', spec), false)
+  }
+  const exactMoney = { format: { kind: 'currency', decimals: 2 }, preserve_input_precision: true }
+  for (const [input, output, matches] of [
+    ['-0.004', '-$0.00', true], ['-0.004', '$0.00', false], ['0.004', '-$0.00', false],
+    ['-0.000', '$0.00', true], ['-0.000', '-$0.00', false], ['-0.005', '-$0.01', true]
+  ]) assert.equal(valuesMatchFormRequest('text', input, output, exactMoney), matches, input + ' as ' + output)
+  assert.equal(valuesMatchFormRequest('text', '-0.004', '-$0.00', { format: exactMoney.format }), false)
+  assert.equal(valuesMatchFormRequest('text', '-0.004', '($0.00)', {
+    ...exactMoney, format: { ...exactMoney.format, negative_style: 'parens' }
+  }), true)
+  assert.equal(valuesMatchFormRequest('text', '-0.00001', '0.00%', {
+    ...exactMoney, format: { kind: 'percent', decimals: 2 }
+  }), true)
 
   // Negative cases required by AF-ipc-2:
   assert.equal(valuesMatchFormRequest('date', '2026-01-01', '2026-12-31'), false, 'different dates must never match')

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 interface Ask { question: string; confirm: string; run: () => void }
 
@@ -15,13 +15,17 @@ export interface DiscardGuard {
  * The question goes away when `busy` starts, so an old answer cannot interrupt a save,
  * and when nothing is unsaved any more. Asked during other work, it shows at once.
  */
-export function useDiscardGuard(busy: boolean, unsaved: boolean): DiscardGuard {
+export function useDiscardGuard(
+  busy: boolean, unsaved: boolean, onUnsavedChange?: (unsaved: boolean) => void
+): DiscardGuard {
   const [ask, setAsk] = useState<Ask | null>(null)
   const keepButton = useRef<HTMLButtonElement>(null)
   const invoker = useRef<HTMLElement | null>(null)
   useEffect(() => { if (ask) keepButton.current?.focus() }, [ask])
   useEffect(() => { if (busy) setAsk(null) }, [busy])
   useEffect(() => { if (!unsaved) setAsk(null) }, [unsaved])
+  useLayoutEffect(() => { onUnsavedChange?.(unsaved) }, [onUnsavedChange, unsaved])
+  useLayoutEffect(() => () => { onUnsavedChange?.(false) }, [onUnsavedChange])
 
   const keep = (): void => {
     setAsk(null)

@@ -21,11 +21,10 @@ export interface NativeEditorInspectorProps {
   selectedVector: NativeEditorVector | null
   paragraphDraft: string
   paragraphAlignment?: 'left' | 'center' | 'right' | 'justify'
+  correctingDeclinedEdit?: boolean
   onChangeParagraphDraft: (text: string) => void
   allowExpand: boolean
   onToggleAllowExpand: (val: boolean) => void
-  approvedSub: string
-  onChangeApprovedSub: (val: string) => void
   onCommitParagraphEdit: (paragraphId?: string) => void
   onSplitParagraph: (charOffset: number) => void
   onUpdateTextBoxDraft: (objectId: string, patch: Record<string, unknown>) => void
@@ -48,11 +47,10 @@ export function NativeEditorInspector(props: NativeEditorInspectorProps): React.
     selectedVector,
     paragraphDraft,
     paragraphAlignment,
+    correctingDeclinedEdit,
     onChangeParagraphDraft,
     allowExpand,
     onToggleAllowExpand,
-    approvedSub,
-    onChangeApprovedSub,
     onCommitParagraphEdit,
     onSplitParagraph,
     onUpdateTextBoxDraft,
@@ -85,7 +83,7 @@ export function NativeEditorInspector(props: NativeEditorInspectorProps): React.
     : ''
   const hasParagraphChanges = Boolean(
     selectedParagraph &&
-      (paragraphDraft !== selectedParagraphEditableText || effectiveParagraphAlignment !== selectedParagraph.alignment)
+      (correctingDeclinedEdit || paragraphDraft !== selectedParagraphEditableText || effectiveParagraphAlignment !== selectedParagraph.alignment)
   )
 
   return (
@@ -171,19 +169,6 @@ export function NativeEditorInspector(props: NativeEditorInspectorProps): React.
                   />
                   <span>Allow expanding into clear space if lines wrap</span>
                 </label>
-
-                <label className="ne-field-label" htmlFor="ne-sub-font">Approved font substitution (if glyph missing)</label>
-                <select
-                  id="ne-sub-font"
-                  className="ne-select ne-full-w"
-                  value={approvedSub}
-                  disabled={!selectedParagraph.editable}
-                  onChange={(e) => onChangeApprovedSub(e.target.value)}
-                >
-                  <option value="">Original font / verified subset extension only</option>
-                  <option value="Liberation Sans">Approve Liberation Sans substitution</option>
-                  <option value="Bitstream Vera Sans">Approve Bitstream Vera Sans substitution</option>
-                </select>
 
                 {overflowWarning && (
                   <div className="ne-warning-box" role="alert">

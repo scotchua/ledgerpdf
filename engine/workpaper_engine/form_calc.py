@@ -2,7 +2,7 @@
 allowlisted AcroForm action support (FORM-05).
 
 Design invariants:
-- Fixed 28-digit local-context ``decimal.Decimal`` arithmetic (bounded 15-digit
+- Fixed 28-digit local-context ``decimal.Decimal`` arithmetic for ordinary calculations (bounded 15-digit
   integer magnitude and up to 12 input fractional digits); never uses ``eval``
   or executes embedded PDF JavaScript.
 - Strictly distinguishes missing/blank inputs (``None`` / ``""``) from zero
@@ -23,12 +23,19 @@ Design invariants:
   diverge from LedgerPDF's ``Decimal`` values; those cases never receive
   ``/AA /C`` (AF-calc-13). No external reader runtime parity is claimed or
   tested here. Empty or arbitrary ``/AA`` scripts are rejected.
+- Acrobat adds the number a box stores, not the number it shows. ``evaluate_form`` keeps a saved input,
+  and a total's unrounded result, for downstream math only for fields flagged ``trust_raw``;
+  ``acrobat_raw_chain_fields`` decides which fields qualify (exact saved script text, saved calculation
+  order, closed chain, no LedgerPDF-only reader). Every other input keeps the round-to-displayed-decimals contract.
+- Such a total that is genuinely negative but rounds to zero is shown with its negative style, as Acrobat
+  paints it (``signed_zero_text``). ``format_decimal`` and every other value still show a rounded zero unsigned.
 """
 from __future__ import annotations
 
 from datetime import date, datetime
 from decimal import (
     Decimal,
+    Inexact,
     InvalidOperation,
     ROUND_CEILING,
     ROUND_DOWN,
@@ -40,16 +47,25 @@ from decimal import (
 )
 import json
 import re
+import zlib
 from typing import Any
 
 
 MAX_MAGNITUDE = Decimal("999999999999999.999999")
 MAX_DECIMALS = 6
 MAX_INPUT_FRACTION_DIGITS = 12
+_MAX_SAVED_FRACTION_DIGITS = 40
+# Allow for 15 integer places, the full saved scale (including percent notation),
+# and carries from up to 64 addends and the external bound's additional count factor.
+_EXACT_SUM_PRECISION = 15 + _MAX_SAVED_FRACTION_DIGITS + 2 + 4
+# Acrobat-compatible products admit at most 16 operands of that size.
+_EXACT_PRODUCT_PRECISION = 16 * (15 + _MAX_SAVED_FRACTION_DIGITS)
 MAX_FORMULA_CHARS = 512
 MAX_AST_NODES = 128
 MAX_AST_DEPTH = 16
 MAX_LEDGER_META_BYTES = 65536
+MAX_REPORT_AP_BYTES = 64 * 1024
+MAX_REPORT_AP_TOTAL_BYTES = 8 * 1024 * 1024
 LEDGER_CALC_VERSION = 1
 
 _ENGLISH_MONTHS = (
@@ -83,7 +99,8 @@ _CURRENCY_FORBIDDEN_CHARS = set("0123456789+-.,()%\r\n\t\"\\")
 # Strict anchored regexes for allowlisted standard /AA actions emitted by LedgerPDF.
 _ALLOWLIST_CURRENCY = r"(?:[^0-9+\-.,()%\x00-\x1f\x7f-\uffff\"\\]{0,8})"
 _RE_AF_SIMPLE = re.compile(
-    r'^AFSimple_Calculate\("(SUM|PRD|AVG|MIN|MAX)",\s*new Array\((?:"[A-Za-z0-9_ -]{1,120}"(?:\s*,\s*"[A-Za-z0-9_ -]{1,120}")*)?\)\);$'
+    r'^AFSimple_Calculate\("(SUM|PRD|AVG|MIN|MAX)",\s*new Array\('
+    r'((?:"[A-Za-z0-9_ -]{1,120}"(?:\s*,\s*"[A-Za-z0-9_ -]{1,120}")*)?)\)\);$'
 )
 _RE_AF_NUMBER_FMT = re.compile(
     rf'^AFNumber_Format\(([0-6]),\s*([0-3]),\s*([0-3]),\s*0,\s*"{_ALLOWLIST_CURRENCY}",\s*(true|false)\);$'
@@ -126,7 +143,7 @@ def _refuse(code: str, detail: str, diagnostics: list[dict[str, Any]] | None = N
 
 
 def _check_magnitude(value: Decimal, field: str, source_field: str | None = None) -> Decimal:
-    if not value.is_finite() or abs(value) > MAX_MAGNITUDE:
+    if not value.is_finite() or value.copy_abs() > MAX_MAGNITUDE:
         _refuse(
             "FORM_CALC_OVERFLOW",
             f"Field '{field}' exceeded the supported decimal range.",
@@ -262,7 +279,7 @@ def parse_numeric(raw: object, *, field: str = "<input>", currency_symbol: str =
 
     if "." in text:
         frac = text.split(".", 1)[1]
-        max_frac = 40 if allow_extra_frac else MAX_INPUT_FRACTION_DIGITS
+        max_frac = _MAX_SAVED_FRACTION_DIGITS if allow_extra_frac else MAX_INPUT_FRACTION_DIGITS
         if len(frac) > max_frac:
             _refuse(
                 "FORM_CALC_INVALID_INPUT",
@@ -271,19 +288,16 @@ def parse_numeric(raw: object, *, field: str = "<input>", currency_symbol: str =
                   "detail": f"Fractional precision exceeds {max_frac} digits."}],
             )
     try:
-        val = Decimal(text)
+        val = Decimal(f"-{text}" if negative else text)
     except InvalidOperation:
         _refuse(
             "FORM_CALC_INVALID_INPUT",
             f"Field '{field}' could not be parsed as a decimal.",
             [{"field": field, "code": "FORM_CALC_INVALID_INPUT", "detail": "Invalid decimal literal."}],
         )
-    if negative:
-        val = -val
     if is_percent:
-        with localcontext() as ctx:
-            ctx.prec = 28
-            val = val / Decimal("100")
+        sign, digits, exponent = val.as_tuple()
+        val = Decimal((sign, digits, exponent - 2))
     return _check_magnitude(val, field)
 
 
@@ -435,9 +449,8 @@ def format_decimal(value: Decimal | None, fmt: dict[str, Any] | None, *, field: 
     spec = fmt or {"kind": "none"}
     fkind = spec.get("kind", "none")
     if fkind == "none":
-        # Strip trailing exponent artifacts cleanly.
-        normalized = value.normalize()
-        txt = format(normalized, "f")
+        # Render without a context-sensitive normalize() that rounds away stored digits.
+        txt = format(value, "f")
         if "." in txt:
             txt = txt.rstrip("0").rstrip(".")
         return "0" if txt == "-0" else txt
@@ -474,6 +487,24 @@ def format_decimal(value: Decimal | None, fmt: dict[str, Any] | None, *, field: 
     if neg_style == "trailing_minus":
         return f"{core}-"
     return f"-{core}"
+
+
+def signed_zero_text(exact: Decimal | None, rounded: Decimal | None, fmt: dict[str, Any] | None) -> str | None:
+    """The text Acrobat paints for a genuinely negative number that rounds to zero, else None.
+
+    ``exact`` is the preserved unrounded result and ``rounded`` the same number at the display decimals.
+    Acrobat keeps the negative style there ("-$0.00", "($0.00)"). Exact zero is never signed, and only
+    the minus and parentheses styles that Acrobat's number format can express are covered.
+    ``format_decimal`` itself is unchanged: it still shows any rounded zero unsigned.
+    """
+    if exact is None or rounded is None or not isinstance(fmt, dict):
+        return None
+    if fmt.get("kind") not in ("number", "currency") or fmt.get("negative_style", "minus") not in ("minus", "parens"):
+        return None
+    if not exact < 0 or rounded != 0:
+        return None
+    zero = format_decimal(Decimal("0"), fmt)
+    return f"({zero})" if fmt.get("negative_style") == "parens" else f"-{zero}"
 
 
 # ---------------------------------------------------------------------------
@@ -1192,7 +1223,12 @@ def evaluate_form(
                     currency_symbol=fmt.get("currency_symbol", "$"),
                     allow_extra_frac=bool(f.get("allow_extra_frac")),
                 )
-                numeric_vals[name] = _quantize_stored_decimal(parsed_num, fmt, field=name)
+                if f.get("trust_raw") is True and fmt["kind"] in ("number", "currency"):
+                    # A saved number inside a supported Acrobat chain: Acrobat adds the stored value,
+                    # not the one shown, so the stored precision is kept for downstream math.
+                    numeric_vals[name] = parsed_num
+                else:
+                    numeric_vals[name] = _quantize_stored_decimal(parsed_num, fmt, field=name)
             else:
                 numeric_vals[name] = None
         else:
@@ -1204,7 +1240,10 @@ def evaluate_form(
         spec = normalize_calc_spec(f["calculation"])
         assert spec is not None
         fmt = formats[name]
-        calc_dec = _quantize_stored_decimal(_evaluate_one_spec(name, spec, numeric_vals), fmt, field=name)
+        trust_raw = f.get("trust_raw") is True and fmt["kind"] in ("number", "currency")
+        raw_dec = (_evaluate_acrobat_exact(name, spec, fmt, numeric_vals) if trust_raw
+                   else _evaluate_one_spec(name, spec, numeric_vals))
+        calc_dec = _quantize_stored_decimal(raw_dec, fmt, field=name)
         calc_disp = format_decimal(calc_dec, fmt, field=name)
 
         was_overridden = bool(f.get("overridden"))
@@ -1248,6 +1287,18 @@ def evaluate_form(
                 is_overridden = True
 
         numeric_vals[name] = effective_dec
+        exact_text: str | None = None
+        if not is_overridden and trust_raw and raw_dec is not None:
+            # Display rounds, but a total inside a supported Acrobat chain feeds the next total unrounded.
+            numeric_vals[name] = raw_dec
+            # Preserve that same unrounded number in /V for the reopened form and downstream actions.
+            exact_text = format_decimal(raw_dec, {"kind": "none"})
+            if len(exact_text.partition(".")[2]) > _MAX_SAVED_FRACTION_DIGITS:
+                _refuse("FORM_CALC_OVERFLOW", f"Field '{name}' exceeds the supported saved decimal precision.")
+            # Acrobat keeps the negative style when a genuinely negative total rounds to zero.
+            signed = signed_zero_text(raw_dec, calc_dec, fmt)
+            if signed is not None:
+                calc_disp = effective_disp = signed
         records[name] = {
             "name": name,
             "calculated_value": calc_disp,
@@ -1258,6 +1309,8 @@ def evaluate_form(
             "dependencies": list(spec["dependencies"]),
             "changed": effective_disp != f.get("value", ""),
         }
+        if exact_text is not None:
+            records[name]["exact_value"] = exact_text
 
     # Format non-calculated formatted number/date fields deterministically as well.
     out_fields = []
@@ -1346,6 +1399,24 @@ def stored_number_text(shown: object, fmt: dict[str, Any] | None) -> str:
     return "" if value is None else format_decimal(value, {"kind": "none"})
 
 
+def format_typed_number(raw: str, fmt: dict[str, Any], *, field: str) -> tuple[str, str | None]:
+    """Return the Acrobat display and canonical /V for an opted-in number input."""
+    fmt = normalize_format_spec(fmt)
+    value = parse_numeric(raw, field=field, currency_symbol=fmt["currency_symbol"])
+    rounded = _quantize_stored_decimal(value, fmt, field=field)
+    shown = signed_zero_text(value, rounded, fmt) or format_decimal(rounded, fmt, field=field)
+    return shown, None if value is None else format_decimal(value, {"kind": "none"})
+
+
+def matches_acrobat_number_actions(field: Any, fmt: dict[str, Any]) -> bool:
+    """Require the field's saved format and keystroke actions to match its number format."""
+    if _external_number_decimals(fmt) is None:
+        return False
+    actual = _entry(field, "/AA")
+    return all(str(_entry(_entry(actual, f"/{key}"), "/JS")) == script
+               for key, script in _format_actions("text", fmt).items())
+
+
 def shown_number_text(stored: str, fmt: dict[str, Any] | None) -> str:
     """Formatted text for a plain number saved in /V. Text that is not a number comes back unchanged."""
     if stored == "" or not isinstance(fmt, dict) or fmt.get("kind") not in ("number", "currency", "percent"):
@@ -1358,7 +1429,8 @@ def shown_number_text(stored: str, fmt: dict[str, Any] | None) -> str:
 
 
 _RE_SAVED_FORMAT = re.compile(
-    r'AF(?:Number_Format\(([0-6]), ([01]), ([02]), 0, "([^"]*)", true|Percent_Format\(([0-6]), ([01]))\);')
+    r'AF(?:Number_Format\(([0-6]),\s*([01]),\s*([02]),\s*0,\s*"([^"]*)",\s*true'
+    r'|Percent_Format\(([0-6]),\s*([01]))\);')
 
 
 def _entry(node: Any, key: str | int) -> Any:
@@ -1372,10 +1444,12 @@ def _entry(node: Any, key: str | int) -> Any:
 def format_from_actions(field: Any) -> dict[str, Any] | None:
     """The number or percent format a box's own Acrobat action states, for files without /LedgerCalc.
 
-    Flattened exports, assembled packages and other programs keep the box and drop that record. Only a
-    script this module would write itself is recognized."""
+    Flattened exports, assembled packages and other programs keep the box and drop that record.
+    Recognizes the supported allowlisted number and percent formats with their permitted spacing."""
     code = str(_entry(_entry(_entry(field, "/AA"), "/F"), "/JS"))
-    match = _RE_SAVED_FORMAT.fullmatch(code)
+    if not is_allowlisted_action_script("F", code):
+        return None
+    match = _RE_SAVED_FORMAT.fullmatch(code.strip())
     if match is None:
         return None
     decimals, separator, negative, symbol, pct_decimals, pct_separator = match.groups()
@@ -1384,35 +1458,95 @@ def format_from_actions(field: Any) -> dict[str, Any] | None:
            {"kind": "currency" if symbol else "number", "decimals": int(decimals), "thousands_sep": separator == "0",
             "negative_style": "parens" if negative == "2" else "minus", **({"currency_symbol": symbol} if symbol else {})})
     try:
-        fmt = normalize_format_spec(raw)
+        return normalize_format_spec(raw)
     except FormCalcError:
         return None
-    return fmt if _format_actions("text", fmt).get("F") == code else None
 
 
 _RE_SHOWN_RUN = re.compile(rb"\(((?:\\.|[^\\()])*)\)\s*Tj", re.DOTALL)
 
 
-def _printed_text(field: Any) -> str | None:
+class AppearanceReadBudget:
+    """Bound the decoded field appearances used for reporting one file."""
+
+    def __init__(self) -> None:
+        self.remaining = MAX_REPORT_AP_TOTAL_BYTES
+
+    def read(self, normal: Any) -> bytes | None:
+        from pikepdf import Array, Stream
+        from pypdf.generic import ArrayObject, StreamObject
+
+        limit = min(MAX_REPORT_AP_BYTES, self.remaining)
+        if limit <= 0:
+            return None
+        filters = _entry(normal, "/Filter")
+        if isinstance(filters, (Array, ArrayObject)):
+            if len(filters) != 1:
+                return None
+            filters = filters[0]
+        if filters is not None and (str(filters) != "/FlateDecode" or "/DecodeParms" in normal):
+            return None
+        # Raw bytes are already decoded for an unfiltered stream. Check their size before copying.
+        raw_limit = limit if filters is None else MAX_REPORT_AP_BYTES
+        if isinstance(normal, Stream):
+            length = _entry(normal, "/Length")
+            if type(length) is not int or not 0 <= length <= raw_limit:
+                return None
+            raw = normal.read_raw_bytes()
+        elif isinstance(normal, StreamObject):
+            # pypdf's public get_data() decodes the whole stream and caches the result.
+            raw = normal._data
+        else:
+            return None
+        if len(raw) > raw_limit:
+            return None
+        if filters is None:
+            self.remaining -= len(raw)
+            return raw
+        decoder = zlib.decompressobj()
+        try:
+            decoded = decoder.decompress(raw, limit)
+        except zlib.error:
+            self.remaining -= limit
+            return None
+        self.remaining -= len(decoded)
+        if decoder.eof and not decoder.unused_data:
+            return decoded
+        return None
+
+
+def _printed_text(field: Any, budget: AppearanceReadBudget) -> str | None:
     """The plain text a box's own appearance prints, or None when it cannot be read simply."""
     box = field if _entry(field, "/AP") is not None else _entry(_entry(field, "/Kids"), 0)
     normal = _entry(_entry(box, "/AP"), "/N")
     try:
         if hasattr(normal, "get_object"):
             normal = normal.get_object()
-        read = getattr(normal, "read_bytes", None) or getattr(normal, "get_data", None)
-        text = b"".join(_RE_SHOWN_RUN.findall(read()))
+        decoded = budget.read(normal)
+        if decoded is None:
+            return None
+        text = b"".join(_RE_SHOWN_RUN.findall(decoded))
     except Exception:  # noqa: BLE001 - a damaged appearance only means the saved value is reported as is
         return None
     text = text.replace(b"\\050", b"(").replace(b"\\051", b")")
     return re.sub(rb"\\([()\\])", rb"\1", text).decode("latin-1")
 
 
-def shown_field_text(field: Any, value: object) -> str:
+def shown_field_text(field: Any, value: object, budget: AppearanceReadBudget | None = None) -> str:
     """The saved value as the box prints it (0.21 as 21.00%), or as saved when it prints something else."""
     text = str(value)
-    shown = shown_number_text(text, format_from_actions(field) or format_from_actions(_entry(field, "/Parent")))
-    return shown if shown != text and _printed_text(field) == shown else text
+    fmt = format_from_actions(field) or format_from_actions(_entry(field, "/Parent"))
+    shown = shown_number_text(text, fmt)
+    if shown == text:
+        return text
+    printed = _printed_text(field, budget if budget is not None else AppearanceReadBudget())
+    if printed == shown:
+        return printed
+    if fmt and text.startswith("-") and shown == format_decimal(Decimal(0), fmt):
+        signed_zero = f"({shown})" if fmt["negative_style"] == "parens" else f"-{shown}"
+        if printed == signed_zero:
+            return printed
+    return text
 
 
 def _external_number_decimals(fmt: dict[str, Any] | None) -> int | None:
@@ -1568,33 +1702,59 @@ def _external_calc_within_bound(
             return False, f"Referenced field '{ref}' holds a non-numeric value."
         parsed_vals.append(Decimal("0") if parsed is None else parsed)
 
-    if af_fn == "PRD":
-        with localcontext() as ctx:
-            ctx.prec = 40
-            prod_mag = Decimal("1")
-            for v in parsed_vals:
-                prod_mag *= max(Decimal("1"), abs(v))
-            scaled = prod_mag * (Decimal(10) ** decimals)
-        if scaled > EXTERNAL_SUM_SCALED_LIMIT:
-            return False, "Product magnitude exceeds Acrobat safe binary64 range."
-        return True, None
+    return _external_values_within_bound(af_fn, parsed_vals, decimals)
 
-    if af_fn in ("MIN", "MAX"):
-        with localcontext() as ctx:
-            ctx.prec = 40
-            scaled = max(abs(v) for v in parsed_vals) * (Decimal(10) ** decimals)
-        if scaled > EXTERNAL_SUM_SCALED_LIMIT:
-            return False, f"{af_fn} magnitude exceeds Acrobat safe binary64 range."
-        return True, None
 
-    # SUM
-    total = sum((abs(v) for v in parsed_vals), Decimal("0"))
+def _external_values_within_bound(af_fn: str, vals: list[Decimal], decimals: int) -> tuple[bool, str | None]:
+    # The bounds are applied to the actual numbers that feed the calculation.
+    mags = [v.copy_abs() for v in vals]
     with localcontext() as ctx:
-        ctx.prec = 40
-        scaled = total * (Decimal(10) ** decimals) * len(refs)
-    if scaled > EXTERNAL_SUM_SCALED_LIMIT:
-        return False, "Sum magnitude exceeds Acrobat safe binary64 range."
+        ctx.prec = _EXACT_PRODUCT_PRECISION if af_fn == "PRD" else _EXACT_SUM_PRECISION
+        ctx.traps[Inexact] = True
+        if af_fn == "PRD":
+            bound = Decimal("1")
+            for mag in mags:
+                bound *= max(Decimal("1"), mag)
+            label = "Product"
+        elif af_fn in ("MIN", "MAX"):
+            bound = max(mags)
+            label = af_fn
+        else:
+            bound = sum(mags, Decimal("0")) * len(vals)
+            label = "Sum"
+        if bound.scaleb(decimals) > EXTERNAL_SUM_SCALED_LIMIT:
+            return False, f"{label} magnitude exceeds Acrobat safe binary64 range."
     return True, None
+
+
+def _evaluate_acrobat_exact(name: str, spec: dict[str, Any], fmt: dict[str, Any],
+                           vals: dict[str, Decimal | None]) -> Decimal:
+    info = _external_calc_script(spec, fmt, False, False)
+    if info is None:
+        _refuse("FORM_CALC_INVALID_SPEC", f"Field '{name}' has no supported Acrobat precision calculation.")
+    af_fn, _, refs = info
+    operands = [value if value is not None else Decimal("0") for value in (vals[ref] for ref in refs)]
+    try:
+        ok, reason = _external_values_within_bound(af_fn, operands, fmt["decimals"])
+        if not ok:
+            _refuse("FORM_CALC_OVERFLOW", f"Field '{name}': {reason}")
+        with localcontext() as ctx:
+            ctx.prec = _EXACT_PRODUCT_PRECISION if af_fn == "PRD" else _EXACT_SUM_PRECISION
+            ctx.traps[Inexact] = True
+            if af_fn == "PRD":
+                result = Decimal("1")
+                for value in operands:
+                    result *= value
+                    _check_magnitude(result, name)
+            elif af_fn == "MIN":
+                result = min(operands)
+            elif af_fn == "MAX":
+                result = max(operands)
+            else:
+                result = sum(operands, Decimal("0"))
+    except Inexact:
+        _refuse("FORM_CALC_OVERFLOW", f"Field '{name}' exceeds the supported exact calculation precision.")
+    return _check_magnitude(result, name)
 
 
 def _external_sum_within_bound(
@@ -1616,6 +1776,8 @@ def _external_field_reason(
     fmt: dict[str, Any],
     by_name: dict[str, dict[str, Any]],
     formats: dict[str, dict[str, Any]],
+    *,
+    check_bound: bool,
 ) -> tuple[str | None, str | None]:
     """Return (af_script, None) if locally eligible for Acrobat /AA /C, else (None, reason)."""
     if f.get("kind", "text") != "text":
@@ -1663,13 +1825,16 @@ def _external_field_reason(
             f"Product input decimal places ({total_ref_decimals}) exceed display decimals ({decimals}); "
             "Acrobat could round the result differently."
         )
-    ok, bound_reason = _external_calc_within_bound(af_fn, refs, decimals, by_name, formats)
-    if not ok:
-        return None, bound_reason or "Saved values fall outside Acrobat safe calculation bounds."
+    if check_bound:
+        ok, bound_reason = _external_calc_within_bound(af_fn, refs, decimals, by_name, formats)
+        if not ok:
+            return None, bound_reason or "Saved values fall outside Acrobat safe calculation bounds."
     return script, None
 
 
-def _analyze_external_calcs(fields: list[dict[str, Any]]) -> tuple[frozenset[str], dict[str, dict[str, Any]]]:
+def _analyze_external_calcs(
+    fields: list[dict[str, Any]], *, check_bound: bool = True,
+) -> tuple[frozenset[str], dict[str, dict[str, Any]]]:
     try:
         by_name: dict[str, dict[str, Any]] = {}
         for f in fields:
@@ -1697,7 +1862,8 @@ def _analyze_external_calcs(fields: list[dict[str, Any]]) -> tuple[frozenset[str
         reasons: dict[str, str] = {}
         eligible: set[str] = set()
         for name, spec in specs.items():
-            script, reason = _external_field_reason(name, by_name[name], spec, formats[name], by_name, formats)
+            script, reason = _external_field_reason(name, by_name[name], spec, formats[name], by_name, formats,
+                                                    check_bound=check_bound)
             if script is not None:
                 local_scripts[name] = script
                 eligible.add(name)
@@ -1756,6 +1922,66 @@ def describe_acrobat_calc_compatibility(fields: list[dict[str, Any]]) -> list[di
     except FormCalcError:
         order = list(details.keys())
     return [details[name] for name in order if name in details]
+
+
+def acrobat_action_dependencies(script: str) -> set[str]:
+    """Read operand names from the same strictly allowlisted grammar used for `/AA /C`."""
+    if not is_allowlisted_action_script("C", script):
+        return set()
+    match = _RE_AF_SIMPLE.fullmatch(script.strip())
+    assert match is not None
+    return set(re.findall(r'"([^"]+)"', match[2]))
+
+
+def acrobat_raw_chain_fields(fields: list[dict[str, Any]], saved_actions: dict[str, str],
+                             calculation_order: list[str], *,
+                             matching_formats: set[str] | None = None) -> frozenset[str]:
+    """Names whose saved precision can flow through a complete Acrobat calculation chain.
+
+    Match the effective saved actions and `/CO` against the declarative graph. Check numeric
+    bounds later on the operands as each calculation runs, after any stale totals are replaced.
+    An imported overridable field may carry an action when no override is active.
+    For typed precision, also require matching saved number format actions throughout the chain.
+    """
+    active = [{**f, "allow_override": False, "overridden": False} if f["name"] in saved_actions else f
+              for f in fields]
+    eligible, details = _analyze_external_calcs(active, check_bound=False)
+    if not eligible:
+        return frozenset()
+    specs = {f["name"]: normalize_calc_spec(f["calculation"]) for f in fields if f.get("calculation") is not None}
+    positions: dict[str, int] = {}
+    duplicate: set[str] = set()
+    for index, name in enumerate(calculation_order):
+        if name in positions:
+            duplicate.add(name)
+        positions[name] = index
+
+    dependents: dict[str, set[str]] = {}
+    for name, spec in specs.items():
+        for dep in spec["dependencies"]:
+            dependents.setdefault(dep, set()).add(name)
+    for name, script in saved_actions.items():
+        for dep in acrobat_action_dependencies(script):
+            dependents.setdefault(dep, set()).add(name)
+    trusted = {
+        name for name in eligible
+        if saved_actions.get(name) == details[name]["action"]
+        and name in positions and name not in duplicate
+        and (matching_formats is None or {name, *specs[name]["dependencies"]} <= matching_formats)
+        and all(positions.get(dep, len(calculation_order)) < positions[name]
+                for dep in specs[name]["dependencies"] if dep in specs)
+    }
+    changed = True
+    while changed:
+        changed = False
+        for name in sorted(trusted):
+            upstream = [d for d in specs[name]["dependencies"] if d in specs]
+            if any(d not in trusted for d in upstream) or not dependents.get(name, set()) <= trusted:
+                trusted.discard(name)
+                changed = True
+    inputs = {dep for name in trusted for dep in specs[name]["dependencies"] if dep not in specs}
+    inputs = {dep for dep in inputs if dependents[dep] <= trusted}
+    return frozenset(trusted | inputs)
 
 
 def is_allowlisted_action_script(key: str, script: str) -> bool:

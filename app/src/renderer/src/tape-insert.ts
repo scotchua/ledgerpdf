@@ -1,4 +1,4 @@
-import { formatAmount, tapeRunning, tapeRunningCents, updateTape, type Session, type Tape, type TapeEntry } from './session'
+import { formatAmount, tapeFitError, tapeRunning, tapeRunningCents, TAPE_FIT_ERROR, updateTape, type Session, type Tape, type TapeEntry } from './session'
 import { HISTORY_LIMIT, type HistoryStacks } from './tape-history'
 import { PASTE_MAX_ROWS, centsText, parsePasteText, sameEntrySet } from './tape-paste'
 
@@ -89,7 +89,7 @@ export function planTapeInsert(
   }
 }
 
-export type TapeInsertOutcome = 'inserted' | 'stale' | 'locked' | 'refused'
+export type TapeInsertOutcome = 'inserted' | 'stale' | 'locked' | 'refused' | 'too-large'
 
 export interface TapeInsertResult {
   outcome: TapeInsertOutcome
@@ -99,6 +99,7 @@ export interface TapeInsertResult {
 
 export function insertOutcomeMessage(outcome: TapeInsertOutcome): string {
   switch (outcome) {
+    case 'too-large': return TAPE_FIT_ERROR
     case 'locked': return INSERT_LOCKED
     case 'refused': return 'The amount could not be added. Nothing was added.'
     case 'stale': return 'The tape changed. Nothing was added. Open Insert before again to review.'
@@ -132,6 +133,7 @@ export function commitTapeInsert(
   if (!plan.ok) return refuse('refused')
   if (plan.preview.cents !== preview.cents) return refuse('stale')
   const entries = [...tape.entries.slice(0, preview.index), plan.preview.entry, ...tape.entries.slice(preview.index)]
+  if (tapeFitError({ ...tape, entries }, session.pages.find(page => page.id === tape.page))) return refuse('too-large')
   const next = updateTape(session, tape.id, { entries })
   if (next === session) return refuse('refused')
   return {

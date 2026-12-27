@@ -20,7 +20,12 @@ from ..geometry import PageGeom
 from .content_parser import inspect_page, resolve_page_geometry
 from .models import ImageObject, NativeEditRefusal, Rect, TextRun
 from .object_editor import _rotated_rect, insert_image_bytes
-from .paragraph_editor import _visual_pt_to_user, replace_paragraph_bytes, verify_edit_pixels
+from .paragraph_editor import (
+    _state_ops_of_empty_block,
+    _visual_pt_to_user,
+    replace_paragraph_bytes,
+    verify_edit_pixels,
+)
 from .textbox_editor import (
     _clone_dict,
     _rotated_bbox,
@@ -1075,7 +1080,7 @@ def replace_tagged_paragraph_bytes(
                 ops = pikepdf.parse_content_stream(s)
                 ranges = sorted([(o[1], o[2]) for o in occurrences[:-1] if o[0] == s_idx], reverse=True)
                 for rs, re_idx in ranges:
-                    ops = ops[:rs] + ops[re_idx:]
+                    ops = ops[:rs] + _state_ops_of_empty_block(ops[rs:re_idx]) + ops[re_idx:]
                 s.write(pikepdf.unparse_content_stream(ops))
             mutated_clean = True
 

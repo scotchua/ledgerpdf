@@ -33,6 +33,7 @@ let nextOpenDialog = null
 let nextSaveDialog = null
 let engineHook = null
 const engineCalls = []
+let diApprovedRoots = []
 
 function makeDeferred() {
   let resolve
@@ -395,7 +396,7 @@ try {
   registerDocumentPropertiesIpc(common)
   registerFormCopyIpc(common)
   registerPdfToolsIpc(common)
-  registerDocumentIntelligenceIpc({ ...common, openedFiles: () => allowedInputs, defaultDir: async () => root, stateDir: () => path.join(root, 'docintel-state') })
+  registerDocumentIntelligenceIpc({ ...common, readApprovedRoots: async () => diApprovedRoots, openedFiles: () => allowedInputs, defaultDir: async () => root, stateDir: () => path.join(root, 'docintel-state') })
   registerComparePagesIpc(common)
   registerFormAuthorIpc(common)
 
@@ -704,7 +705,27 @@ try {
     args: { path: native(fileDiMut) }
   })
   assert.equal(diAfterMut.ok, false)
-  assert.equal(diAfterMut.error.code, 'NO_APPROVED_ROOTS', 'mutated openOriginal grant must be revoked')
+  assert.equal(diAfterMut.error.code, 'STALE_OPEN_ORIGINAL', 'mutated openOriginal grant must be refused')
+  assert.match(diAfterMut.error.message, /changed/i)
+
+  // CX50-8: An approved folder cannot substitute for the original's revision.
+  diApprovedRoots = [native(folderA)]
+  const extract = () => invoke('documentIntelligence:invoke', {
+    tool: 'document_tables_extract', args: { path: diSel.path }
+  })
+  assert.equal((await extract()).ok, true)
+  const sentDigest = engineCalls.at(-1).args.expected_sha256
+  const engineCount = engineCalls.length
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const result = await invoke('documentIntelligence:invoke', {
+      tool: 'document_tables_extract', args: { path: native(fileDiMut) }
+    })
+    assert.equal(result.ok, false, 'the approved folder bypassed the changed original')
+    assert.match(result.error.message, /changed/i)
+  }
+  assert.equal(engineCalls.length, engineCount, 'a changed PDF reached the engine')
+  assert.equal(sentDigest, shaB)
+  diApprovedRoots = []
 
   // 8. Symlink swap: symlink initially points to target1.pdf when person opens it, then retargeted to target2.pdf.
   const symTarget1 = path.join(folderA, 'SymTarget1.pdf')
