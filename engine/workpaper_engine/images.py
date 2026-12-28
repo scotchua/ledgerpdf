@@ -243,6 +243,13 @@ def image_to_pdf(path: str | Path) -> pikepdf.Pdf:
 def probe_image(path: str | Path) -> dict:
     """Same wire shape as probe_pdf, so the app can treat both alike."""
     spec = image_page(path)
+    # A cut-off picture has a good header, and would only fail later, at Save.
+    with Image.open(path) as img:
+        try:
+            img.load()
+        except (OSError, SyntaxError, ValueError) as error:
+            raise ValueError("this picture is damaged or incomplete. Open it in another program, "
+                             "save a new copy, then add that.") from error
     return {
         "path": str(path),
         "kind": "image",

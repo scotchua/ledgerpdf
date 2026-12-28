@@ -2741,10 +2741,10 @@ export default function App(): React.JSX.Element {
           const clean = r.check_problems.length === 0
           setStatus(
             flatten
-              ? `Copy for sending saved to ${baseName(out)} — ${r.pages} pages, ${r.marks} mark(s) printed on permanently${
+              ? `Copy for sending saved to ${baseName(out)} — ${r.pages} page${r.pages === 1 ? '' : 's'}, ${r.marks} mark(s) printed on permanently${
                   r.accessible ? ' · PDF/UA tags written (conformance pending independent veraPDF validation)' : ''
                 }`
-              : `Saved ${baseName(out)} — ${r.pages} pages${
+              : `Saved ${baseName(out)} — ${r.pages} page${r.pages === 1 ? '' : 's'}${
                   clean ? '' : ` · ${r.check_problems.length} validation warning(s)`
                 }`
           )

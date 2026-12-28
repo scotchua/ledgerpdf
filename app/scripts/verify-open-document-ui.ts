@@ -173,7 +173,7 @@ for (const raw of ['ValueError: /Users/someone/Clients/file.pdf: bad xref', "Key
   'Traceback (most recent call last):', 'RuntimeError: C:\\Users\\someone\\file.pdf failed', 'SOME_CODE'])
   assert.ok(!/Error|Traceback|Users|SOME_CODE|[{}]/.test(plainError(ipc(raw), FALLBACK)), raw)
 for (const raw of ['Could not open file:///Users/x/a.pdf', 'path=/Users/x/a.pdf', 'Missing ~/Clients/x/a.pdf',
-  'Missing C:/Users/x/a.pdf', String.raw`Missing \\server\share\a.pdf`, 'password=synthetic'])
+  'Missing C:/Users/x/a.pdf', String.raw`Missing \\server\share\a.pdf`, 'password=synthetic', 'BadZipFile: File is not a zip file'])
   assert.equal(plainError(raw, FALLBACK), FALLBACK, raw)
 assert.equal(plainError('The output is not encrypted. The disk is full.', FALLBACK), 'The output is not encrypted. The disk is full.')
 assert.equal(plainError('ModuleNotFoundError: No module named cv2', FALLBACK), MISSING_PART_MESSAGE)

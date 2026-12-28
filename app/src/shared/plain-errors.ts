@@ -3,7 +3,7 @@
 const IPC_PREFIX = /^Error invoking remote method '[^']*': (?:Error: )?/
 const CLASS_PREFIX = /^([A-Za-z_][\w.]*(?:Error|Exception|Refusal|Warning)): */
 const CODE_PREFIX = /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+(?:: *|$)/
-const TECHNICAL = /Traceback|\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b|\b\w+(?:Error|Exception)\b|(?:^|[\s'"(=:])~?(?:\/[^\s/]+){2,}|file:\/\/|[A-Za-z]:[\\/]|\\\\\w|\bpassword\s*[=:]|[{[]\s*["'{]|\\n/
+const TECHNICAL = /Traceback|\bBadZipFile\b|\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b|\b\w+(?:Error|Exception)\b|(?:^|[\s'"(=:])~?(?:\/[^\s/]+){2,}|file:\/\/|[A-Za-z]:[\\/]|\\\\\w|\bpassword\s*[=:]|[{[]\s*["'{]|\\n/
 const LOCKED = /PasswordError|invalid password|password[- ]protected|(?<!\bnot )\bencrypted\b|_ENCRYPTED\b/i
 const MISSING_PART = /ModuleNotFoundError|ImportError|No module named/
 

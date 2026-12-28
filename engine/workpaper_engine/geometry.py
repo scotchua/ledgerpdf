@@ -57,6 +57,38 @@ class PageGeom:
         return (self.crop_w, self.crop_h)
 
 
+def _whole_box(page_obj, key: str) -> list[float] | None:
+    """A page box with its corners in order, or None if it is missing, broken or empty."""
+    try:
+        x0, y0, x1, y1 = (float(v) for v in page_obj[key])
+    except (KeyError, AttributeError, TypeError, ValueError):
+        return None
+    box = [min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)]
+    return box if all(map(math.isfinite, box)) and box[0] < box[2] and box[1] < box[3] else None
+
+
+def visible_box(page_obj) -> list[float]:
+    """The part of the page a viewer shows, in user space.
+
+    Viewers cut a CropBox off at the paper (the MediaBox) and take its corners
+    in either order. A page with no usable paper size is shown as US Letter.
+    The app draws pages by the same rules, so a mark lands where it was placed.
+    """
+    media = _whole_box(page_obj, "/MediaBox") or [0.0, 0.0, 612.0, 792.0]
+    crop = _whole_box(page_obj, "/CropBox") or media
+    shown = [max(crop[0], media[0]), max(crop[1], media[1]), min(crop[2], media[2]), min(crop[3], media[3])]
+    return shown if shown[0] < shown[2] and shown[1] < shown[3] else media
+
+
+def page_rotation(page_obj) -> int:
+    """The page's own turn: 0, 90, 180 or 270. Viewers ignore any other angle."""
+    try:
+        turn = float(page_obj.get("/Rotate", 0))
+    except (AttributeError, TypeError, ValueError):
+        return 0
+    return int(turn) % 360 if turn % 90 == 0 else 0
+
+
 def page_geom(page_obj) -> PageGeom:
     """Geometry of one page, from its PDF dictionary.
 
@@ -64,10 +96,7 @@ def page_geom(page_obj) -> PageGeom:
     the CropBox and /Rotate through here, so a word's coordinates and a tick's
     coordinates cannot mean different things.
     """
-    media = [float(v) for v in page_obj.MediaBox]
-    crop = [float(v) for v in page_obj.CropBox] if "/CropBox" in page_obj else media
-    rotate = int(page_obj.get("/Rotate", 0))
-    return PageGeom(crop=tuple(crop), rotate=rotate)
+    return PageGeom(crop=tuple(visible_box(page_obj)), rotate=page_rotation(page_obj))
 
 
 # ---------------------------------------------------------------- page crops
