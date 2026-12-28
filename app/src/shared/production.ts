@@ -673,7 +673,7 @@ export interface ProductionPreferences {
 }
 
 export const DEFAULT_PRODUCTION_PREFS: ProductionPreferences = {
-  theme: 'dark',
+  theme: 'light',
   recentProfile: 'office',
   recentWorkflow: 'optimize-financial-statements-email',
   recentPreflight: 'pdfa-2b'

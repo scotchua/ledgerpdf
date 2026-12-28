@@ -1284,6 +1284,9 @@ export function NativeEditorWorkspace({ binderPage = null, onClose, onUnsavedCha
         )}
 
         <div className="ne-queue-status" role="status">
+          {page && operations.length === 0 && !savedResult && (
+            <div className="ne-queue-empty">No changes yet. Click text or an object on the page to edit it.</div>
+          )}
           {operations.length > 0 && !savedResult && (
             <div className="ne-banner ne-banner-info">
               <span>

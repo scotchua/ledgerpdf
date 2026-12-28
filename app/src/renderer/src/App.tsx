@@ -4730,9 +4730,9 @@ export default function App(): React.JSX.Element {
         <button onClick={redo} title={`Redo  ${MOD}⇧Z`}>
           ↷
         </button>
-        <span className="spacer" />
-        {/* Add sits with Open and Save: they are the file verbs, and it was
-            stranded at the far left away from the two it belongs with. */}
+        {/* Add, Open and Save are the file verbs. They wrap as one group, so a
+            narrow window never leaves one of them alone on a second row. */}
+        <span className="toolbar-file">
         <button
           onClick={addViaDialog}
           disabled={busy}
@@ -4752,6 +4752,7 @@ export default function App(): React.JSX.Element {
           saveHint={`Save this binder  ${MOD}S    (${MOD}⇧S to save it under a new name)`}
           sendHint={`Save a copy for a client or a file room. Marks are printed on permanently and it cannot be reopened for editing.  ${MOD}E`}
         />
+        </span>
         </div>
         <button type="button" className="touch-compare-menu" onClick={openCompare}>Compare pages…</button>
         <button type="button" className="touch-doc-intel-menu" onClick={openDocIntel}>Document Intelligence…</button>

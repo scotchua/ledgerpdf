@@ -127,8 +127,11 @@ body {
   margin: 0 2px;
 }
 
-.toolbar .spacer {
-  flex: 1;
+.toolbar .toolbar-file {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
 }
 
 /* Find, Edit a copy, PDF tools and Review binder (with its count). The row
@@ -5947,6 +5950,7 @@ button.preflight-anyway.armed:hover:not(:disabled) {
   font-size: 12px;
 }
 .ne-queue-status > .ne-banner { flex: 1; }
+.ne-queue-empty { flex: 1; display: flex; align-items: center; padding: 0 14px; color: var(--muted, #4b5563); }
 .ne-main-split { flex: 1; display: flex; min-height: 0; }
 .ne-canvas-area {
   flex: 1;
