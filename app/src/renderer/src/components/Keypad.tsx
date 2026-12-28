@@ -35,6 +35,7 @@ import {
   TAPE_SIZE_MIN,
   TAPE_SIZE_STEP,
   formatAmount,
+  formatTapeAmount,
   parseAmount,
   tapeRunning,
   tapeSourceAvailable,
@@ -69,15 +70,18 @@ import {
  */
 function AmountCell({
   value,
+  printed,
   onCommit,
   disabled = false
 }: {
   value: number
+  /** The figure as the tape prints it. */
+  printed: string
   onCommit: (v: number) => void
   disabled?: boolean
 }): React.JSX.Element {
   const [draft, setDraft] = useState<string | null>(null)
-  const shown = draft ?? formatAmount(value)
+  const shown = draft ?? printed
 
   const commit = (): void => {
     if (draft === null) return
@@ -492,10 +496,10 @@ export function Keypad({
           return <button key={index} type="button" className="kp-review-source"
             data-origin-tape={tape.id} data-origin-line={index} data-origin-surface="review"
             onClick={() => entry.source ? onJumpSource(entry.source, { tapeId: tape.id, index, entry, surface: 'review' }) : openRowSource(index)}
-            aria-label={`Line ${index + 1}, ${label}, ${entry.op} ${formatAmount(entry.value)}, ${entry.source ? 'view printed figure' : 'link source'}`}>
+            aria-label={`Line ${index + 1}, ${label}, ${entry.op} ${formatTapeAmount(entry, index === 0)}, ${entry.source ? 'view printed figure' : 'link source'}`}>
             <span className="kp-review-name">Line {index + 1} · {label}{entry.addedBy === 'agent' &&
               <span className="kp-agent-attribution" aria-label="Added by agent"> · AI added</span>}</span>
-            <strong>{entry.op} {formatAmount(entry.value)}</strong>
+            <strong>{entry.op} {formatTapeAmount(entry, index === 0)}</strong>
             <span className="kp-review-view">{entry.source ? 'View source' : 'Link source'}</span>
           </button>
         })}
@@ -525,7 +529,7 @@ export function Keypad({
               placeholder="—"
               onChange={(ev) => onEditEntry(i, { note: ev.target.value })}
             />
-            <AmountCell value={e.value} disabled={locked} onCommit={(v) => onEditEntry(i, { value: v })} />
+            <AmountCell value={e.value} printed={formatTapeAmount(e, i === 0)} disabled={locked} onCommit={(v) => onEditEntry(i, { value: v })} />
             <button
               className="kp-op"
               disabled={locked}
@@ -807,7 +811,7 @@ export function Keypad({
               onKeyDown={(event) => { if (event.key !== 'Escape') event.stopPropagation() }}
             >
               {insert.entries.map((entry, i) => (
-                <option key={i} value={i}>Line {section} - {i + 1}: {entry.op} {formatAmount(entry.value)}</option>
+                <option key={i} value={i}>Line {section} - {i + 1}: {entry.op} {formatTapeAmount(entry, i === 0)}</option>
               ))}
             </select>
             <label htmlFor="kp-insert-amount">Missing amount (negative to subtract)</label>
@@ -829,7 +833,7 @@ export function Keypad({
             />
             <p id="kp-insert-summary" className="kp-insert-summary" role="status" aria-live="polite">
               {insertPlan?.ok
-                ? `Adds ${insertPlan.preview.entry.op} ${formatAmount(insertPlan.preview.entry.value)} before line ${section} - ${insert.index + 1}. Total ${insertPlan.preview.beforeText} becomes ${insertPlan.preview.totalText}.`
+                ? `Adds ${insertPlan.preview.entry.op} ${formatTapeAmount(insertPlan.preview.entry, insert.index === 0)} before line ${section} - ${insert.index + 1}. Total ${insertPlan.preview.beforeText} becomes ${insertPlan.preview.totalText}.`
                 : insertPlan?.message}
             </p>
             <div className="kp-insert-actions">

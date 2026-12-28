@@ -188,6 +188,7 @@ import {
   tapeTotal,
   tapeRunningCents,
   tapeSize,
+  rotationTapeError,
   tapeFitError,
   tapeSourceIdentity,
   tapeSourceAvailable,
@@ -3936,6 +3937,8 @@ registerTool(
   async ({ pageIds, degrees }) => {
     if (degrees % 90 !== 0) return fail('degrees must be a multiple of 90')
     const present = new Set(session.pages.map((p) => p.id))
+    const cutOff = rotationTapeError(session, pageIds, degrees)
+    if (cutOff) return fail(cutOff)
     session = rotatePages(session, pageIds, degrees)
     mutating('rotate_pages', `Rotated ${pageIds.length} page(s) by ${degrees}°`, true, undefined,
       { kind: 'rotate', pageIds: pageIds.filter((id) => present.has(id)), degrees })

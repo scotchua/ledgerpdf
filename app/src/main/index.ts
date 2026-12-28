@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { existsSync, realpathSync } from 'node:fs'
+import { createReadStream, existsSync, realpathSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -352,6 +352,25 @@ const allowedOutputs = new Set<string>()
 const allowedSessions = new Set<string>()
 /** binder path -> its de-marked working copy, for cleanup on close. */
 const openWorkingCopies = new Map<string, string>()
+/**
+ * The bytes of each open binder as this app last read or wrote them. Save
+ * replaces the file only while it still holds those bytes, so a newer version
+ * another program or a sync put there is never lost.
+ */
+const knownBinderBytes = new Map<string, string>()
+const BINDER_CHANGED =
+  'Another program changed this binder after you opened it, so LedgerPDF did not save over it. ' +
+  'Use Save As with a new name to keep both versions.'
+
+async function sha256OfFile(file: string): Promise<string | undefined> {
+  try {
+    const hash = createHash('sha256')
+    for await (const chunk of createReadStream(file)) hash.update(chunk as Buffer)
+    return hash.digest('hex')
+  } catch {
+    return undefined
+  }
+}
 /** binder path -> the cross-process lease held for as long as it is open. */
 const binderLocks = new Map<string, BinderLease>()
 const closingBinders = new Map<string, Promise<void>>()
@@ -420,6 +439,7 @@ async function releaseBinder(binder: string, preserveAutosave = false): Promise<
   if (!openWorkingCopies.has(absolute) && !binderLocks.has(absolute)) return
   const working = openWorkingCopies.get(absolute)
   openWorkingCopies.delete(absolute)
+  knownBinderBytes.delete(absolute)
   const cleanup = Promise.all([
     working ? rm(working, { force: true }).catch(() => {}) : Promise.resolve(),
     orderRecovery(absolute, async () => {
@@ -861,6 +881,9 @@ async function openBinderAt(target: string): Promise<unknown> {
       if (claimed.acquired) await releaseBinderLease(target)
     }
 
+    // Measured before the engine reads it: a change in between then stops a
+    // later save instead of slipping through.
+    const openedBytes = await sha256OfFile(target)
     const opened = await runEngine({ cmd: 'open_binder', path: target })
     if (!opened.ok) {
       await releaseFailedOpen()
@@ -872,6 +895,7 @@ async function openBinderAt(target: string): Promise<unknown> {
       flattened?: boolean
       payload_intact?: boolean
       geometry_matches?: boolean
+      pages_reordered?: boolean
       changed_evidence_page_ids?: string[]
       changed_linked_evidence_page_ids?: string[]
       session?: unknown
@@ -916,6 +940,7 @@ async function openBinderAt(target: string): Promise<unknown> {
     await hideFromUser(working)
     authorizeOpenedInput(working)
     openWorkingCopies.set(target, working)
+    if (openedBytes) knownBinderBytes.set(target, openedBytes)
     void rememberBinder(app.getPath('userData'), target).catch(() => {})
 
     // An autosave sibling newer than the binder means the app closed without a
@@ -948,6 +973,7 @@ async function openBinderAt(target: string): Promise<unknown> {
       session: info.session,
       payloadIntact: info.payload_intact === true,
       geometryMatches: info.geometry_matches === true,
+      pagesReordered: info.pages_reordered === true,
       uncroppedPages: uncroppedPages((cleaned as { result?: unknown }).result),
       changedEvidencePageIds: Array.isArray(info.changed_evidence_page_ids)
         ? info.changed_evidence_page_ids.filter((id): id is string => typeof id === 'string')
@@ -1408,15 +1434,23 @@ function registerIpc(): void {
   })
 
   let testSaveIndex = 0
+  const chosen = async (abs: string): Promise<string> => {
+    allowedOutputs.add(abs)
+    // Picking the open binder's own name in the save window is the person's
+    // yes to replacing the version that is on disk now.
+    if (knownBinderBytes.has(abs)) {
+      const current = await sha256OfFile(abs)
+      if (current) knownBinderBytes.set(abs, current)
+    }
+    return abs
+  }
   ipcMain.handle('dialog:saveBinderAs', async (_e, suggested: unknown) => {
     assertTrustedIpc(_e)
     if (isDev && backgroundTest && process.env.WPT_DEV_BINDER_SAVE_SEQUENCE) {
       const choices: unknown = JSON.parse(process.env.WPT_DEV_BINDER_SAVE_SEQUENCE)
       const next = Array.isArray(choices) ? choices[testSaveIndex++] : null
       if (typeof next !== 'string' || !next) return null
-      const target = path.resolve(next)
-      allowedOutputs.add(target)
-      return target
+      return chosen(path.resolve(next))
     }
     if (isDev && backgroundTest && process.env.WPT_DEV_BOOKMARK_INDEX_SAVE) {
       const scripted = path.resolve(process.env.WPT_DEV_BOOKMARK_INDEX_SAVE)
@@ -1439,9 +1473,7 @@ function registerIpc(): void {
       filters: [{ name: 'PDF', extensions: ['pdf'] }]
     })
     if (res.canceled || !res.filePath) return null
-    const abs = path.resolve(res.filePath)
-    allowedOutputs.add(abs)
-    return abs
+    return chosen(path.resolve(res.filePath))
   })
 
   ipcMain.handle('engine:export', async (_e, spec: unknown) => {
@@ -1469,8 +1501,18 @@ function registerIpc(): void {
     let result: Awaited<ReturnType<typeof runEngine>>
     let succeeded = false
     try {
-      result = await runEngine({ cmd: 'export', binder: { ...s, output } })
+      const known = retain && existsSync(output) ? knownBinderBytes.get(output) : undefined
+      const { output_guard: _notFromTheWindow, ...binder } = s
+      result = await runEngine({ cmd: 'export', binder: { ...binder, output,
+        ...(known ? { output_guard: { sha256: known } } : {}) } })
       succeeded = result.ok
+      if (result.ok && retain) {
+        const written = (result as { result?: { output_sha256?: unknown } }).result?.output_sha256
+        if (typeof written === 'string') knownBinderBytes.set(output, written)
+        else knownBinderBytes.delete(output)
+      } else if (!result.ok && known && (result as EngineErr).error.includes('export destination changed')) {
+        result = { ok: false, error: BINDER_CHANGED }
+      }
     } finally {
       // A working binder keeps its lease until it is closed. Flattened copies
       // and failed Save As attempts need only a write-duration lock.
@@ -1899,7 +1941,7 @@ function registerIpc(): void {
 
   ipcMain.handle(
     'session:chooseAutosave',
-    async (event, binder: unknown, savedAt: unknown, recoverable: unknown) => {
+    async (event, binder: unknown, savedAt: unknown, recoverable: unknown, notRestored: unknown) => {
       assertTrustedIpc(event)
       const target = openedBinderPath(binder)
       const canRecover = recoverable === true
@@ -1923,7 +1965,7 @@ function registerIpc(): void {
           message: `${path.basename(target)} has unsaved work that this version cannot safely restore.`,
           detail:
             `${when ? `Autosaved ${when}. ` : ''}` +
-            'Its page order, rotations, added or removed pages, or bookmarks differ from the saved binder. ' +
+            'Its pages cannot be matched to the saved binder. ' +
             'Cancel preserves the recovery file. Open the last saved binder only if you intend to discard those unsaved changes.',
           buttons: ['Cancel', 'Open saved binder and discard recovery'],
           defaultId: 0,
@@ -1939,6 +1981,8 @@ function registerIpc(): void {
         message: `${path.basename(target)} has unsaved changes from a previous LedgerPDF session.`,
         detail:
           `${when ? `Autosaved ${when}. ` : ''}` +
+          (typeof notRestored === 'string' && notRestored
+            ? `Everything can be recovered except ${notRestored.slice(0, 200)}. ` : '') +
           'Recover them and Save to make them permanent, or open the last saved binder and discard them.',
         buttons: ['Recover unsaved changes', 'Open saved binder', 'Cancel'],
         defaultId: 0,

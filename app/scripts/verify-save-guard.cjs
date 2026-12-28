@@ -1,0 +1,103 @@
+// Drive the compiled app hidden through the ways unsaved or outside work was lost:
+// a mark that came back after Undo and a crash, and a Save that replaced a newer
+// file another program had written. Synthetic PDF only.
+//
+//   npm run verify:save-guard
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
+const assert = require('node:assert/strict')
+const { setTimeout: delay } = require('node:timers/promises')
+const { pathToFileURL } = require('node:url')
+const electron = require('electron')
+
+if (!process.versions.electron) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ledgerpdf-guard-'))
+  try {
+    const pdf = path.join(dir, 'source.pdf')
+    fs.copyFileSync('../spike/fixtures/fixture_b.pdf', pdf)
+    const binder = path.join(dir, 'Binder.pdf')
+    const result = require('node:child_process').spawnSync(electron, [__filename], {
+      stdio: 'inherit', timeout: 90000, killSignal: 'SIGKILL',
+      env: { ...process.env, GUARD_DIR: dir, WPT_DEV_SHOW_WINDOW: '0', WPT_DEV_OPEN: pdf,
+        WPT_DEV_BINDER_SAVE_SEQUENCE: JSON.stringify([binder, binder]),
+        WPT_DEV_USERDATA: path.join(dir, 'profile'),
+        ELECTRON_RENDERER_URL: pathToFileURL(path.resolve('out/renderer/index.html')).href }
+    })
+    if (result.error) throw result.error
+    assert.equal(result.status, 0)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 })
+  }
+} else {
+  assert(process.env.WPT_DEV_USERDATA && process.env.WPT_DEV_SHOW_WINDOW === '0')
+  electron.app.once('browser-window-created', (_, win) => {
+    win.webContents.once('did-finish-load', () => run(win).then(() => electron.app.exit(0),
+      (error) => { console.error(error); electron.app.exit(1) }))
+  })
+  require('../out/main/index.js')
+}
+
+async function run(win) {
+  const dir = process.env.GUARD_DIR
+  const binder = path.join(dir, 'Binder.pdf')
+  const recovery = path.join(dir, '.Binder.wpt-recovery.json')
+  const js = (code) => win.webContents.executeJavaScript(code)
+  const failures = []
+  const check = (name, ok, detail) => {
+    console.log(`${ok ? 'PASS' : 'FAIL'} ${name}${ok || detail === undefined ? '' : ' ' + JSON.stringify(detail)}`)
+    if (!ok) failures.push(name)
+  }
+  const until = async (what, condition, tries = 200) => {
+    for (let i = 0; i < tries; i++) {
+      if (await condition()) return
+      await delay(50)
+    }
+    throw new Error(`Timed out waiting for ${what}. Status: ${await status()}`)
+  }
+  const status = () => js('document.querySelector(".statusbar")?.innerText ?? ""')
+  const says = (words) => until(words, async () => (await status()).includes(words))
+  const act = (action) => win.webContents.send('menu:action', action)
+
+  await until('three pages', () => js('document.querySelectorAll(".page-slot").length === 3'))
+  act('save')
+  await until('the first save', async () => fs.existsSync(binder) && (await status()).includes('Saved Binder.pdf'))
+
+  // ---- Undo back to the saved version leaves nothing for a crash to bring back
+  act('rotate-right')
+  await until('the autosave', () => fs.existsSync(recovery))
+  act('undo')
+  await until('Undo', async () => (await status()).includes('Undo'))
+  await until('the stale autosave to go', () => !fs.existsSync(recovery), 60).catch(() => {})
+  check('undoing to the saved version removes the autosave', !fs.existsSync(recovery))
+
+  // ---- a newer file from another program is never replaced by Save
+  const mine = fs.readFileSync(binder)
+  const newer = Buffer.concat([mine, Buffer.from('\n% a newer version from another program\n')])
+  fs.writeFileSync(binder, newer)
+  act('rotate-right')
+  await says('Rotated')
+  act('save')
+  await until('the save to settle', async () => /Another program changed|Saved Binder/.test(await status()))
+  check('Save leaves the newer file alone and says why',
+    fs.readFileSync(binder).equals(newer) && /Another program changed this binder/.test(await status()), await status())
+
+  // ---- picking the same name in the save window is a yes to replacing it
+  act('save-as')
+  await until('Save As', async () => !fs.readFileSync(binder).equals(newer), 120).catch(() => {})
+  check('Save As to the same name replaces it', !fs.readFileSync(binder).equals(newer), await status())
+  await says('Saved Binder.pdf')
+  act('rotate-right')
+  await says('Rotated')
+  const before = fs.readFileSync(binder)
+  act('save')
+  await until('an ordinary save', async () => !fs.readFileSync(binder).equals(before), 120).catch(() => {})
+  check('ordinary saves carry on afterwards', !fs.readFileSync(binder).equals(before), await status())
+  fs.rmSync(binder)
+  act('rotate-right')
+  await says('Rotated')
+  act('save')
+  await until('a save after the file was removed', () => fs.existsSync(binder), 120).catch(() => {})
+  check('Save writes the binder again if its file was removed', fs.existsSync(binder), await status())
+  assert.deepEqual(failures, [])
+}

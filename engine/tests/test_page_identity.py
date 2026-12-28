@@ -1,0 +1,87 @@
+"""Marks stay with their physical page when another program changes the page order."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pikepdf
+import pytest
+from pikepdf import Array
+
+from workpaper_engine.binder import export_binder
+from workpaper_engine.session_store import WPT_PAGE, clean_copy, read_session
+
+
+def _binder(tmp_path: Path, sizes=((612, 792), (612, 792), (612, 792)), **extra) -> Path:
+    source, out = tmp_path / "source.pdf", tmp_path / "Binder.pdf"
+    with pikepdf.new() as pdf:
+        for size in sizes:
+            pdf.add_blank_page(page_size=size)
+        pdf.save(source)
+    pages = [{"id": f"pg_{i}", "source": "s", "index": i, "rotate": 0, "w": w, "h": h}
+             for i, (w, h) in enumerate(sizes)]
+    tick = {"kind": "tick", "page": "pg_0", "nx": 0.2, "ny": 0.3, "size": 16}
+    session = {"formatVersion": 16, "seq": 3, "pages": pages, "marks": [{"id": "m", **tick}],
+               "sources": [{"id": "s", "name": "source.pdf", "kind": "pdf", "path": str(source),
+                            "nPages": len(sizes), "outline": []}]}
+    export_binder({"output": str(out), "sources": {"s": str(source)}, "pages": pages, "annotations": [tick],
+                   **({} if extra.get("flatten") else {"session": session}), **extra})
+    return out
+
+
+def _reorder(path: Path, order: list[int]) -> None:
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        kids = list(pdf.Root.Pages.Kids)
+        pdf.Root.Pages.Kids = Array([kids[i] for i in order])
+        pdf.save(path)
+
+
+@pytest.mark.parametrize("sizes", [((612, 792),) * 3, ((612, 792), (792, 612), (400, 400))])
+def test_marks_follow_pages_reordered_elsewhere(tmp_path: Path, sizes):
+    path = _binder(tmp_path, sizes)
+    _reorder(path, [2, 0, 1])
+    with pikepdf.open(path) as pdf:
+        found = read_session(pdf)
+        marked = [i for i, page in enumerate(pdf.pages) if "/Annots" in page.obj]
+    ids = [page["id"] for page in found["session"]["pages"]]
+    assert ids == ["pg_2", "pg_0", "pg_1"]
+    assert marked == [ids.index(found["session"]["marks"][0]["page"])] == [1]
+    assert found["pages_reordered"] is True and found["geometry_matches"] is True
+
+
+def test_untouched_binder_reports_no_reorder(tmp_path: Path):
+    with pikepdf.open(_binder(tmp_path)) as pdf:
+        found = read_session(pdf)
+    assert found["pages_reordered"] is False and found["geometry_matches"] is True
+
+
+def test_a_replaced_page_is_flagged(tmp_path: Path):
+    """Same size, same count, but the marked page is a different sheet."""
+    path = _binder(tmp_path)
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        del pdf.pages[1]
+        pdf.add_blank_page(page_size=(612, 792))
+        pdf.save(path)
+    with pikepdf.open(path) as pdf:
+        assert read_session(pdf)["geometry_matches"] is False
+
+
+def test_an_older_binder_without_page_names_still_opens(tmp_path: Path):
+    path = _binder(tmp_path)
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        for page in pdf.pages:
+            del page.obj[WPT_PAGE]
+        pdf.save(path)
+    with pikepdf.open(path) as pdf:
+        found = read_session(pdf)
+    assert found["geometry_matches"] is True and found["pages_reordered"] is False
+
+
+def test_page_names_never_leave_in_a_copy_to_send(tmp_path: Path):
+    working = tmp_path / "working.pdf"
+    clean_copy(str(_binder(tmp_path)), str(working))
+    out = tmp_path / "copy.pdf"
+    export_binder({"output": str(out), "sources": {"b": str(working)}, "flatten": True,
+                   "pages": [{"id": "x", "source": "b", "index": 1, "rotate": 0}]})
+    with pikepdf.open(out) as pdf:
+        assert all(WPT_PAGE not in page.obj for page in pdf.pages)

@@ -814,6 +814,7 @@ def export_binder(spec: dict) -> dict:
             #     session inside it. Step 6 re-embeds a fresh one when the save
             #     is a working save.
             session_store.strip_embedded_session(out)
+            session_store.stamp_page_ids(out, None)
 
             # 2b. Normalize pre-existing annotations on imported pages: repoint /P
             #    at the new page so no annotation references its old document.
@@ -1085,6 +1086,7 @@ def export_binder(spec: dict) -> dict:
         # read-only fd raises EBADF, where POSIX is happy to flush one.
         with temp_output.open("rb+") as handle:
             os.fsync(handle.fileno())
+        output_sha256 = fingerprint_file(str(temp_output))["sha256"]
         os.replace(temp_output, output)
         try:
             directory_fd = os.open(output.parent, os.O_RDONLY)
@@ -1099,6 +1101,7 @@ def export_binder(spec: dict) -> dict:
 
     return {
         "output": str(output),
+        "output_sha256": output_sha256,
         "pages": n_pages,
         "marks": n_marks,
         "flattened": flatten,

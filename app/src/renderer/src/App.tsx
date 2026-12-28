@@ -139,6 +139,7 @@ import {
   setLegend,
   baseName,
   formatAmount,
+  formatTapeAmount,
   tapeTotal,
   deletePages,
   movePages,
@@ -150,6 +151,7 @@ import {
   parseAmount,
   recoverBinderAutosave,
   rebindToBinder,
+  rotationTapeError,
   tapeFitError,
   tapeKeyPress,
   toTapeEntry,
@@ -1240,6 +1242,8 @@ export default function App(): React.JSX.Element {
   const rotatePageIds = useCallback(
     (ids: string[], delta: number) => {
       if (!ids.length) return
+      const cutOff = rotationTapeError(session, ids, delta)
+      if (cutOff) return setStatus(cutOff)
       apply(rotatePages(session, ids, delta), `Rotated ${ids.length} page(s).`)
     },
     [session, apply]
@@ -2124,7 +2128,7 @@ export default function App(): React.JSX.Element {
       const after = tapeKeyPress(before, key)
       if (after === before) {
         // The one refusal worth explaining rather than ignoring.
-        if ((key === '=' || key === 'Enter') && tapeOp === '÷' && parseAmount(tapeBuffer) === 0) {
+        if (tapeOp === '÷' && parseAmount(tapeBuffer) === 0) {
           setStatus('Cannot divide by zero.')
         }
         return
@@ -2141,8 +2145,8 @@ export default function App(): React.JSX.Element {
         const note =
           after.entries.length < before.entries.length
             ? `Line removed — total ${total}`
-            : `${after.entries[after.entries.length - 1].op} ${formatAmount(
-                after.entries[after.entries.length - 1].value
+            : `${after.entries[after.entries.length - 1].op} ${formatTapeAmount(
+                after.entries[after.entries.length - 1], after.entries.length === 1
               )} — total ${total}`
         apply(updateTape(session, id, { entries: after.entries }), note)
       }
@@ -2673,9 +2677,20 @@ export default function App(): React.JSX.Element {
    * clean close, so its presence at open time means the app did not close
    * cleanly. This is the invisible scratch file, not a second document.
    */
+  const autosavedBinder = useRef<string | null>(null)
   useLayoutEffect(() => {
-    if (!binderPath || !dirty) return
+    if (!binderPath) return
+    if (!dirty) {
+      // Undo went back to the saved version, or a save just finished. A leftover
+      // autosave would offer the undone work again after a crash. Only one this
+      // window wrote is removed; main runs it after any write already started.
+      if (autosavedBinder.current !== binderPath) return
+      autosavedBinder.current = null
+      void window.wpt.discardBinderAutosave(binderPath).catch(() => {})
+      return
+    }
     const timer = window.setTimeout(() => {
+      autosavedBinder.current = binderPath
       void window.wpt.autosaveBinder(binderPath, session).catch(() => {
         // An autosave that cannot be written must not interrupt editing. The
         // binder on disk is still whatever was last saved.
@@ -3103,6 +3118,7 @@ export default function App(): React.JSX.Element {
 
       let nextSession = rebound.session
       let recoveredAutosave = false
+      let notRestored = ''
 
       if (res.pendingAutosave !== undefined) {
         if (!unchanged()) return cancelChanged(res.path)
@@ -3119,7 +3135,8 @@ export default function App(): React.JSX.Element {
         const choice = await window.wpt.chooseAutosave(
           res.path,
           recovery.savedAt,
-          !('error' in recovery)
+          !('error' in recovery),
+          'error' in recovery ? undefined : recovery.notRestored
         )
         if (!unchanged()) return cancelChanged(res.path)
         if (choice === 'cancel') {
@@ -3142,6 +3159,7 @@ export default function App(): React.JSX.Element {
         } else if (!('error' in recovery)) {
           nextSession = recovery.session
           recoveredAutosave = true
+          if (recovery.notRestored) notRestored = ` Not recovered: ${recovery.notRestored}.`
         }
       }
 
@@ -3159,8 +3177,8 @@ export default function App(): React.JSX.Element {
         moved
           ? `${recoveredAutosave ? 'Recovered unsaved changes in' : 'Opened'} ${baseName(res.path)} — WARNING: another program changed the pages since this was saved, so marks may no longer line up. Check before relying on them${recoveredAutosave ? ', then Save.' : '.'}${changedEvidenceCount ? ` ${changedEvidenceCount} affected source jump(s) are disabled until relinked; footing exceptions remain open.` : ''}`
           : recoveredAutosave
-            ? `Recovered unsaved changes in ${baseName(res.path)} — review them, then Save to make them permanent.${changedEvidenceCount ? ` ${changedEvidenceCount} affected source jump(s) are disabled until relinked; footing exceptions remain open.` : ''}`
-            : `Opened ${baseName(res.path)} — ${nextSession.pages.length} pages.${changedEvidenceCount ? ` ${changedEvidenceCount} affected source jump(s) are disabled until relinked; footing exceptions remain open.` : ''}`,
+            ? `Recovered unsaved changes in ${baseName(res.path)} — review them, then Save to make them permanent.${notRestored}${changedEvidenceCount ? ` ${changedEvidenceCount} affected source jump(s) are disabled until relinked; footing exceptions remain open.` : ''}`
+            : `Opened ${baseName(res.path)} — ${nextSession.pages.length} pages.${res.pagesReordered ? ' Another program changed the page order. Marks and tapes followed their pages.' : ''}${changedEvidenceCount ? ` ${changedEvidenceCount} affected source jump(s) are disabled until relinked; footing exceptions remain open.` : ''}`,
         !moved && !recoveredAutosave
       )
     }

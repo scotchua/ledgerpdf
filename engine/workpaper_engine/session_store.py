@@ -136,11 +136,41 @@ WPT_SOURCE_NAME = Name("/WPT_SourceName")
 #: permanent ink as though it were still clickable review work.
 WPT_FLATTENED = Name("/WPT_Flattened")
 
+#: The session's id for this page, written on the page itself at save. Another
+#: program that reorders pages carries it along, so a swap of two same-size
+#: pages, which their geometry cannot show, is still recognized on reopen.
+WPT_PAGE = Name("/WPT_Page")
+
 
 # ---------------------------------------------------------------- fingerprint
 
 
-def page_geometry_fingerprint(pdf: pikepdf.Pdf) -> str:
+def stamp_page_ids(pdf: pikepdf.Pdf, ids: list[str] | None) -> None:
+    """Name each page for the session being saved, or clear names carried in from sources."""
+    for index, page in enumerate(pdf.pages):
+        if ids is not None and index < len(ids) and isinstance(ids[index], str):
+            page.obj[WPT_PAGE] = String(ids[index])
+        elif WPT_PAGE in page.obj:
+            del page.obj[WPT_PAGE]
+
+
+def _page_order_from_stamps(pdf: pikepdf.Pdf, session: dict) -> list[int] | None:
+    """Where each page of the file sat when it was saved.
+
+    An empty list means the order cannot be told: a page was replaced, repeated
+    or lost its name. None means an older binder that never named its pages.
+    """
+    stamps = [str(page.obj[WPT_PAGE]) if WPT_PAGE in page.obj else None for page in pdf.pages]
+    if not any(stamps):
+        return None
+    ids = [page.get("id") if isinstance(page, dict) else None for page in session.get("pages", [])]
+    positions = {pid: index for index, pid in enumerate(ids)}
+    if len(positions) != len(ids) or len(set(stamps)) != len(stamps) or set(stamps) != set(ids):
+        return []
+    return [positions[stamp] for stamp in stamps]
+
+
+def page_geometry_fingerprint(pdf: pikepdf.Pdf, saved_order: list[int] | None = None) -> str:
     """Structural fingerprint of the page grid that marks are anchored to.
 
     Covers exactly what mark placement depends on: page count, page order, and
@@ -150,9 +180,15 @@ def page_geometry_fingerprint(pdf: pikepdf.Pdf) -> str:
     ignore.
 
     Floats are rounded to 3 decimals so `612` and `612.00000` agree.
+
+    ``saved_order`` gives each page's place at the last save, to measure a file
+    another program has since reordered in the order it was saved in.
     """
     digest = hashlib.sha256()
-    for index, page in enumerate(pdf.pages):
+    pages = list(pdf.pages)
+    if saved_order:
+        pages = [page for _, page in sorted(zip(saved_order, pages, strict=True), key=lambda pair: pair[0])]
+    for index, page in enumerate(pages):
         def box(name: str) -> list[float]:
             try:
                 return [round(float(v), 3) for v in page[name]]
@@ -1459,6 +1495,7 @@ def embed_session(pdf: pikepdf.Pdf, session: dict) -> int:
     _validate_saved_findings(session)
     if _signed_page_ids(session):
         _sync_acroform_appearances_if_needed(pdf)
+    stamp_page_ids(pdf, [page.get("id") for page in session.get("pages", []) if isinstance(page, dict)])
     data = _envelope_bytes(session, pdf)
 
     # Anchor 1 — document level. Visible in Acrobat's attachment pane, which is
@@ -1575,7 +1612,13 @@ def read_session(pdf: pikepdf.Pdf) -> dict:
             break
     envelope = best["envelope"]
     recorded = (envelope.get("binder_fingerprint") or {}).get("sha256")
-    actual = page_geometry_fingerprint(pdf)
+    # Follow each page to where another program moved it, so its marks stay on it.
+    saved_order = _page_order_from_stamps(pdf, best["session"]) if best["payload_intact"] else None
+    pages_reordered = bool(saved_order) and saved_order != sorted(saved_order)
+    if pages_reordered:
+        saved_pages = best["session"]["pages"]
+        best["session"] = {**best["session"], "pages": [saved_pages[index] for index in saved_order]}
+    actual = page_geometry_fingerprint(pdf, saved_order)
     changed_evidence_page_ids: list[str] = []
     changed_linked_page_ids: list[str] = []
     if best["payload_intact"]:
@@ -1672,7 +1715,8 @@ def read_session(pdf: pikepdf.Pdf) -> dict:
         "found": True,
         "anchor": best["anchor"],
         "payload_intact": best["payload_intact"],
-        "geometry_matches": recorded == actual,
+        "geometry_matches": recorded == actual and saved_order != [],
+        "pages_reordered": pages_reordered,
         "recorded_fingerprint": recorded,
         "actual_fingerprint": actual,
         "changed_evidence_page_ids": changed_evidence_page_ids,

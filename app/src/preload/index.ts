@@ -537,6 +537,7 @@ const api = {
         session: unknown
         payloadIntact: boolean
         geometryMatches: boolean
+        pagesReordered?: boolean
         changedEvidencePageIds: string[]
         /** Pages (0-based) the working copy shows whole although the binder crops them. */
         uncroppedPages: number[]
@@ -609,9 +610,10 @@ const api = {
   chooseAutosave: (
     binderPath: string,
     savedAt: string | undefined,
-    recoverable: boolean
+    recoverable: boolean,
+    notRestored?: string
   ): Promise<'recover' | 'saved' | 'cancel'> =>
-    ipcRenderer.invoke('session:chooseAutosave', binderPath, savedAt, recoverable),
+    ipcRenderer.invoke('session:chooseAutosave', binderPath, savedAt, recoverable, notRestored),
 
   relinkSource: (sourceName: string): Promise<string | null> =>
     ipcRenderer.invoke('dialog:relinkSource', sourceName),
