@@ -1,6 +1,7 @@
 // Drive the compiled app hidden through the ways unsaved or outside work was lost:
 // a mark that came back after Undo and a crash, and a Save that replaced a newer
-// file another program had written. Synthetic PDF only.
+// file another program had written. Also what a closed window leaves on disk.
+// Synthetic PDF only.
 //
 //   npm run verify:save-guard
 const fs = require('node:fs')
@@ -92,6 +93,7 @@ async function run(win) {
   const before = fs.readFileSync(binder)
   act('save')
   await until('an ordinary save', async () => !fs.readFileSync(binder).equals(before), 120).catch(() => {})
+  await says('Saved Binder.pdf')
   check('ordinary saves carry on afterwards', !fs.readFileSync(binder).equals(before), await status())
   fs.rmSync(binder)
   act('rotate-right')
@@ -99,5 +101,17 @@ async function run(win) {
   act('save')
   await until('a save after the file was removed', () => fs.existsSync(binder), 120).catch(() => {})
   check('Save writes the binder again if its file was removed', fs.existsSync(binder), await status())
+
+  // ---- macOS stays open with no window, but the closed binder leaves nothing behind
+  if (process.platform === 'darwin') {
+    const siblings = () => fs.readdirSync(dir).filter((name) => name.startsWith('.Binder.'))
+    await until('the save to finish', async () => (await status()).includes('Saved Binder.pdf'))
+    await js(`window.wpt.openBinder(${JSON.stringify(binder)})`)
+    check('an open binder has its private working copy', siblings().some((name) => name.includes('wpt-working')), siblings())
+    electron.app.on('window-all-closed', () => {})
+    win.close()
+    for (let i = 0; i < 100 && siblings().length; i++) await delay(50)
+    check('closing the window removes the working copy and lock', siblings().length === 0, siblings())
+  }
   assert.deepEqual(failures, [])
 }

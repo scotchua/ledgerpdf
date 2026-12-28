@@ -2306,6 +2306,11 @@ function createWindow(): void {
     app.removeListener('before-quit', noteQuit)
     if (liveWindow !== win) return
     agentSessionCanonical.clear()
+    // macOS keeps running with no window. The binder is closed either way, so
+    // its private copy and its lock go now instead of waiting for Quit.
+    for (const binder of new Set([...openWorkingCopies.keys(), ...binderLocks.keys()])) {
+      void releaseBinder(binder).catch(() => {})
+    }
     liveWindow = null
     liveWindowReady = false
     liveWindowBlock = null

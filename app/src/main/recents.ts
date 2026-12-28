@@ -49,8 +49,20 @@ export async function readRecents(userDataDir: string): Promise<RecentBinder[]> 
   }
 }
 
+// Each change reads the list and writes it back, so two at once would lose one.
+let changes: Promise<unknown> = Promise.resolve()
+const inOrder = <T>(change: () => Promise<T>): Promise<T> => {
+  const next = changes.then(change, change)
+  changes = next.catch(() => {})
+  return next
+}
+
 /** Record a binder as recently used. Most recent first, de-duplicated by path. */
-export async function rememberBinder(
+export function rememberBinder(userDataDir: string, binder: string, pages?: number): Promise<void> {
+  return inOrder(() => addBinder(userDataDir, binder, pages))
+}
+
+async function addBinder(
   userDataDir: string,
   binder: string,
   pages?: number
@@ -76,6 +88,6 @@ export async function rememberBinder(
   await chmod(out, 0o600).catch(() => {})
 }
 
-export async function clearRecents(userDataDir: string): Promise<void> {
-  await rm(file(userDataDir), { force: true }).catch(() => {})
+export function clearRecents(userDataDir: string): Promise<void> {
+  return inOrder(() => rm(file(userDataDir), { force: true }).catch(() => {}))
 }

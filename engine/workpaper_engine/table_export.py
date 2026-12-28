@@ -375,6 +375,12 @@ def table_export(command: dict) -> dict:
     def year(value) -> bool:
         return 1900 <= value <= 2100
 
+    def numbered(row) -> bool:
+        # Columns headed 1, 2, 3 are labels. Any other plain figure in the first
+        # row is an amount: a table carried over from the last page has no heading.
+        figures = [n[0] for n in map(_number, filter(None, row)) if n]
+        return len(figures) > 1 and figures == list(range(1, len(figures) + 1))
+
     # Headings end at the first amount, or at the first plain figure that is not a year.
     first_figures = next((ri for ri, row in enumerate(grid) if formatted[ri] or (
         ri > first_table_row and any(not year(n[0]) for n in map(_number, filter(None, row)) if n))), n_rows)
@@ -390,7 +396,8 @@ def table_export(command: dict) -> dict:
             parsed = _number(text)
             # A year heading such as 2025 is a label, not an amount.
             if parsed is not None and parsed[1] == BARE_FMT and (
-                    (ri <= first_table_row and not formatted[ri])
+                    (ri <= first_table_row and not formatted[ri] and (
+                        ri < first_table_row or year(parsed[0]) or numbered(row)))
                     or (ri < first_figures and year(parsed[0]))):
                 parsed = None
             cell = ws.cell(row=ri + 1, column=ci + 1)

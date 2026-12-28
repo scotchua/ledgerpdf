@@ -6031,6 +6031,18 @@ function pageTextResult(page: TextPageRef, wire?: TextWirePage): PageTextResult 
   }
 }
 
+/**
+ * Refuse content read from a file that no longer holds the bytes this binder
+ * imported. Called after the read, so a file replaced during it is caught too.
+ */
+async function assertAsImported(sourceId: string, sourcePath: string): Promise<void> {
+  const imported = session.sources.find((source) => source.id === sourceId)?.fingerprint?.sha256
+  if (imported && await sha256File(sourcePath) !== imported) {
+    throw new Error(`${baseName(sourcePath)} changed after it was added to this binder, so its figures are not shown. ` +
+      'Restore the original file, or add the changed file again and use its new pages.')
+  }
+}
+
 /** A fixed-size binder-order window, with one engine call per source. */
 async function pageTexts(pages: TextPageRef[], useOcr = false, validatedPdfWords = false,
   expectedSha256?: string): Promise<PageTextResult[]> {
@@ -6061,6 +6073,7 @@ async function pageTexts(pages: TextPageRef[], useOcr = false, validatedPdfWords
       return (res.text as { pages: TextWirePage[] }).pages
     }
     const byIndex = await readTextWindow(indices, useOcr, (wanted, withOcr) => read(wanted, withOcr))
+    await assertAsImported(group.members[0].page.source, group.path)
     for (const { page, at } of group.members) results[at] = pageTextResult(page, byIndex.get(page.index))
   }
   return results
@@ -7271,6 +7284,11 @@ registerTool(
     }
     const res = await runEngine({ cmd: 'cells', path: sourcePath })
     if (!res.ok) return fail(`could not read cells: ${String(res.error)}`)
+    try {
+      await assertAsImported(src.id, sourcePath)
+    } catch (e) {
+      return fail((e as Error).message)
+    }
     const data = res.cells as {
       sheets: Array<{
         name: string
