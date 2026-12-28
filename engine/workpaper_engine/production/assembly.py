@@ -15,6 +15,7 @@ from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
 
 from .. import session_store
+from ..form_carry import FormSource, carry_form_settings
 from .common import (
     ProductionRefusal,
     has_embedded_session,
@@ -129,27 +130,36 @@ def _copy_pdf_obj(out_pdf: pikepdf.Pdf, obj: Any) -> Any:
     return obj
 
 
-def _collect_named_dest_map(src_pdf: pikepdf.Pdf, src_pages: dict[tuple[int, int], int]) -> dict[str, int]:
-    """U4: Resolve /Names /Dests name tree and /Dests dictionary to 0-based page indices."""
-    dest_map: dict[str, int] = {}
+def _collect_named_dest_map(
+    src_pdf: pikepdf.Pdf, src_pages: dict[tuple[int, int], int],
+) -> dict[tuple[bool, str], tuple[int, list[Any]]]:
+    """Resolve named destinations to source page indices and their original views."""
+    dest_map: dict[tuple[bool, str], tuple[int, list[Any]]] = {}
+    seen: set[tuple[int, int]] = set()
 
-    def _dest_to_idx(val: Any) -> int | None:
+    def _destination(val: Any) -> tuple[int, list[Any]] | None:
         if isinstance(val, Dictionary) and "/D" in val:
             val = val["/D"]
-        if isinstance(val, Array) and len(val) > 0 and isinstance(val[0], Dictionary):
-            return src_pages.get(val[0].objgen)
+        if isinstance(val, Array) and len(val) >= 2 and isinstance(val[0], Dictionary):
+            index = src_pages.get(val[0].objgen)
+            if index is not None:
+                return index, list(val)[1:]
         return None
 
     def _walk_name_tree(node: Any, depth: int = 0) -> None:
         if depth > 24 or not isinstance(node, Dictionary):
             return
+        if node.is_indirect:
+            if node.objgen in seen:
+                return
+            seen.add(node.objgen)
         names = node.get("/Names")
         if isinstance(names, Array):
             for i in range(0, len(names) - 1, 2):
                 k = str(names[i])
-                pi = _dest_to_idx(names[i + 1])
-                if pi is not None:
-                    dest_map[k] = pi
+                destination = _destination(names[i + 1])
+                if destination is not None:
+                    dest_map[False, k] = destination
         kids = node.get("/Kids")
         if isinstance(kids, Array):
             for kd in kids:
@@ -161,11 +171,36 @@ def _collect_named_dest_map(src_pdf: pikepdf.Pdf, src_pages: dict[tuple[int, int
     old_dests = src_pdf.Root.get("/Dests")
     if isinstance(old_dests, Dictionary):
         for k, v in old_dests.items():
-            pi = _dest_to_idx(v)
-            if pi is not None:
-                dest_map[str(k).lstrip("/")] = pi
-                dest_map[str(k)] = pi
+            destination = _destination(v)
+            if destination is not None:
+                dest_map[True, str(k).lstrip("/")] = destination
     return dest_map
+
+
+def _page_label_ranges(root: Any) -> list[tuple[int, Dictionary]]:
+    ranges: dict[int, Dictionary] = {}
+    seen: set[tuple[int, int]] = set()
+
+    def walk(node: Any, depth: int) -> None:
+        if depth > 24 or not isinstance(node, Dictionary):
+            return
+        if node.is_indirect:
+            if node.objgen in seen:
+                return
+            seen.add(node.objgen)
+        nums = node.get("/Nums")
+        if isinstance(nums, Array):
+            for index in range(0, len(nums) - 1, 2):
+                start, definition = nums[index], nums[index + 1]
+                if type(start) is int and start >= 0 and isinstance(definition, Dictionary):
+                    ranges[start] = definition
+        kids = node.get("/Kids")
+        if isinstance(kids, Array):
+            for kid in kids:
+                walk(kid, depth + 1)
+
+    walk(root, 0)
+    return sorted(ranges.items())
 
 
 def assemble_documents(
@@ -204,6 +239,7 @@ def assemble_documents(
     collected_form_fields: list[Any] = []
     renamed_form_fields: list[dict[str, str]] = []
     acro_defaults: dict[str, Any] = {}
+    form_pages: list[tuple[FormSource, int, pikepdf.Page]] = []
     page_label_entries_raw: list[tuple[int, Dictionary]] = []
     has_any_page_labels = False
     source_label_spans: list[tuple[int, bool]] = []
@@ -212,26 +248,12 @@ def assemble_documents(
 
     def _extract_source_label_entries(spdf: pikepdf.Pdf, chosen_indices: list[int], out_start: int) -> None:
         nonlocal has_any_page_labels
-        pl = spdf.Root.get("/PageLabels")
-        if not isinstance(pl, Dictionary):
-            source_label_spans.append((out_start, False))
-            return
-        nums = pl.get("/Nums")
-        if not isinstance(nums, Array) or len(nums) < 2:
+        ranges = _page_label_ranges(spdf.Root.get("/PageLabels"))
+        if not ranges:
             source_label_spans.append((out_start, False))
             return
         has_any_page_labels = True
         source_label_spans.append((out_start, True))
-        # Map each source page index -> effective label dict
-        ranges: list[tuple[int, Dictionary]] = []
-        for k in range(0, len(nums) - 1, 2):
-            try:
-                ranges.append((int(nums[k]), nums[k + 1]))
-            except Exception:
-                continue
-        ranges.sort(key=lambda x: x[0])
-        if not ranges:
-            return
         for offset, local_i in enumerate(chosen_indices):
             matched_dict: Dictionary | None = None
             base_idx = 0
@@ -241,14 +263,14 @@ def assemble_documents(
                     base_idx = r_idx
                 else:
                     break
-            if matched_dict is None or not isinstance(matched_dict, Dictionary):
-                continue
-            new_d = Dictionary()
-            for dk, dv in matched_dict.items():
-                new_d[dk] = dv
-            if "/S" in matched_dict:
-                orig_st = int(matched_dict.get("/St", 1) or 1)
-                new_d[Name("/St")] = orig_st + (local_i - base_idx)
+            if matched_dict is None:
+                new_d = Dictionary(S=Name.D, St=local_i + 1)
+            else:
+                new_d = Dictionary({key: _copy_pdf_obj(out_pdf, value)
+                                    for key, value in matched_dict.items()})
+                if "/S" in matched_dict:
+                    orig_st = matched_dict.get("/St", 1)
+                    new_d[Name("/St")] = (orig_st if type(orig_st) is int and orig_st > 0 else 1) + local_i - base_idx
             page_label_entries_raw.append((out_start + offset, new_d))
 
     def _add_group(nodes: list[dict[str, Any]], depth: int, target_outlines: list[dict[str, Any]]) -> int:
@@ -328,13 +350,19 @@ def assemble_documents(
                         continue
                     start_idx = len(out_pdf.pages)
                     start_pg = start_idx + 1
+                    form_source = FormSource(spdf, disp_name)
                     idx_map: dict[int, int] = {}
                     placed_indices: list[int] = []
                     for local_i in chosen:
                         out_idx = len(out_pdf.pages)
+                        repeated = local_i in idx_map
                         idx_map[local_i] = out_idx
                         placed_indices.append(out_idx)
                         out_pdf.pages.append(spdf.pages[local_i])
+                        page = out_pdf.pages[out_idx]
+                        if repeated and local_i in form_source.widgets:
+                            out_pdf.acroform.fix_copied_annotations(page, spdf.pages[local_i], spdf.acroform)
+                        form_pages.append((form_source, local_i, page))
                     # B9: Preserve source attachments (disambiguating duplicate names cleanly without overwriting)
                     for raw_att_name in list(spdf.attachments.keys()):
                         att_name = str(raw_att_name)
@@ -376,16 +404,22 @@ def assemble_documents(
                             elif "/Dest" in a:
                                 raw_d = a.get("/Dest")
                             if isinstance(raw_d, (Name, pikepdf.String)):
-                                key_d = str(raw_d).lstrip("/") if isinstance(raw_d, Name) else str(raw_d)
-                                local_tgt = named_dest_map.get(key_d) or named_dest_map.get(str(raw_d))
-                                if local_tgt is not None and local_tgt in idx_map:
+                                legacy = isinstance(raw_d, Name)
+                                key_d = str(raw_d).lstrip("/") if legacy else str(raw_d)
+                                destination = named_dest_map.get((legacy, key_d)) or named_dest_map.get((not legacy, key_d))
+                                if destination is not None and destination[0] in idx_map:
+                                    local_tgt, view = destination
                                     out_tgt_page = out_pdf.pages[idx_map[local_tgt]].obj
-                                    a[Name("/A")] = Dictionary(S=Name("/GoTo"), D=Array([out_tgt_page, Name("/Fit")]))
+                                    explicit = Array([out_tgt_page, *view])
+                                    if isinstance(act, Dictionary) and act.get("/S") == Name.GoTo:
+                                        act[Name.D] = explicit
+                                    else:
+                                        a[Name.A] = Dictionary(S=Name.GoTo, D=explicit)
                                     if "/Dest" in a:
                                         del a["/Dest"]
                                 else:
                                     broken_destinations.append({"document": disp_name, "title": f"Link '{key_d}'", "reason": "named_destination_unresolved"})
-                    # U5: Preserve /OCProperties hidden layers (/OFF) across assembly!
+                    # Normalize each source's initial layer state to an explicit /OFF list.
                     spdf_ocp = spdf.Root.get("/OCProperties")
                     if isinstance(spdf_ocp, Dictionary):
                         ocg_remap: dict[tuple[int, int], Any] = {}
@@ -399,14 +433,22 @@ def assemble_documents(
                                 collected_ocgs.append(copied_ocg)
                         d_cfg = spdf_ocp.get("/D")
                         if isinstance(d_cfg, Dictionary):
+                            on = {item.objgen for item in (d_cfg.get("/ON") or [])
+                                  if isinstance(item, Dictionary)}
+                            off = set()
                             for off_item in (d_cfg.get("/OFF") or []):
-                                if isinstance(off_item, Dictionary) and off_item.objgen in ocg_remap:
-                                    collected_off_ocgs.append(ocg_remap[off_item.objgen])
-                                elif isinstance(off_item, Dictionary):
+                                if isinstance(off_item, Dictionary):
+                                    off.add(off_item.objgen)
+                                if isinstance(off_item, Dictionary) and off_item.objgen not in ocg_remap:
                                     c_off = _copy_pdf_obj(out_pdf, off_item)
                                     if not c_off.is_indirect:
                                         c_off = out_pdf.make_indirect(c_off)
                                     collected_off_ocgs.append(c_off)
+                            base_off = d_cfg.get("/BaseState") == Name.OFF
+                            collected_off_ocgs.extend(
+                                copied for key, copied in ocg_remap.items()
+                                if key in off or (base_off and key not in on)
+                            )
                     # B9: Extract source page labels mapped to output positions
                     _extract_source_label_entries(spdf, chosen, start_idx)
                     # B9/U3: Register copied /Widget annotations into merged /AcroForm /Fields (handling direct /DR!)
@@ -436,10 +478,14 @@ def assemble_documents(
                             orig_t = str(root_f.get("/T", "")).strip() if "/T" in root_f else ""
                             if orig_t:
                                 if orig_t.lower() in seen_field_names:
-                                    new_t = f"{orig_t}__doc{source_counter + 1}"
+                                    suffix = f"__doc{source_counter + 1}"
+                                    stem = orig_t[:120 - len(suffix)] if form_source.widgets else orig_t
+                                    new_t = stem + suffix
                                     suff = 2
                                     while new_t.lower() in seen_field_names:
-                                        new_t = f"{orig_t}__doc{source_counter + 1}_{suff}"
+                                        tail = f"{suffix}_{suff}"
+                                        stem = orig_t[:120 - len(tail)] if form_source.widgets else orig_t
+                                        new_t = stem + tail
                                         suff += 1
                                     root_f[Name("/T")] = pikepdf.String(new_t)
                                     renamed_form_fields.append({"document": disp_name, "original": orig_t, "renamed": new_t})
@@ -547,6 +593,7 @@ def assemble_documents(
         for dk, dv in acro_defaults.items():
             acro_out[Name(dk)] = dv
         out_pdf.Root[Name("/AcroForm")] = acro_out
+        carry_form_settings(out_pdf, form_pages, warnings)
     # U5: Write merged /OCProperties preserving hidden (/OFF) layers!
     if collected_ocgs:
         oc_d = Dictionary(Order=Array(collected_ocgs))

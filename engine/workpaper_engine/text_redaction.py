@@ -19,6 +19,7 @@ Key guarantees:
 
 from __future__ import annotations
 
+from base64 import a85decode
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -29,6 +30,7 @@ import shutil
 import subprocess
 import tempfile
 from typing import Any
+import zlib
 
 import pikepdf
 from pikepdf import Array, Dictionary, Name, Operator, Stream
@@ -46,11 +48,19 @@ BUILTIN_PATTERNS: dict[str, re.Pattern[str]] = {
 MAX_TERM_LEN = 200
 MAX_PATTERN_LEN = 200
 MAX_MATCHES = 500
+MAX_ATTACHMENT_DEPTH = 4
+MAX_ATTACHMENT_BYTES = 16 * 1024 * 1024
+MAX_ATTACHMENT_SCAN_BYTES = 64 * 1024 * 1024
+MAX_ATTACHMENT_PDF_OBJECTS = 20_000
 
 
 class TextRedactionRefusal(ValueError):
     def __init__(self, code: str, message: str):
         super().__init__(f"REDACT_{code}: {message}")
+
+
+class _AttachmentScanLimit(ValueError):
+    """A stream exceeded the attachment scan budget."""
 
 
 def _mask_preview(text: str) -> str:
@@ -100,6 +110,220 @@ def _match_id(source_sha: str, page_index: int, start: int, end: int, label: str
     return sha256(payload.encode("utf-8")).hexdigest()[:24]
 
 
+def _read_attachment_stream(stream: Stream, limit: int) -> bytes:
+    """Bound stream expansion before asking a PDF parser to extract text."""
+    length = stream.get("/Length")
+    if type(length) is not int or not 0 <= length <= limit:
+        raise _AttachmentScanLimit
+    data = stream.read_raw_bytes()
+    if len(data) > limit:
+        raise _AttachmentScanLimit
+    if not data:
+        return data
+    filters = stream.get("/Filter")
+    filters = list(filters) if isinstance(filters, Array) else [filters] if filters else []
+    for filter_name in filters:
+        if filter_name == Name.FlateDecode:
+            decoder = zlib.decompressobj()
+            data = decoder.decompress(data, limit + 1)
+            if len(data) > limit or decoder.unconsumed_tail:
+                raise _AttachmentScanLimit
+            if not decoder.eof:
+                raise ValueError("Truncated Flate stream.")
+        elif filter_name == Name.ASCII85Decode:
+            if data.count(b"z") * 4 > limit:
+                raise _AttachmentScanLimit
+            data = a85decode(data.strip(), adobe=True, ignorechars=b" \t\n\r\v\f\0")
+        elif filter_name == Name.ASCIIHexDecode:
+            data = b"".join(data.partition(b">")[0].split())
+            data = bytes.fromhex((data + (b"0" if len(data) % 2 else b"")).decode("ascii"))
+        else:
+            raise ValueError("Unsupported stream encoding.")
+        if len(data) > limit:
+            raise _AttachmentScanLimit
+    parms = stream.get("/DecodeParms")
+    if parms is not None:
+        # Undo predictors after validating each filter's expansion above.
+        for options in parms if isinstance(parms, Array) else [parms]:
+            if isinstance(options, Dictionary):
+                dimensions = [options.get(key, 1) for key in ("/Columns", "/Colors", "/BitsPerComponent")]
+                if any(type(value) is not int or not 0 < value <= limit for value in dimensions):
+                    raise _AttachmentScanLimit
+                if dimensions[0] * dimensions[1] * dimensions[2] > limit * 8:
+                    raise _AttachmentScanLimit
+        data = stream.read_bytes()
+        if len(data) > limit:
+            raise _AttachmentScanLimit
+    return data
+
+
+def _attachment_specs(pdf: pikepdf.Pdf):
+    """Find name-tree attachments and file specifications on pages and annotations."""
+    seen: set[tuple[int, int]] = set()
+    for name in pdf.attachments:
+        try:
+            spec = pdf.attachments[name].obj
+        except (pikepdf.PdfError, ValueError, RuntimeError):
+            yield str(name), None
+            continue
+        if spec.is_indirect:
+            seen.add(spec.objgen)
+        yield str(name), spec
+    for owner in (pdf.Root, *[page.obj for page in pdf.pages]):
+        associated = owner.get("/AF")
+        specs = list(associated) if isinstance(associated, Array) else []
+        annots = owner.get("/Annots")
+        if isinstance(annots, Array):
+            for annot in annots:
+                if not isinstance(annot, Dictionary):
+                    continue
+                if "/FS" in annot:
+                    specs.append(annot["/FS"])
+                if isinstance(annot.get("/AF"), Array):
+                    specs.extend(annot["/AF"])
+        for spec in specs:
+            if not isinstance(spec, Dictionary) or spec.objgen in seen:
+                continue
+            if spec.is_indirect:
+                seen.add(spec.objgen)
+            yield str(spec.get("/UF") or spec.get("/F") or "unnamed attachment"), spec
+    for spec in pdf.objects:
+        if isinstance(spec, Dictionary) and "/EF" in spec and spec.objgen not in seen:
+            yield str(spec.get("/UF") or spec.get("/F") or "unnamed attachment"), spec
+
+
+def _attachment_stream_ids(pdf: pikepdf.Pdf) -> set[tuple[int, int]]:
+    ids = set()
+    try:
+        for _, spec in _attachment_specs(pdf):
+            files = spec.get("/EF") if isinstance(spec, Dictionary) else None
+            if isinstance(files, Dictionary):
+                ids.update(stream.objgen for stream in files.values() if isinstance(stream, Stream))
+    except (pikepdf.PdfError, ValueError, RuntimeError):
+        pass
+    return ids
+
+
+def _scan_attachments(pdf: pikepdf.Pdf, matchers, hits: dict[str, list[str]]) -> None:
+    remaining = MAX_ATTACHMENT_SCAN_BYTES
+
+    def record(bucket: str, name: str) -> None:
+        if name not in hits[bucket]:
+            hits[bucket].append(name)
+
+    def matches(text: str) -> bool:
+        return any(rx.search(text) for _, rx in matchers)
+
+    def matches_bytes(data: bytes) -> bool:
+        if matches(data.decode("utf-8", errors="replace")) or matches(data.decode("latin1")):
+            return True
+        if b"\0" in data:
+            return any(matches(data[offset:].decode(encoding, errors="replace"))
+                       for encoding in ("utf-16-be", "utf-16-le") for offset in (0, 1))
+        return False
+
+    def read(stream: Stream) -> bytes:
+        nonlocal remaining
+        data = _read_attachment_stream(stream, min(remaining, MAX_ATTACHMENT_BYTES))
+        remaining -= len(data)
+        return data
+
+    def scan_pdf(data: bytes, name: str, depth: int) -> None:
+        with pikepdf.open(BytesIO(data), attempt_recovery=False) as nested:
+            if nested.is_encrypted or len(nested.objects) > MAX_ATTACHMENT_PDF_OBJECTS:
+                raise ValueError("Encrypted or oversized attachment.")
+            walk(nested, name, depth + 1)
+            # Embedded-file payloads are checked separately under their own paths.
+            embedded = _attachment_stream_ids(nested)
+            too_large = False
+            for obj in nested.objects:
+                if not isinstance(obj, Stream) or obj.objgen in embedded or obj.get("/Type") == Name.EmbeddedFile:
+                    continue
+                try:
+                    if matches_bytes(read(obj)):
+                        record("attachments", name)
+                except _AttachmentScanLimit:
+                    too_large = True
+                    record("attachmentsNotChecked", name)
+                except (pikepdf.PdfError, ValueError, zlib.error, RuntimeError):
+                    record("attachmentsNotChecked", name)
+            if not too_large:
+                with pdfium.PdfDocument(data) as document:
+                    for page in document:
+                        text_page = page.get_textpage()
+                        try:
+                            count = text_page.count_chars()
+                            text = text_page.get_text_range(0, count).replace("\r\n", "\n") if count else ""
+                            if matches(text) or matches(" ".join(text.split())):
+                                record("attachments", name)
+                        finally:
+                            text_page.close()
+                            page.close()
+            # Scan parsed strings as well as bytes, since dictionaries can be compressed
+            # in object streams or encode text using PDF string escapes.
+            def check_strings(obj: Any, depth: int = 0) -> None:
+                if depth > 32:
+                    record("attachmentsNotChecked", name)
+                elif isinstance(obj, pikepdf.String):
+                    if matches(str(obj)):
+                        record("attachments", name)
+                elif isinstance(obj, (Dictionary, Array, Stream)):
+                    values = obj if isinstance(obj, Array) else (obj[key] for key in obj.keys())
+                    for value in values:
+                        if not isinstance(value, (Dictionary, Array, Stream)) or not value.is_indirect:
+                            check_strings(value, depth + 1)
+
+            for obj in nested.objects:
+                check_strings(obj)
+            if nested.get_warnings():
+                record("attachmentsNotChecked", name)
+
+    def walk(document: pikepdf.Pdf, parent: str = "", depth: int = 1) -> None:
+        try:
+            specs = list(_attachment_specs(document))
+        except (pikepdf.PdfError, ValueError, RuntimeError):
+            record("attachmentsNotChecked", parent or "embedded file name tree")
+            return
+        for filename, spec in specs:
+            name = f"{parent}/{filename}" if parent else filename
+            files = spec.get("/EF") if isinstance(spec, Dictionary) else None
+            if depth > MAX_ATTACHMENT_DEPTH or not isinstance(files, Dictionary) or not files:
+                record("attachmentsNotChecked", name)
+                continue
+            seen_streams: set[tuple[int, int]] = set()
+            for stream in files.values():
+                if not isinstance(stream, Stream):
+                    record("attachmentsNotChecked", name)
+                    continue
+                if stream.objgen in seen_streams:
+                    continue
+                seen_streams.add(stream.objgen)
+                try:
+                    data = read(stream)
+                    extension = Path(filename).suffix.lower()
+                    mime = str(stream.get("/Subtype", ""))
+                    if extension == ".pdf" or mime == "/application/pdf" or b"%PDF-" in data[:1024]:
+                        hits_before = len(hits["attachments"])
+                        try:
+                            scan_pdf(data, name, depth)
+                        finally:
+                            if len(hits["attachments"]) == hits_before and matches_bytes(data):
+                                record("attachments", name)
+                    else:
+                        if matches_bytes(data):
+                            record("attachments", name)
+                        if (data.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08", b"\xd0\xcf\x11\xe0",
+                                             b"\x1f\x8b", b"7z\xbc\xaf", b"Rar!", b"BZh", b"\xfd7zXZ"))
+                                or extension in {".zip", ".7z", ".rar", ".gz", ".tar", ".doc", ".docx",
+                                                 ".xls", ".xlsx", ".ppt", ".pptx", ".odt", ".ods", ".odp"}
+                                or b"\0" in data and not data.startswith((b"\xff\xfe", b"\xfe\xff"))):
+                            record("attachmentsNotChecked", name)
+                except (pikepdf.PdfError, pdfium.PdfiumError, ValueError, zlib.error, RuntimeError):
+                    record("attachmentsNotChecked", name)
+
+    walk(pdf)
+
+
 def _scan_non_stream_targets(pdf: pikepdf.Pdf, matchers: list[tuple[str, re.Pattern[str]]]) -> dict[str, list[str]]:
     hits: dict[str, list[str]] = {
         "metadata": [],
@@ -108,6 +332,7 @@ def _scan_non_stream_targets(pdf: pikepdf.Pdf, matchers: list[tuple[str, re.Patt
         "annotations": [],
         "tags": [],
         "attachments": [],
+        "attachmentsNotChecked": [],
     }
 
     def check(bucket: str, text: str, where: str) -> None:
@@ -181,18 +406,7 @@ def _scan_non_stream_targets(pdf: pikepdf.Pdf, matchers: list[tuple[str, re.Patt
 
         walk_struct(pdf.Root["/StructTreeRoot"])
 
-    names = pdf.Root.get("/Names")
-    if isinstance(names, Dictionary) and isinstance(names.get("/EmbeddedFiles"), Dictionary):
-        ef = names["/EmbeddedFiles"].get("/Names")
-        if isinstance(ef, Array):
-            for i in range(1, len(ef), 2):
-                spec = ef[i]
-                if not isinstance(spec, Dictionary):
-                    continue
-                ef_dict = spec.get("/EF")
-                if isinstance(ef_dict, Dictionary) and isinstance(ef_dict.get("/F"), Stream):
-                    raw_att = bytes(ef_dict["/F"].read_bytes()).decode("utf-8", errors="replace")
-                    check("attachments", raw_att, str(spec.get("/F", f"attachment_{i}")))
+    _scan_attachments(pdf, matchers, hits)
     return hits
 
 
@@ -932,8 +1146,9 @@ def _verify_removed_independent(candidate: bytes, targets: set[str]) -> dict[str
         if t.encode("utf-8") in candidate or t.encode("utf-16-be") in candidate:
             raw_leaks.append(t)
     with pikepdf.open(BytesIO(candidate), attempt_recovery=False) as pdf:
+        embedded = _attachment_stream_ids(pdf)
         for obj in pdf.objects:
-            if isinstance(obj, Stream):
+            if isinstance(obj, Stream) and obj.objgen not in embedded and obj.get("/Type") != Name.EmbeddedFile:
                 try:
                     buf = bytes(obj.read_bytes())
                     for t in targets:
@@ -1162,7 +1377,7 @@ def redact_sensitive_text(command: dict[str, Any], mode: str = "apply") -> dict[
         if extra["attachments"]:
             raise TextRedactionRefusal(
                 "ATTACHMENT_CONTAINS_MATCH",
-                f"Embedded attachment(s) contain matching text ({', '.join(extra['attachments'])}); refusing silent leak or drop.",
+                f"Files attached to this PDF contain the same text ({', '.join(extra['attachments'])}), so it cannot be redacted yet. Remove the attached files first, then try again.",
             )
 
     all_matches = _page_matches_pdfium(data, digest, matchers)
@@ -1259,6 +1474,9 @@ def redact_sensitive_text(command: dict[str, Any], mode: str = "apply") -> dict[
             "VERIFY_FAILED",
             "The text could still be found in the redacted copy, so no copy was saved. Use Redact a copy to black out the area instead.",
         )
+    verify["attachmentsNotChecked"] = extra["attachmentsNotChecked"]
+    if verify["attachmentsNotChecked"]:
+        verify["verified"] = False
 
     def _recheck() -> None:
         _, cur = read_pdf_snapshot(path, operation="Vector text redaction recheck")

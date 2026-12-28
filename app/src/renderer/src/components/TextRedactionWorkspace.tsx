@@ -120,7 +120,8 @@ export function TextRedactionWorkspace({
       }
       setResult(saved.result)
       onStatus?.(
-        `Saved redacted copy: ${saved.result.redactedMatchCount} match(es) excised, ${saved.result.rasterizedPages} rasterized page(s).`
+        `Saved redacted copy: ${saved.result.redactedMatchCount} match(es) excised, ${saved.result.rasterizedPages} rasterized page(s).${
+          saved.result.verification.attachmentsNotChecked?.length ? ' Some attached files could not be checked.' : ''}`
       )
     } catch (err) {
       setError(plainError(err, 'The redacted copy could not be saved.'))
@@ -261,6 +262,16 @@ export function TextRedactionWorkspace({
                   </li>
                 ))}
               </ul>
+              {!!result.verification.attachmentsNotChecked?.length && (
+                <div className="preflight-row attention" role="alert">
+                  <span>!</span>
+                  <p>
+                    These attached files could not be searched and are still in the copy:{' '}
+                    <strong>{result.verification.attachmentsNotChecked.join(', ')}</strong>.
+                    Open them and check for the same text before you share it.
+                  </p>
+                </div>
+              )}
               {recheckMatches !== null && (
                 <p>Re-check saved copy match count: <strong>{recheckMatches}</strong></p>
               )}

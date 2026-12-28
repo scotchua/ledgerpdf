@@ -188,14 +188,19 @@ def test_a_box_with_drawn_lines_is_not_taken_for_a_cleared_one(tmp_path):
         form_fields({"path": str(saved), "page_index": 0})
 
 
-def test_copies_that_lose_the_calculation_record_still_open_and_fill(tmp_path):
+def test_legacy_copies_without_the_calculation_record_still_open_and_fill(tmp_path):
     form = _author(tmp_path, [{"name": "wages", "format": MONEY, "default_value": "-1250.75"},
                               {"name": "rate", "format": PERCENT, "default_value": "21%"}])
     shown = {"wages": "($1,250.75)", "rate": "21.00%"}
+    legacy = tmp_path / "legacy.pdf"
+    with pikepdf.open(form) as pdf:
+        # Older exports omitted the record. Keep testing that file format explicitly.
+        del pdf.Root.AcroForm["/LedgerCalc"]
+        pdf.save(legacy)
     flat, package = tmp_path / "flat.pdf", tmp_path / "package.pdf"
-    export_binder({"sources": {"a": str(form)}, "pages": [{"id": "p0", "source": "a", "index": 0}],
+    export_binder({"sources": {"a": str(legacy)}, "pages": [{"id": "p0", "source": "a", "index": 0}],
                    "annotations": [], "flatten": True, "output": str(flat)})
-    assemble_documents([{"sourcePath": str(form)}], str(package), include_toc=False)
+    assemble_documents([{"sourcePath": str(legacy)}], str(package), include_toc=False)
     for copy in (flat, package):
         with pikepdf.open(copy) as pdf:
             assert "/LedgerCalc" not in pdf.Root.AcroForm

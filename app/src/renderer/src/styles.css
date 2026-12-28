@@ -500,6 +500,7 @@ button.link {
 .pageview-bar {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   justify-content: space-between;
   gap: var(--md);
   padding: var(--xs) var(--md);

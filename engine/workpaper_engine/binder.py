@@ -40,6 +40,7 @@ from pikepdf import Array, Dictionary, Name, OutlineItem
 
 from . import appearance, documents, graphic_stamps, images, native_links, outline_dest, session_store, sheets, shapes, status
 from .bookmark_index import append_bookmark_index, plan_index
+from .form_carry import FormSource, carry_form_settings
 from .page_labels import write_page_labels
 from .geometry import PageGeom, center_on_page, crop_page_object, is_page_crop, page_geom, visual_to_user
 from .probe import fingerprint_file, sanitize_text
@@ -754,6 +755,8 @@ def export_binder(spec: dict) -> dict:
             # Likewise record which source annotation sits in which /Annots
             # slot of each included page; assembly may copy them.
             annotation_graph = _capture_annotation_graph(sources, spec["pages"])
+            form_sources = {key: FormSource(pdf, Path(spec["sources"][key]).name)
+                            for key, pdf in sources.items()}
             for i, entry in enumerate(spec["pages"]):
                 src = sources[entry["source"]]
                 # add_pages_from, not pages.append: append alone drops the
@@ -763,6 +766,12 @@ def export_binder(spec: dict) -> dict:
                 # same source imported twice).
                 out.add_pages_from(src, [entry["index"]])
                 final_index[entry["id"]] = i
+            carry_form_settings(
+                out,
+                [(form_sources[entry["source"]], entry["index"], page)
+                 for entry, page in zip(spec["pages"], out.pages, strict=True)],
+                link_warnings,
+            )
 
             # Repeated imports can inherit mutations made to their first
             # imported occurrence. Apply crop and rotation once all copies exist.
