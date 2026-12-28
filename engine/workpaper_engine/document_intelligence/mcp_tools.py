@@ -17,6 +17,7 @@ from __future__ import annotations
 import atexit
 import hashlib
 import os
+import re
 import secrets
 import shutil
 import tempfile
@@ -26,6 +27,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from ..pdf_snapshot import read_pdf_snapshot
 from . import DocumentIntelligenceError
 from .analyzer import AnalysisOptions, analyze_pdf
 from .batch_runner import BatchQueueRunner, run_accounting_pipeline_recipe, run_tax_organizer_recipe
@@ -179,7 +181,6 @@ class SecureMcpAdapter:
             state_file=self.state_dir / "write_auth_grants.sqlite",
         )
         self._workpapers: dict[str, WorkpaperSession] = {}
-        self._ocr_corrections: dict[str, OcrCorrectionHistory] = {}
         self._batch_runners: dict[str, BatchQueueRunner] = {}
 
     def list_tools(self) -> list[dict[str, Any]]:
@@ -373,6 +374,80 @@ class SecureMcpAdapter:
             self._record_audit(tool_name, "error", file_sha, f"INTERNAL_ERROR: {type(exc).__name__}")
             return {"ok": False, "tool": tool_name, "error": {"code": "INTERNAL_ERROR", "message": redact_tax_pii(str(exc))}}
 
+    def _correct_ocr_word(self, args: dict[str, Any]) -> tuple[dict[str, Any], str, bool]:
+        """Return a verified edit for the caller's open session. No OCR history survives this process."""
+        path = args.get("path")
+        if not isinstance(path, str):
+            raise DocumentIntelligenceError("INVALID_PATH", "Choose a PDF to review.")
+        pdf = self._assert_approved_path(path)
+        expected = args.get("expected_sha256")
+        page_index = args.get("page_index")
+        word_id = args.get("word_id")
+        original = args.get("original_text")
+        corrected = args.get("corrected_text")
+        if type(page_index) is not int or not 0 <= page_index < 2**31:
+            raise DocumentIntelligenceError("INVALID_PAGE", "Select the page containing this word.")
+        if not isinstance(expected, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", expected):
+            raise DocumentIntelligenceError("INVALID_OCR_CORRECTION", "Run OCR first to identify the PDF.")
+        if not all(isinstance(value, str) and 0 < len(value) <= 256 and value.isprintable()
+                   and not any(c.isspace() for c in value) for value in (word_id, original, corrected)):
+            raise DocumentIntelligenceError(
+                "INVALID_OCR_CORRECTION", "Select one word and enter up to 256 visible characters without spaces."
+            )
+        if corrected == original:
+            raise DocumentIntelligenceError("INVALID_OCR_CORRECTION", "The corrected word is unchanged.")
+
+        # Region OCR can reuse a full-page word ID for another occurrence of the same text.
+        box = args.get("source_box")
+        if (not isinstance(box, list) or len(box) != 4
+                or not all(type(v) in (int, float) and 0 <= v <= 1 for v in box)
+                or box[0] >= box[2] or box[1] >= box[3]):
+            raise DocumentIntelligenceError("INVALID_OCR_CORRECTION", "Select a word with valid source bounds.")
+        sha = expected.lower()
+
+        def check_source() -> None:
+            try:
+                if self._assert_approved_path(path) != pdf:
+                    raise ValueError("The selected path changed.")
+                read_pdf_snapshot(str(pdf), operation="OCR correction", expected=sha)
+            except (OSError, ValueError) as exc:
+                raise DocumentIntelligenceError(
+                    "STALE_DOCUMENT_SHA256", "The PDF changed or is no longer readable. Run OCR again."
+                ) from exc
+
+        check_source()
+        run = ocr_pdf(str(pdf), options=OcrOptions(page_indices=(page_index,)))
+        if run["fileSha256"] != sha:
+            raise DocumentIntelligenceError("STALE_DOCUMENT_SHA256", "The PDF changed. Run OCR again.")
+        stale = DocumentIntelligenceError("STALE_OCR_WORD", "The selected word no longer matches. Run OCR again.")
+        if len(run["pages"]) != 1 or run["pages"][0].page_index != page_index:
+            raise stale
+        page = run["pages"][0]
+        matches = [word for word in page.words if word.word_id == word_id]
+        if len(matches) != 1 or matches[0].text != original:
+            raise stale
+        word = matches[0]
+        ref = word.source_ref
+        if (ref is None or ref.file_sha256 != sha or ref.page_index != page_index
+                or ref.page_number != page_index + 1 or ref.provenance != "ocr" or ref.box != word.box):
+            raise stale
+        if ref.box.to_list() != box:
+            raise stale
+
+        # Each CLI call has a fresh history. Do not trust a supplied reviewer or reuse its local sequence ID.
+        entry = OcrCorrectionHistory().apply(page, word_id, corrected, reviewer="session")
+        check_source()
+        return {
+            "correctionId": f"corr_{secrets.token_hex(16)}",
+            "pageIndex": entry.page_index,
+            "wordId": entry.word_id,
+            "originalText": entry.original_text,
+            "correctedText": entry.corrected_text,
+            "fileSha256": sha,
+            "sourceRef": ref.to_dict(),
+            "sessionOnly": True,
+        }, sha, True
+
     def _dispatch(self, tool: str, args: dict[str, Any]) -> tuple[dict[str, Any], str | None, bool]:
         if tool == "document_analyze":
             p = self._assert_approved_path(args["path"])
@@ -423,17 +498,7 @@ class SecureMcpAdapter:
             return rep, sha, False
 
         if tool == "document_ocr_correct_word":
-            p = self._assert_approved_path(args["path"])
-            sha = self._verify_sha256(p, args.get("expected_sha256"))
-            hist = self._ocr_corrections.setdefault(sha, OcrCorrectionHistory(sha))
-            entry = hist.apply_correction(
-                page_index=int(args.get("page_index", 0)),
-                word_id=str(args["word_id"]),
-                original_text=str(args.get("original_text", "")),
-                corrected_text=str(args["corrected_text"]),
-                reviewer=str(args.get("reviewer", "reviewer")),
-            )
-            return {"correctionId": entry.correction_id, "auditCount": len(hist.audit_log())}, sha, False
+            return self._correct_ocr_word(args)
 
         if tool in ("document_layout_reconstruct", "document_extract_by_mode"):
             p = self._assert_approved_path(args["path"])

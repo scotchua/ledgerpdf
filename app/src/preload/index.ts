@@ -165,8 +165,8 @@ const api = {
     ipcRenderer.invoke('documentIntelligence:revealFile', filePath),
   docIntelInvoke: (tool: string, args: Record<string, unknown>): Promise<Record<string, unknown>> =>
     ipcRenderer.invoke('documentIntelligence:invoke', { tool, args }),
-  docIntelRenderPage: (filePath: string, pageIndex: number): Promise<Record<string, unknown>> =>
-    ipcRenderer.invoke('documentIntelligence:renderPage', { path: filePath, pageIndex }),
+  docIntelRenderPage: (filePath: string, pageIndex: number, expectedSha256?: string): Promise<Record<string, unknown>> =>
+    ipcRenderer.invoke('documentIntelligence:renderPage', { path: filePath, pageIndex, expectedSha256 }),
 
   /** Professional PDF Production Platform IPC surface (M121-M135). */
   productionChooseFile: (): Promise<{ path: string; name: string; sha256: string } | null> =>

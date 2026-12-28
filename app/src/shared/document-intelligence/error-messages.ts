@@ -60,6 +60,10 @@ const DOC_INTEL_ERROR_MESSAGES: Readonly<Record<string, string>> = {
     'The source document is no longer available. Choose it again before saving.',
   CONFIRM_INPUT_MODIFIED_CONCURRENTLY:
     'The source document changed on disk after previewing. Preview again before saving.',
+  INVALID_OCR_CORRECTION:
+    'Enter one changed word of up to 256 visible characters without spaces.',
+  STALE_OCR_WORD:
+    'This word no longer matches its page. Run OCR again before correcting it.',
   OCR_BACKEND_UNAVAILABLE:
     'The selected local OCR engine is not available on this computer. Choose another backend in Preferences.',
   BACKEND_UNAVAILABLE:

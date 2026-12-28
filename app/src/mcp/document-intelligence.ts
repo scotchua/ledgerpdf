@@ -37,7 +37,7 @@ const TOOL_DESCRIPTIONS: Record<DocumentIntelligenceToolName, string> = {
   document_ocr_region: 'Run local OCR on a normalized [x0, y0, x1, y1] page region.',
   document_ocr_searchable_pdf: 'Create an appearance-preserving searchable PDF copy (preview+confirm required).',
   document_ocr_quality_report: 'Audit OCR confidence, suspicious tokens, and unrecognized ink regions.',
-  document_ocr_correct_word: 'Record a reversible human OCR correction entry.',
+  document_ocr_correct_word: 'Validate one OCR correction proposal for the caller’s current session. Use document_ocr_run fileSha256 as expected_sha256, the zero-based page_index, word_id, exact original_text and source_box copied from word.box. Keep the returned change in caller memory only. Nothing is saved to the PDF or attributed to a human reviewer.',
   document_layout_reconstruct: 'Reconstruct 23 semantic layout element types & reading order.',
   document_extract_by_mode: 'Extract document content in any of 5 structured/reading-order modes.',
   document_tables_extract: 'Extract bordered, scanned raster, and borderless financial tables with SourceRef.',
