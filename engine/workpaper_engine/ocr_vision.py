@@ -26,10 +26,16 @@ provides; splitting it further would invent precision.
 from __future__ import annotations
 
 import re
+import threading
+import time
 
 # Vision groups by line; these split a line into the tokens a preparer would
 # point at. Keeping punctuation inside a token matters: "84,200.00" is one word.
 _WORD = re.compile(r"\S+")
+
+# PyObjC fills in framework names on first use and that is not safe from two
+# threads at once, so one page image is read at a time.
+_ONE_AT_A_TIME = threading.Lock()
 
 
 def _utf16_range(text: str, start: int, end: int) -> tuple[int, int]:
@@ -62,6 +68,18 @@ def read(png_path: str) -> tuple[list[dict], str | None]:
     """Recognize text in a PNG. Returns (words, error) in normalized display
     space with the same origin convention as the rest of the engine: nx left to
     right, ny TOP to bottom."""
+    with _ONE_AT_A_TIME:
+        for pause in (0.5, 2.0, None):
+            words, problem = _read(png_path)
+            # On a busy Mac the framework sometimes cannot start its model and
+            # works a moment later. A lasting failure is still reported.
+            if pause is None or not (problem or "").startswith("Vision failed"):
+                break
+            time.sleep(pause)
+        return words, problem
+
+
+def _read(png_path: str) -> tuple[list[dict], str | None]:
     try:
         import Quartz
         import Vision

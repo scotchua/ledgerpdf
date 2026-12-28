@@ -167,6 +167,14 @@ if (inspectOnly) {
   process.exit(0)
 }
 
+// The shipped engine must read scans as well as the source engine does. Same
+// pages, same limits, and a missing OCR engine is a failure here too.
+{
+  const engine = path.join(resources, 'engine', process.platform === 'win32' ? 'workpaper-engine.exe' : 'workpaper-engine')
+  const accuracy = spawnSync(process.execPath, [path.join(appDir, 'scripts', 'verify-ocr-accuracy.mjs'), '--engine', engine], { stdio: 'inherit' })
+  if (accuracy.status !== 0) throw new Error('The packaged engine missed an OCR accuracy limit')
+}
+
 const PACKAGE_ACCESS = isolatedAgentAccess(
   path.resolve(appDir, '..', 'spike', 'out', 'agent-profile-package'),
   [path.resolve(appDir, '..', 'spike')]

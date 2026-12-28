@@ -53,6 +53,7 @@ class PreprocessResult:
     perspective_applied: bool = False
     dewarp_applied: bool = False
     scale_factor: float = 1.0
+    ocr_dpi: float = 240.0  # resolution of ocr_image; the caller sets it from the real render
     steps: list[str] = field(default_factory=list)
 
     def map_box_to_original(self, box: tuple[float, float, float, float]) -> tuple[float, float, float, float]:

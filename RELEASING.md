@@ -18,7 +18,21 @@ publish there only through the separate export checkout in step 3.
 3. Install from the lockfiles and run `npm ci`.
 4. Run `npm audit --omit=dev`, a Python dependency audit, and secret scanning.
 5. Run `npm run verify`, `npm run verify:viewers`, `npm run package:dir`, and
-   `npm run verify:package` from `app/`.
+   `npm run verify:package` from `app/`. Tesseract must be installed. `verify`
+   measures OCR accuracy on the source engine and `verify:package` repeats it on
+   the packaged one. Both fail if any run misses the OCR release criterion: at
+   least 1,115 of 1,170 amounts exact, matching the saved Acrobat 26 Mac OCR of
+   the same 24 synthetic scans, plus the completeness, character, worst-page and
+   needless-flag limits. Runs are never averaged, and a measurement error fails.
+6. Read the OCR output even when it passes. Wrong amounts, lost signs and wrong
+   amounts with no review flag do not block a release by themselves. Record every
+   `GOAL MISSED` line with the release evidence. To fail on those goals too, run
+   `npm run verify:ocr-accuracy -- --strict` from `app/`, adding
+   `--engine /absolute/path/to/workpaper-engine` for the packaged engine.
+
+Do not turn an OCR pass into a wider claim. It covers one saved Acrobat result on
+24 synthetic pages, not other products or real client scans. The scores in
+`tools/ocr-accuracy/README.md` are past readings and do not decide a release.
 
 The packaged verifier reads the actual binary's complete Electron fuse wire,
 requires the renderer to load from `ledgerpdf://app`, checks that the MCP server

@@ -1,0 +1,3 @@
+# The gate checks every page by hash, so git must never rewrite these bytes.
+*.pdf binary
+*.json text eol=lf

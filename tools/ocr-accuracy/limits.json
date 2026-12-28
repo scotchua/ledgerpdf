@@ -1,0 +1,22 @@
+{
+  "labelsSha256": {
+    "tuning": "4aa750e0e11771faee7fabb338162944691b00f23bf89f0fd63522def9752d00",
+    "tuning-2": "5734541e854370af253aa7a8a44db6c34eb9d25f644786a9f90f10581ef9385b",
+    "tuning-3": "02ce542b26e8f7458915aaa5ffce02b54eeef9d54f6c1db5ae44df875fbede2a",
+    "tuning-4": "71a98e7b51cc08804d3bacc6fceea10d93170d4c4ebfad897c3e64c3d3d68e0e",
+    "scored": "a597b5228d5791b4d06c36c6a9d038fa887ac601cc5b1cffd743670bd3fde1f7"
+  },
+  "scored": {
+    "amounts": 1170,
+    "characters": 24669,
+    "characterAccuracy": 0.99,
+    "worstPageCharacterAccuracy": 0.95,
+    "amountAccuracy": 0.99,
+    "wrong": 5,
+    "unflaggedWrong": 0
+  },
+  "routes": {
+    "page-reading": {"needlessFlags": 23},
+    "scan-review": {}
+  }
+}
