@@ -1527,8 +1527,11 @@ def embed_session(pdf: pikepdf.Pdf, session: dict) -> int:
     _validate_saved_findings(session)
     if _signed_page_ids(session):
         _sync_acroform_appearances_if_needed(pdf)
-    page_token = secrets.token_hex(16)
-    stamp_page_ids(pdf, [page.get("id") for page in session.get("pages", []) if isinstance(page, dict)], page_token)
+    ids = [page.get("id") if isinstance(page, dict) else None for page in session.get("pages") or []]
+    # Only a save that names every page can later tell that one was replaced.
+    named = len(ids) == len(pdf.pages) and all(isinstance(pid, str) for pid in ids)
+    page_token = secrets.token_hex(16) if named else ""
+    stamp_page_ids(pdf, ids if named else None, page_token)
     data = _envelope_bytes(session, pdf, page_token)
 
     # Anchor 1 — document level. Visible in Acrobat's attachment pane, which is

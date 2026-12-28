@@ -146,6 +146,21 @@ def test_a_page_from_another_binder_is_not_taken_for_ours(tmp_path: Path):
     assert found["geometry_matches"] is False and found["page_ids"] == [None, "pg_1", "pg_2"]
 
 
+def test_a_first_format_save_still_matches_its_file(tmp_path: Path):
+    source, out = tmp_path / "source.pdf", tmp_path / "Binder.pdf"
+    with pikepdf.new() as pdf:
+        pdf.add_blank_page(page_size=(612, 792))
+        pdf.save(source)
+    export_binder({"output": str(out), "sources": {"s": str(source)}, "annotations": [],
+                   "pages": [{"id": "pg_0", "source": "s", "index": 0, "rotate": 0}],
+                   "session": {"formatVersion": 1, "marks": [],
+                               "binder_pages": [{"id": "pg_0", "binder_index": 0}]}})
+    with pikepdf.open(out) as pdf:
+        found = read_session(pdf)
+        assert not any(WPT_PAGE in page.obj for page in pdf.pages)
+    assert found["geometry_matches"] is True and found["pages_reordered"] is False
+
+
 def test_pages_that_all_lost_their_names_are_flagged(tmp_path: Path):
     path = _binder(tmp_path)
     with pikepdf.open(path, allow_overwriting_input=True) as pdf:
