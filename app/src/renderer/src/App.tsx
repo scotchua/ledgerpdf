@@ -5192,7 +5192,6 @@ export default function App(): React.JSX.Element {
             />
           </>
         )}
-      </div>
 
       {findOpen && <BinderFindPanel session={session} query={findQuery} ocr={findOcr}
         state={findState} searchable={findSearchable} unsearchable={findUnsearchable} imageNeedsOcr={findImageNeedsOcr}
@@ -5212,6 +5211,7 @@ export default function App(): React.JSX.Element {
           setFindChecking(false); setFindTapeId(id); setFindTapeNotice('') }}
         onAddFigure={() => void addFindFigure()}
         onSelect={(hit) => void activateFindHit(hit)} onStep={stepFindHit} onStop={stopFind} onClose={closeFind} />}
+      </div>
 
       {compareOpen && <ComparePagesWorkspace binderPage={binderPageOriginal(session, current?.id)} onClose={() => setCompareOpen(false)} />}
       {docIntelOpen && (
