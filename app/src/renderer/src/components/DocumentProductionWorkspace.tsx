@@ -21,8 +21,7 @@ import './DocumentProductionWorkspace.css'
 import type { BinderPageOriginal } from '../edit-copy-original'
 
 function cleanProdError(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err)
-  return raw.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '').trim() || 'Could not open this PDF.'
+  return plainError(err, 'Could not open this PDF.')
 }
 
 interface SelectedFile {
@@ -293,7 +292,7 @@ export function DocumentProductionWorkspace({ binderPage = null, onClose }: Docu
       setHandoffs(list)
       setQueueError(null)
     } catch (err) {
-      setQueueError(err instanceof Error ? err.message : String(err))
+      setQueueError(plainError(err, 'The agent requests could not be loaded.'))
     }
   }, [])
 

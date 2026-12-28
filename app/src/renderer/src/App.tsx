@@ -475,7 +475,7 @@ export default function App(): React.JSX.Element {
       const plan = bookmarkIndexPlan(session, { pageCounts })
       return { plan, key: JSON.stringify(plan), error: null as string | null }
     } catch (error) {
-      return { plan: null, key: '', error: error instanceof Error ? error.message : 'Could not prepare the index plan.' }
+      return { plan: null, key: '', error: plainError(error, 'Could not prepare the index plan.') }
     }
   }, [sendPreflightOpen, session, pageCounts])
   const indexPlanKey = indexPlanState?.key ?? ''
@@ -506,7 +506,7 @@ export default function App(): React.JSX.Element {
         setIndexPreview({ key, value })
     } catch (error) {
       if (run === indexPreviewGeneration.current && currentIndexPlanKey.current === key && preflightOpenRef.current)
-        setIndexPreviewError(error instanceof Error ? error.message : 'Could not preview this index.')
+        setIndexPreviewError(plainError(error, 'Could not preview this index.'))
     } finally {
       if (run === indexPreviewGeneration.current) setIndexPreviewBusy(false)
     }
@@ -885,7 +885,7 @@ export default function App(): React.JSX.Element {
       result.error === LIVE_PUSH_UNCONFIRMED
         ? 'The binder was slow to answer, so the agent change may or may not be in it. Check the page before going on.'
         : !result.ok
-        ? `The agent change was not applied. ${result.error ?? ''}`
+        ? `The agent change was not applied. ${plainError(result.error, 'Ask the agent to try again.')}`
         : decision === 'approve'
           ? 'Approved. The agent change is in the binder.'
           : 'Rejected. The binder was not changed.'
@@ -1193,7 +1193,7 @@ export default function App(): React.JSX.Element {
       const target = await window.wpt.writeLegendDoc(legendMarkdown(session))
       const res = await window.wpt.probe(target)
       if (!res.ok || !res.probe) {
-        return setStatus(`Could not build the legend page — ${res.error ?? 'unreadable'}`)
+        return setStatus(`Could not build the legend page — ${plainError(res.error, 'it could not be drawn. Try again.')}`)
       }
       // Ours by name, and it only ever lives in a folder we write. A file the
       // user named this themselves would be replaced too, which is why the
@@ -1483,7 +1483,7 @@ export default function App(): React.JSX.Element {
         const r = res.result as { pages?: unknown[]; skipped?: unknown[] }
         setStatus(`Saved a searchable copy to ${baseName(output)}: ${r.pages?.length ?? 0} pages recognized, ${r.skipped?.length ?? 0} skipped. OCR text is an estimate.`)
       }
-      else setStatus(`Saved page images to ${output}.`)
+      else setStatus(`Saved page images to the folder ${baseName(output)}.`)
     } catch (e) {
       setStatus(`Nothing was saved. ${plainError(e, 'This PDF could not be processed.')}`)
     }
@@ -1643,7 +1643,7 @@ export default function App(): React.JSX.Element {
       setFindTapeNotice({ message: `Added ${figure.source.text} to ${tape.title || tape.id}.`,
         tape: tape.id, line: tape.entries.length, source: figure.source })
     } catch (error) {
-      if (current()) setFindTapeNotice(error instanceof Error ? error.message : 'The selected figure could not be verified.')
+      if (current()) setFindTapeNotice(plainError(error, 'The selected figure could not be verified.'))
     } finally {
       if (current()) setFindChecking(false)
     }
@@ -1698,7 +1698,7 @@ export default function App(): React.JSX.Element {
     } catch (error) {
       if (request === findValidationSeq.current) {
         setFindComparison(null)
-        setFindTapeNotice(error instanceof Error ? error.message : 'The printed figures could not be checked.')
+        setFindTapeNotice(plainError(error, 'The printed figures could not be checked.'))
       }
     } finally {
       if (request === findValidationSeq.current) {
@@ -1824,7 +1824,7 @@ export default function App(): React.JSX.Element {
           setSelectedMarkId(id)
           if (!keepMark) setArmed(null)
         } catch (error) {
-          setStatus(`Could not place captured graphic stamp: ${(error as Error).message}`)
+          setStatus(`Could not place the stamp: ${plainError(error, 'its picture could not be used.')}`)
           setArmed(null)
         }
         return
@@ -3050,7 +3050,7 @@ export default function App(): React.JSX.Element {
     if (!unchanged()) return cancelChanged(res.kind === 'binder' ? res.path : null)
 
     if (res.kind === 'error') {
-      return setStatus(`Cannot open ${baseName(res.path)} — ${res.error}`)
+      return setStatus(`Cannot open ${baseName(res.path)} — ${plainError(res.error, 'the file could not be read. It may be damaged.')}`)
     }
 
     // An ordinary PDF with nothing of ours inside. When someone tells the OS or
@@ -3064,7 +3064,7 @@ export default function App(): React.JSX.Element {
     if (res.kind === 'plain') {
       const probed = await window.wpt.probe(res.path)
       if (!probed.ok || !probed.probe) {
-        return setStatus(`Cannot open ${baseName(res.path)} — ${probed.error ?? 'unreadable'}`)
+        return setStatus(`Cannot open ${baseName(res.path)} — ${plainError(probed.error, 'the file could not be read. It may be damaged.')}`)
       }
       // A fresh binder, not appended to whatever was open: "Open" replaces, and
       // the unsaved-changes guard at the top of this function already protected
@@ -3101,7 +3101,7 @@ export default function App(): React.JSX.Element {
       const probed = await window.wpt.probe(res.workingPath)
       if (!probed.ok || !probed.probe) {
         await releaseFailedNext(res.path)
-        return setStatus(`Cannot read ${baseName(res.path)} — ${probed.error ?? 'unreadable'}`)
+        return setStatus(`Cannot read ${baseName(res.path)} — ${plainError(probed.error, 'the file could not be read. It may be damaged.')}`)
       }
       const rebound = rebindToBinder(
         parsed.session,
@@ -3185,7 +3185,7 @@ export default function App(): React.JSX.Element {
 
     // ---- the older two-file format, opened once so it can be converted
     if (res.session === undefined) {
-      return setStatus(`Cannot open session — ${res.error ?? 'unreadable file'}`)
+      return setStatus(`Cannot open session — ${plainError(res.error, 'the file could not be read. It may be damaged.')}`)
     }
     let parsed = parseSession(res.session)
     let recovered = !!res.recoveredFrom
@@ -3219,7 +3219,7 @@ export default function App(): React.JSX.Element {
         }
         const checked = await window.wpt.probe(replacement)
         if (!checked.ok || !checked.probe) {
-          return setStatus(`Cannot use ${baseName(replacement)} — ${checked.error ?? 'unreadable'}`)
+          return setStatus(`Cannot use ${baseName(replacement)} — ${plainError(checked.error, 'the file could not be read. It may be damaged.')}`)
         }
         candidate = replacement
         probe = checked.probe as ProbeWire
@@ -5260,7 +5260,7 @@ export default function App(): React.JSX.Element {
                     : `Created native binder tape ${res.tapeId} (${res.addedEntries} entries).`
                 }
               } catch (err) {
-                return { ok: false, message: err instanceof Error ? err.message : String(err) }
+                return { ok: false, message: plainError(err, 'The tape could not be created.') }
               }
             }}
             onAppendNativeTape={({ tapeId, cells }) => {
@@ -5338,7 +5338,7 @@ export default function App(): React.JSX.Element {
                 revision: current.revision, documentId: current.documentId })
               setReviewOpen(false)
             } catch (error) {
-              const reason = error instanceof Error ? error.message : 'Could not prepare the internal register.'
+              const reason = plainError(error, 'Could not prepare the internal register.')
               setRegisterOpenError(reason)
               setStatus(reason)
             }
@@ -5504,7 +5504,7 @@ export default function App(): React.JSX.Element {
               setAgentWriteMode(await window.wpt.setAgentWriteMode(mode))
             } catch (error) {
               setAgentWriteMode(await window.wpt.agentWriteMode())
-              setStatus(`That choice was not saved. ${String((error as Error).message ?? error)}`)
+              setStatus(`That choice was not saved. ${plainError(error, 'Try again.')}`)
             }
           }}
           onToggleLive={async () => {

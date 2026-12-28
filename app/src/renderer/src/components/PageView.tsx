@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { plainError } from '../../../shared/plain-errors'
 import type { TapeEvidenceOrigin } from '../tape-evidence-origin'
 import type { MarkLocation } from '../mark-navigation'
 import { markRevealTarget } from '../mark-navigation'
@@ -121,7 +122,7 @@ function PageCanvas({
       page.crop
     )
       .then(() => live && setError(null))
-      .catch((e) => live && setError(String(e?.message ?? e)))
+      .catch((e) => live && setError(plainError(e, 'This page could not be drawn.')))
     return () => {
       live = false
     }

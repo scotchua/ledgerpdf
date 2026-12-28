@@ -101,8 +101,7 @@ export function isNativeEditorPreviewMismatch(error: unknown): boolean {
 }
 
 function cleanNativeEditorError(error: unknown): string {
-  const raw = error instanceof Error ? error.message : String(error)
-  return raw.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '').trim() || 'Could not open this PDF.'
+  return plainError(error, 'Could not open this PDF.')
 }
 
 export function queueNativeEditorOperation(
@@ -1098,7 +1097,7 @@ export function NativeEditorWorkspace({ binderPage = null, onClose, onUnsavedCha
                   try {
                     setHandoffs(await window.wpt.nativeEditorHandoffList())
                   } catch (e) {
-                    setHandoffError((e as Error).message)
+                    setHandoffError(plainError(e, 'The agent requests could not be loaded.'))
                   }
                 }
               }}
@@ -1356,7 +1355,7 @@ export function NativeEditorWorkspace({ binderPage = null, onClose, onUnsavedCha
                             if (!res.ok) setHandoffError(res.error || 'Dismiss failed')
                             setHandoffs(await window.wpt.nativeEditorHandoffList())
                           } catch (err) {
-                            setHandoffError(err instanceof Error ? err.message : String(err))
+                            setHandoffError(plainError(err, 'That request could not be answered. Try again.'))
                           }
                         }}
                       >
@@ -1387,7 +1386,7 @@ export function NativeEditorWorkspace({ binderPage = null, onClose, onUnsavedCha
                             if (!res.ok) setHandoffError(res.error || 'Approval failed')
                             setHandoffs(await window.wpt.nativeEditorHandoffList())
                           } catch (err) {
-                            setHandoffError(err instanceof Error ? err.message : String(err))
+                            setHandoffError(plainError(err, 'That request could not be answered. Try again.'))
                           }
                         }}
                       >
@@ -1403,7 +1402,7 @@ export function NativeEditorWorkspace({ binderPage = null, onClose, onUnsavedCha
                             if (!res.ok) setHandoffError(res.error || 'Reject failed')
                             setHandoffs(await window.wpt.nativeEditorHandoffList())
                           } catch (err) {
-                            setHandoffError(err instanceof Error ? err.message : String(err))
+                            setHandoffError(plainError(err, 'That request could not be answered. Try again.'))
                           }
                         }}
                       >

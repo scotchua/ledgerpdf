@@ -193,7 +193,6 @@ export function SignatureWorkspace({
                   </p>
                 </div>
               )}
-              <p>{result.note}</p>
               {result.signatures.length === 0 ? (
                 result.unaccountedSignatureData ? (
                   <p>Signature status is incomplete because unaccounted signature data is present. Do not treat this document as unsigned.</p>
@@ -292,22 +291,22 @@ export function SignatureWorkspace({
                   />
                 </label>
                 <label>
-                  DocMDP{' '}
+                  Later changes{' '}
                   <select
                     aria-label="DocMDP level"
                     value={(result?.signatureCount ?? 0) > 0 ? '' : docMdpP}
                     disabled={busy || (result?.signatureCount ?? 0) > 0}
                     onChange={(e) => setDocMdpP(e.target.value as '' | '1' | '2' | '3')}
                   >
-                    <option value="">None (approval)</option>
-                    <option value="1">P=1 (no changes permitted)</option>
-                    <option value="2">P=2 (forms &amp; signing)</option>
-                    <option value="3">P=3 (comments, forms &amp; signing)</option>
+                    <option value="">Not restricted</option>
+                    <option value="1">No changes allowed</option>
+                    <option value="2">Form filling and signing only</option>
+                    <option value="3">Comments, form filling and signing only</option>
                   </select>
                 </label>
                 {(result?.signatureCount ?? 0) > 0 && (
                   <p role="note">
-                    Certification lock (DocMDP) can only be set on the first signature of an unsigned PDF.
+                    A limit on later changes can only be set with the first signature.
                   </p>
                 )}
               </div>

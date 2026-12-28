@@ -135,6 +135,17 @@ async function run(win) {
   await until('!document.querySelector(".ne-overlay")')
   await click('.binder-find-close')
 
+  // ---- the redaction window fills its frame: no blank strip beside the scroll bar
+  await click('.pdf-tools-trigger')
+  await until('!!document.querySelector(".redaction-copy-trigger")')
+  await click('.redaction-copy-trigger')
+  await until('!!document.querySelector(".redaction-workspace")')
+  const gap = await js(`(() => { const r = (s) => document.querySelector(s).getBoundingClientRect().width
+    return Math.round(r('.redaction-dialog') - r('.redaction-workspace')) })()`)
+  check('Redact a PDF copy fills its window', gap === 0, gap)
+  await js(`[...document.querySelectorAll('.redaction-workspace button')].find((b) => b.innerText.trim() === 'Close').click()`)
+  await until('!document.querySelector(".redaction-workspace")')
+
   // ---- the Document Intelligence preview knows how many pages there are
   menu('document-intelligence')
   const button = (name) => `[...document.querySelectorAll('aside button')].find((b) => b.innerText.trim() === '${name}')`

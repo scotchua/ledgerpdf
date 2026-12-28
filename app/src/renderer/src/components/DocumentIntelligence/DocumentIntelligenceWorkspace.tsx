@@ -1264,11 +1264,11 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
       case 'batch':
         return (
           <div style={panelStyle} data-workspace="batch" role="tabpanel">
-            <h3>Industrial Batch Processing &amp; Crash-Safe Queue</h3>
+            <h3>Process a file</h3>
             <p style={{ fontSize: 12, color: colors.muted }}>
               Each run asks where to save, then writes its files to a new folder there.
             </p>
-            <div style={{ display: 'flex', gap: 8 }}>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
               <button style={btnStyle} disabled={busy || !filePath || !client.chooseOutputFolder} onClick={() => void runBatch('accounting')}>
                 Run Accounting Pipeline Recipe
               </button>

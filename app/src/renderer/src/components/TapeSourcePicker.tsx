@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { plainError } from '../../../shared/plain-errors'
 import { formatAmount, sourceOf, tapeSourceIdentity, type Session } from '../session'
 import { printedFigures, type TapeSourceCandidate } from '../printed-figures'
 
@@ -44,7 +45,7 @@ export function TapeSourcePicker({ session, defaultPageId, onPick, onCancel }: {
         setItems(found)
         if (!found.length) setMessage('No whole printed figures were found on this page.')
       })
-      .catch((error) => { if (live) setMessage(error instanceof Error ? error.message : 'Source unavailable') })
+      .catch((error) => { if (live) setMessage(plainError(error, 'The source page could not be read.')) })
       .finally(() => { if (live) setLoading(false) })
     return () => { live = false }
   }, [pageId, page?.rotate, page?.crop, page?.index, source?.path, source?.fingerprint?.sha256, identity?.fingerprint, identity?.sourceIndex])

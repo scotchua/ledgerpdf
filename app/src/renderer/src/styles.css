@@ -4860,7 +4860,7 @@ button.preflight-anyway.armed:hover:not(:disabled) {
   color: var(--text); background: var(--surface);
 }
 .redaction-dialog::backdrop { background: rgb(17 30 34 / 0.55); }
-.redaction-workspace { width: 100%; max-width: 100%; box-sizing: border-box; }
+.redaction-dialog > .redaction-workspace { width: 100%; max-width: 100%; box-sizing: border-box; }
 .redaction-workspace header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .redaction-workspace p { max-width: 75ch; line-height: 1.45; }
 .redaction-dialog :is(button, input, select) { min-height: 44px; }
