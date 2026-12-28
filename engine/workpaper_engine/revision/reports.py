@@ -529,6 +529,13 @@ def _build_xlsx_bytes(payload: dict[str, Any]) -> bytes:
         ])
     ws_dec.auto_filter.ref = ws_dec.dimensions
 
+    # Text such as "#N/A" copied from a client's page is that text, not an error of ours.
+    for sheet in wb.worksheets:
+        for row in sheet.iter_rows():
+            for cell in row:
+                if cell.data_type == "e":
+                    cell.data_type = "s"
+
     buf = BytesIO()
     wb.save(buf)
     return buf.getvalue()

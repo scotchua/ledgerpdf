@@ -546,3 +546,16 @@ def test_a_difference_that_is_not_a_number_is_never_a_formula(tmp_path: Path, va
                                    "unresolved": []}, output_dir=tmp_path, stem="bad", financial_findings=fin)
     cell = openpyxl.load_workbook(out["xlsx"]["path"])["FinancialFindings"].cell(2, 5)
     assert cell.data_type == "s" and value in cell.value
+
+
+def test_error_words_from_a_page_stay_text_in_every_sheet(tmp_path: Path):
+    fin = [{"kind": "changed", "label": "#REF!", "deltaCentsExact": "#N/A",
+            "beforeValue": {"rawText": "#DIV/0!"}, "afterValue": {"rawText": "#VALUE!"}}]
+    out = export_revision_reports({"beforeSha256": "a" * 64, "afterSha256": "b" * 64, "beforePageCount": 1,
+                                   "afterPageCount": 1, "mappings": [], "groups": [],
+                                   "added": [{"afterPage": 0, "afterLabel": "#NAME?"}], "removed": [],
+                                   "unresolved": []}, output_dir=tmp_path, stem="words", financial_findings=fin)
+    book = openpyxl.load_workbook(out["xlsx"]["path"])
+    found = {cell.value: cell.data_type for sheet in book for row in sheet.iter_rows() for cell in row
+             if str(cell.value).startswith("#")}
+    assert found == dict.fromkeys(["#REF!", "#N/A", "#DIV/0!", "#VALUE!", "#NAME?"], "s")
