@@ -108,6 +108,7 @@ import {
   isUndoShortcut,
   resolvePageNavigationKey
 } from './keyboard-shortcuts'
+import { DELETE_KEY, MOD, SHIFT } from './key-labels'
 import { PageView } from './components/PageView'
 import { ThumbnailRail } from './components/ThumbnailRail'
 import { previewFindTapeComparison, saveFindTapeComparison, type FindTapeComparisonPreview } from './find-tape-comparison'
@@ -215,7 +216,6 @@ import {
   type MarkSizePreferences
 } from './mark-preferences'
 
-const MOD = window.wpt.platform === 'darwin' ? '⌘' : 'Ctrl'
 const REPAGINATION_TEMPLATES_KEY = 'ledgerpdf:repagination-templates:v1'
 
 /**
@@ -4520,7 +4520,7 @@ export default function App(): React.JSX.Element {
         >
           ↓
         </button>
-        <button onClick={remove} disabled={!count} title="Delete (undoable)  ⌫">
+        <button onClick={remove} disabled={!count} title={`Delete (undoable)  ${DELETE_KEY}`}>
           Delete
         </button>
         <StatusMenu
@@ -4689,7 +4689,7 @@ export default function App(): React.JSX.Element {
               style={{ color: kind === 'highlight' ? '#c9a800' : SHAPE_COLORS[shapeColor] }}
               onClick={() => setArmed({ kind })}
               title={`${label} — drag to draw  (${key})${
-                kind === 'rect' || kind === 'ellipse' ? '. Hold ⇧ for a square/circle.' : ''
+                kind === 'rect' || kind === 'ellipse' ? `. Hold ${SHIFT.replace('+', '')} for a square/circle.` : ''
               }`}
             >
               {kind === 'textbox' ? <span className="glyph-note">{glyph}</span> : glyph}
@@ -4727,7 +4727,7 @@ export default function App(): React.JSX.Element {
         <button onClick={undo} title={`Undo  ${MOD}Z`}>
           ↶
         </button>
-        <button onClick={redo} title={`Redo  ${MOD}⇧Z`}>
+        <button onClick={redo} title={`Redo  ${MOD}${SHIFT}Z`}>
           ↷
         </button>
         {/* Add, Open and Save are the file verbs. They wrap as one group, so a
@@ -4749,7 +4749,7 @@ export default function App(): React.JSX.Element {
           onSaveAs={() => void saveBinder(true)}
           onSendOut={() => void saveCopyToSendOut()}
           disabled={busy || !pages.length}
-          saveHint={`Save this binder  ${MOD}S    (${MOD}⇧S to save it under a new name)`}
+          saveHint={`Save this binder  ${MOD}S    (${MOD}${SHIFT}S to save it under a new name)`}
           sendHint={`Save a copy for a client or a file room. Marks are printed on permanently and it cannot be reopened for editing.  ${MOD}E`}
         />
         </span>
@@ -4775,7 +4775,7 @@ export default function App(): React.JSX.Element {
           <button className="binder-find-trigger" type="button" onClick={openFind}
             title={`Find in binder  ${MOD}F`}>Find</button>
           <button type="button" className="edit-copy-trigger" onClick={openEditCopy}
-            title={`Edit a separate PDF copy  ${MOD}⇧E`}>Edit a copy…</button>
+            title={`Edit a separate PDF copy  ${MOD}${SHIFT}E`}>Edit a copy…</button>
           <PdfToolsMenu
             triggerAttributes={{ 'data-locate-original-trigger': '' }}
             items={[
@@ -4792,8 +4792,8 @@ export default function App(): React.JSX.Element {
               {
                 className: 'form-copy-trigger',
                 label: 'Fill a form…',
-                title: `Fill a native PDF form in a new copy  ${MOD}⇧U`,
-                shortcut: `${MOD}⇧U`,
+                title: `Fill a native PDF form in a new copy  ${MOD}${SHIFT}U`,
+                shortcut: `${MOD}${SHIFT}U`,
                 keyShortcuts: 'Control+Shift+U Meta+Shift+U',
                 onSelect: openFormCopy
               },
@@ -5574,7 +5574,7 @@ export default function App(): React.JSX.Element {
 
       <AgentApprovalCard
         view={approvals}
-        shortcut={window.wpt.platform === 'darwin' ? '⇧⌘A' : 'Ctrl+Shift+A'}
+        shortcut={`${MOD}${SHIFT}A`}
         pageNumber={(id) => {
           const at = pages.findIndex((page) => page.id === id)
           return at < 0 ? null : at + 1
@@ -5683,7 +5683,7 @@ export default function App(): React.JSX.Element {
         <span className="muted">
           {binderPath ? baseName(binderPath) : 'unsaved binder'}
           {dirty ? ' · unsaved changes' : binderPath ? ' · saved' : ''} · drag to reorder · [ ] rotate ·
-          ⌫ delete · {MOD}Z undo
+          {DELETE_KEY} delete · {MOD}Z undo
         </span>
       </footer>
       {shortcutsOpen && <ShortcutsDialog isMac={window.wpt.platform === 'darwin'}

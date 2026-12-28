@@ -55,7 +55,7 @@ for (const [cls, action] of moved) {
 }
 check('Fill a form keeps its visible and announced shortcut',
   tools.includes("keyShortcuts: 'Control+Shift+U Meta+Shift+U'") && menu.includes('aria-keyshortcuts={item.keyShortcuts}') &&
-  tools.includes('shortcut: `${MOD}⇧U`'))
+  tools.includes('shortcut: `${MOD}${SHIFT}U`'))
 check('the keyboard shortcuts still call the same handlers',
   /shortcut && e\.shiftKey && e\.key\.toLowerCase\(\) === 'u'[\s\S]{0,200}openFormCopy\(\)/.test(app) &&
   /shortcut && e\.shiftKey && e\.key\.toLowerCase\(\) === 'e'[\s\S]{0,200}openEditCopy\(\)/.test(app) &&

@@ -25,6 +25,7 @@ import { renderInto } from '../pdf'
 import { MarkLayer } from './MarkLayer'
 import { TapeLayer } from './TapeLayer'
 import { ShapeLayer } from './ShapeLayer'
+import { MOD } from '../key-labels'
 import { LinkLayer } from './LinkLayer'
 import { ReadingRuler } from './ReadingRuler'
 import { pickSpreadPage } from '../spread-current'
@@ -809,26 +810,26 @@ export function PageView({
                 aria-pressed={rulerVisible} onClick={() => setRulerVisible(!rulerVisible)}>
                 Ruler
               </button>
-              <button onClick={() => nudgeZoom(-1)} title="Zoom out  ⌘−">
+              <button onClick={() => nudgeZoom(-1)} title={`Zoom out  ${MOD}−`}>
                 −
               </button>
               <span className="zoom-pct" title="Current zoom">
                 {Math.round(effective * 100)}%
               </span>
-              <button onClick={() => nudgeZoom(1)} title="Zoom in  ⌘+">
+              <button onClick={() => nudgeZoom(1)} title={`Zoom in  ${MOD}+`}>
                 +
               </button>
               <button
                 className={zoom.mode === 'fitWidth' ? 'on' : ''}
                 onClick={() => setZoom({ mode: 'fitWidth' })}
-                title="Fit width  ⌘0"
+                title={`Fit width  ${MOD}0`}
               >
                 Fit W
               </button>
               <button
                 className={zoom.mode === 'fitPage' ? 'on' : ''}
                 onClick={() => setZoom({ mode: 'fitPage' })}
-                title="Fit page  ⌘9"
+                title={`Fit page  ${MOD}9`}
               >
                 Fit P
               </button>

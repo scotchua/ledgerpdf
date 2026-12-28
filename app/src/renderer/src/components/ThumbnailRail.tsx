@@ -13,6 +13,7 @@ import {
 import { cropKey } from '../../../shared/page-crop'
 import { renderThumb } from '../pdf'
 import { MARK_COLOR } from './MarkLayer'
+import { DELETE_KEY } from '../key-labels'
 import { thumbnailContextTargetIds } from '../keyboard-shortcuts'
 import { ROW_CHROME, THUMB_WIDTH, thumbnailAt, thumbnailGeometry, thumbnailOffsets, thumbnailWindow } from './thumbnail-window'
 
@@ -513,7 +514,7 @@ export function ThumbnailRail({
               <span>
                 Delete {contextMenu.ids.length === 1 ? 'page' : `${contextMenu.ids.length} pages`}
               </span>
-              <span className="thumb-context-key" aria-hidden="true">⌫</span>
+              <span className="thumb-context-key" aria-hidden="true">{DELETE_KEY}</span>
             </button>
           )}
         </div>

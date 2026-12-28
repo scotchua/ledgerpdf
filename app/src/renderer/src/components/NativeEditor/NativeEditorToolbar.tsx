@@ -1,3 +1,4 @@
+import { MOD, SHIFT } from '../../key-labels'
 import React from 'react'
 import type {
   NativeEditorToolMode,
@@ -52,9 +53,6 @@ export interface NativeEditorToolbarProps {
   listStyle: 'none' | 'bullet' | 'numbered'
   onChangeListStyle: (ls: 'none' | 'bullet' | 'numbered') => void
 }
-
-const IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent)
-const MOD_LABEL = IS_MAC ? '⌘' : 'Ctrl+'
 
 const TOOLS: Array<{ id: NativeEditorToolMode; label: string; title: string }> = [
   { id: 'select', label: 'Select', title: 'Select, move, resize, or multi-select objects' },
@@ -148,10 +146,10 @@ export function NativeEditorToolbar(props: NativeEditorToolbarProps): React.JSX.
         </div>
 
         <div className="ne-tool-group" role="group" aria-label="Undo and redo">
-          <button type="button" className="ne-tool-btn" disabled={!canUndo || busy} onClick={onUndo} title={`Undo (${MOD_LABEL}Z)`}>
+          <button type="button" className="ne-tool-btn" disabled={!canUndo || busy} onClick={onUndo} title={`Undo (${MOD}Z)`}>
             Undo
           </button>
-          <button type="button" className="ne-tool-btn" disabled={!canRedo || busy} onClick={onRedo} title={`Redo (${MOD_LABEL}⇧Z)`}>
+          <button type="button" className="ne-tool-btn" disabled={!canRedo || busy} onClick={onRedo} title={`Redo (${MOD}${SHIFT}Z)`}>
             Redo
           </button>
         </div>
@@ -330,7 +328,7 @@ export function NativeEditorToolbar(props: NativeEditorToolbarProps): React.JSX.
             )}
             <button type="button" className="ne-tool-btn" disabled={busy} onClick={() => onReorderObject('bring_forward')}>Fwd</button>
             <button type="button" className="ne-tool-btn" disabled={busy} onClick={() => onReorderObject('send_backward')}>Back</button>
-            <button type="button" className="ne-tool-btn" disabled={busy} onClick={onDuplicateSelected} title={`Duplicate (${MOD_LABEL}D)`}>Dup</button>
+            <button type="button" className="ne-tool-btn" disabled={busy} onClick={onDuplicateSelected} title={`Duplicate (${MOD}D)`}>Dup</button>
             <button type="button" className="ne-tool-btn ne-danger-btn" disabled={busy} onClick={onDeleteSelected} title="Delete">Del</button>
           </div>
         )}

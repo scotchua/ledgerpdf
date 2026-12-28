@@ -1,3 +1,4 @@
+import { DELETE_KEY } from '../key-labels'
 import { useInspectorField } from './useInspectorField'
 import {
   SHAPE_COLORS,
@@ -41,7 +42,7 @@ export function ShapeInspector({
     <div className="panel">
       <div className="panel-head">
         <span className="panel-title">{LABEL[shape.kind]}</span>
-        <button className="mi-delete" onClick={onDelete} title="Delete this shape  ⌫">
+        <button className="mi-delete" onClick={onDelete} title={`Delete this shape  ${DELETE_KEY}`}>
           Delete
         </button>
       </div>

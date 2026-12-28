@@ -7,6 +7,7 @@ import {
   dateMarkText,
   type Mark
 } from '../session'
+import { DELETE_KEY } from '../key-labels'
 import { MARK_COLOR, MARK_GLYPH } from './MarkLayer'
 
 /**
@@ -49,7 +50,7 @@ export function MarkInspector({
     <div className="panel">
       <div className="panel-head">
         <span className="panel-title">Mark</span>
-        <button className="mi-delete" onClick={onDelete} title="Delete this mark  ⌫">
+        <button className="mi-delete" onClick={onDelete} title={`Delete this mark  ${DELETE_KEY}`}>
           Delete
         </button>
       </div>
