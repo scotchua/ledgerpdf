@@ -1370,14 +1370,16 @@ function carryBookmarkEdits(kept: Session, embedded: Session, rebound: Session):
   for (const [key, was] of before) {
     const now = after.get(key)
     if (!now) {
-      // Gone with its page is what the person did. Otherwise it was deleted.
-      if (live.has(was.page)) incomplete = true
+      // Only an added bookmark can be deleted on its own. Others go with their page.
+      if (key.startsWith(USER_BOOKMARK_PREFIX) && live.has(was.page)) incomplete = true
       continue
     }
     if (now.title === was.title && now.page === was.page) continue
     const place = `o:${BINDER_SOURCE_ID}:${was.at}`
     if (!written.has(place)) {
-      incomplete = true
+      // A document's own bookmark follows its first page when pages move. That is not an edit.
+      if (now.title !== was.title || key.startsWith(USER_BOOKMARK_PREFIX) ||
+        kept.bookmarkPages?.[key] !== embedded.bookmarkPages?.[key]) incomplete = true
       continue
     }
     if (now.title !== was.title) titles[place] = now.title
