@@ -40,7 +40,7 @@ import shutil
 import subprocess
 import tempfile
 
-from . import ocr_vision
+from . import ocr_careful, ocr_vision
 from .probe import sanitize_text
 
 # 300 dpi is the usual floor for reliable OCR of body text; below it, digits in
@@ -81,7 +81,8 @@ def _tesseract_available() -> bool:
 
 def _tesseract_env(png_path: str) -> dict[str, str]:
     """Minimal environment for the OCR child; nothing else is inherited."""
-    env = {"PATH": os.environ.get("PATH", ""), "HOME": os.path.dirname(png_path)}
+    # One thread each: several passes run side by side.
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": os.path.dirname(png_path), "OMP_THREAD_LIMIT": "1"}
     if os.name == "nt":
         # Windows processes need these to load DLLs and resolve temp paths.
         for key in ("SystemRoot", "SYSTEMROOT", "TEMP", "TMP"):
@@ -92,7 +93,7 @@ def _tesseract_env(png_path: str) -> dict[str, str]:
     return env
 
 
-def _tesseract_read(png_path: str) -> tuple[list[dict], str | None]:
+def _tesseract_pass(png_path: str, layout: str = "block") -> tuple[list[dict], str | None]:
     exe = _tesseract_exe()
     if not exe:
         return [], "tesseract not found"
@@ -102,7 +103,7 @@ def _tesseract_read(png_path: str) -> tuple[list[dict], str | None]:
         width, height = image.size
     try:
         done = subprocess.run(
-            [exe, png_path, "stdout", "--psm", "6", "tsv"],
+            [exe, png_path, "stdout", "--psm", str(ocr_careful.TESSERACT_LAYOUTS[layout]), "tsv"],
             capture_output=True,
             text=True,
             # Tesseract emits UTF-8 regardless of the Windows code page.
@@ -120,7 +121,9 @@ def _tesseract_read(png_path: str) -> tuple[list[dict], str | None]:
         return [], f"OCR failed: {(done.stderr or '').strip()[:200]}"
 
     words: list[dict] = []
-    for row in csv.DictReader(io.StringIO(done.stdout), delimiter="\t"):
+    # Tesseract does not quote its output. Without QUOTE_NONE, one stray '"' read off
+    # the page swallows every row up to the next one.
+    for row in csv.DictReader(io.StringIO(done.stdout), delimiter="\t", quoting=csv.QUOTE_NONE):
         text = sanitize_text((row.get("text") or "")).strip()
         if not text:
             continue
@@ -144,10 +147,46 @@ def _tesseract_read(png_path: str) -> tuple[list[dict], str | None]:
     return words, None
 
 
+# ------------------------------------------------------------- careful reading
+
+
+def _carefully(png_path: str, one_pass, plan, **traits) -> tuple[list[dict], str | None]:
+    """Read a rendered page several times and settle its figures (see ocr_careful)."""
+    from PIL import Image
+
+    def read(image, layout: str) -> list[dict]:
+        with tempfile.TemporaryDirectory() as tmp:
+            png = os.path.join(tmp, "pass.png")
+            image.save(png)
+            words, problem = one_pass(png, layout)
+        if problem:
+            raise ocr_careful.ReadFailed(problem)
+        return [w for w in words if w.get("conf", 100.0) >= MIN_CONFIDENCE]
+
+    with Image.open(png_path) as page:
+        image = page.convert("L")
+    try:
+        words = ocr_careful.read_page(image, OCR_DPI, read, plan, **traits)
+    except ocr_careful.ReadFailed as exc:
+        return [], str(exc)
+    for word in words:
+        x0, y0, x1, y1 = word["box"]
+        word.update(nx=round((x0 + x1) / 2, 5), ny=round((y0 + y1) / 2, 5), box=[round(v, 5) for v in (x0, y0, x1, y1)])
+    return words, None
+
+
+def _tesseract_read(png_path: str) -> tuple[list[dict], str | None]:
+    return _carefully(png_path, _tesseract_pass, ocr_careful.TESSERACT_PLAN, fives_as_dollars=True)
+
+
+def _vision_read(png_path: str) -> tuple[list[dict], str | None]:
+    return _carefully(png_path, lambda png, _layout: ocr_vision.read(png), ocr_careful.VISION_PLAN)
+
+
 # -------------------------------------------------------------------- registry
 
 _BACKENDS = (
-    ("macos-vision", ocr_vision.available, ocr_vision.read),
+    ("macos-vision", ocr_vision.available, _vision_read),
     ("tesseract", _tesseract_available, _tesseract_read),
 )
 
@@ -180,7 +219,8 @@ def ocr_page(page) -> tuple[list[dict], str | None, str | None]:
 
     Returns (words, error, engine). Coordinates are normalized against the page
     AS DISPLAYED — pdfium's render applies /Rotate — which is the same space
-    marks use, so a word's centre can be handed straight to a mark.
+    marks use, so a word's centre can be handed straight to a mark. A word with
+    `review: True` is a figure whose readings disagreed: check it on the page.
     """
     forced = os.environ.get("WPT_OCR_ENGINE")
     candidates = [

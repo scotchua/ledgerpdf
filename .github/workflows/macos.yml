@@ -30,7 +30,7 @@ jobs:
       group: macos-${{ github.ref }}
       cancel-in-progress: true
     runs-on: macos-15
-    timeout-minutes: 50
+    timeout-minutes: 75
     env:
       PACKAGE: ${{ github.event_name == 'workflow_dispatch' && inputs.package }}
     steps:

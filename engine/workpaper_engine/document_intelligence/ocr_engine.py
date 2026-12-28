@@ -38,6 +38,7 @@ from pypdf.generic import NameObject
 import pypdfium2 as pdfium
 from reportlab.pdfgen import canvas as rl_canvas
 
+from .. import ocr_careful
 from ..geometry import PageGeom, visual_to_user
 from ..pdf_snapshot import read_pdf_snapshot
 from . import (
@@ -56,8 +57,8 @@ from .preprocess import (
     preprocess_for_ocr,
 )
 
-OCR_DPI = 240
-MAX_OCR_PIXELS = 2400
+OCR_DPI = 300
+MAX_OCR_PIXELS = 4000
 SUSPICIOUS_CONF_FLOOR = 72.0
 REPROCESS_CONF_FLOOR = 65.0
 
@@ -619,7 +620,8 @@ def _run_tesseract_tsv(
         if r.returncode != 0:
             raise DocumentIntelligenceError("OCR_FAILED", f"Tesseract failed: {(r.stderr or '').strip()[:160]}")
         out: list[dict[str, Any]] = []
-        for row in csv.DictReader(BytesIO(r.stdout.encode("utf-8")).read().decode("utf-8").splitlines(), delimiter="\t"):
+        # QUOTE_NONE: a '"' read off the page is text, not the start of a quoted field.
+        for row in csv.DictReader(r.stdout.split("\n"), delimiter="\t", quoting=csv.QUOTE_NONE):
             txt = (row.get("text") or "").strip()
             if not txt:
                 continue
@@ -943,7 +945,14 @@ def _run_tesseract_multipass(
     best_img = prep.ocr_image
     best_cand_name = "primary_gray"
 
-    best_words = _run_tesseract_tsv(exe, prep.ocr_image, lang=opts.languages, psm=opts.psm)
+    def read_carefully(image: Image.Image) -> list[dict[str, Any]]:
+        def one_pass(sized: Image.Image, layout: str) -> list[dict[str, Any]]:
+            psm = opts.psm if layout == "block" else ocr_careful.TESSERACT_LAYOUTS[layout]
+            return _run_tesseract_tsv(exe, sized, lang=opts.languages, psm=psm)
+
+        return _settled_words(image, prep, one_pass, ocr_careful.TESSERACT_PLAN, fives_as_dollars=True)
+
+    best_words = read_carefully(prep.ocr_image)
     best_score = _score_ocr_pass(best_words)
     best_mean_conf = (sum(float(w["conf"]) for w in best_words) / len(best_words)) if best_words else 0.0
 
@@ -954,7 +963,7 @@ def _run_tesseract_multipass(
             osd_rot, script, osd_conf = _tesseract_osd(exe, osd_png)
         if opts.preprocess.auto_orient and osd_rot in (90, 180, 270) and (osd_conf >= 4.0 or best_score < 95.0):
             rot_img = prep.ocr_image.rotate(-osd_rot, expand=True, fillcolor=255)
-            rot_words = _run_tesseract_tsv(exe, rot_img, lang=opts.languages, psm=opts.psm)
+            rot_words = read_carefully(rot_img)
             rot_score = _score_ocr_pass(rot_words)
             if rot_score > best_score + 12.0:
                 prep.ocr_image = rot_img
@@ -973,7 +982,11 @@ def _run_tesseract_multipass(
         for cand_name, cand_img in selected_cands:
             c_words = _run_tesseract_tsv(exe, cand_img, lang=opts.languages, psm=opts.psm, timeout_s=20)
             c_score = _score_ocr_pass(c_words)
-            if c_score > best_score + 1.5:
+            # An amount split at a lost comma scores as two valid amounts, so the score alone would
+            # let one pass replace a whole amount that was already read with its two halves.
+            if c_score > best_score + 1.5 and not ocr_careful.divides_an_amount(
+                [(w["text"], w["box"]) for w in c_words], [(w["text"], w["box"]) for w in best_words]
+            ):
                 best_score = c_score
                 best_words = c_words
                 best_img = cand_img
@@ -985,6 +998,45 @@ def _run_tesseract_multipass(
             prep.ocr_image = best_img
 
     return best_words, orient_deg, script, best_img, best_cand_name
+
+
+def _settled_words(image: Image.Image, prep: PreprocessResult, one_pass: Any, plan: Any, **traits: Any) -> list[dict[str, Any]]:
+    """Read an image several times and settle its figures (see ocr_careful)."""
+
+    def read(sized: Image.Image, layout: str) -> list[dict]:
+        return [{**w, "t": w["text"]} for w in one_pass(sized, layout)]
+
+    words = ocr_careful.read_page(image, prep.ocr_dpi, read, plan, **traits)
+    for word in words:
+        word["text"] = word.pop("t")
+        word["settled"] = not word.get("review")
+    return words
+
+
+def _settled_by_another_backend(
+    word: dict[str, Any], active_backend: str, word_sets: list[tuple[str, list[dict[str, Any]]]]
+) -> str | None:
+    """The other engine's settled amount for a figure this engine's own readings disagreed on.
+
+    The word stays marked for review: only the better evidenced text is shown.
+    """
+    if word.get("settled") is not False:
+        return None
+    from .financial_reconstructor import diagnose_and_reconstruct_financial_token
+
+    for backend, words in word_sets:
+        if backend == active_backend:
+            continue
+        peer = max(words, key=lambda w: _box_iou_list(word["box"], w["box"]), default=None)
+        if (
+            peer is not None
+            and peer.get("settled")
+            and _box_iou_list(word["box"], peer["box"]) >= 0.25
+            and _is_financial_candidate_token(peer["text"])
+            and diagnose_and_reconstruct_financial_token(peer["text"]).is_valid_strict
+        ):
+            return str(peer["text"])
+    return None
 
 
 def _run_single_backend(
@@ -1002,10 +1054,12 @@ def _run_single_backend(
 
     if backend_name == "macos-vision":
         from .. import ocr_vision
-        with tempfile.TemporaryDirectory(prefix="ledgerpdf-vision-") as tmp:
-            v_png = os.path.join(tmp, "page.png")
-            prep.ocr_image.save(v_png, format="PNG")
-            v_words, v_err = ocr_vision.read(v_png)
+
+        def one_pass(sized: Image.Image, _layout: str) -> list[dict[str, Any]]:
+            with tempfile.TemporaryDirectory(prefix="ledgerpdf-vision-") as tmp:
+                v_png = os.path.join(tmp, "page.png")
+                sized.save(v_png, format="PNG")
+                v_words, v_err = ocr_vision.read(v_png)
             if v_err:
                 raise DocumentIntelligenceError("OCR_FAILED", f"macOS Vision OCR error: {v_err}")
             out: list[dict[str, Any]] = []
@@ -1020,7 +1074,9 @@ def _run_single_backend(
                     "block_num": 1,
                     "line_num": i_w + 1,
                 })
-            return out, 0, "Latin"
+            return out
+
+        return _settled_words(prep.ocr_image, prep, one_pass, ocr_careful.VISION_PLAN), 0, "Latin"
 
     if backend_name == "onnxruntime":
         model_path = _resolve_onnx_model(opts.onnx_model_path)
@@ -1052,6 +1108,7 @@ def ocr_image_region(
     page_index: int,
     options: OcrOptions | None = None,
     region: BBox | None = None,
+    dpi: float = OCR_DPI,
 ) -> OcrPageResult:
     """Run preprocessing + Milestone 78 Intelligent Multi-Engine OCR Arbitration + Milestone 79 Consensus."""
     from .financial_consensus import EngineObservation, compute_financial_consensus
@@ -1059,6 +1116,10 @@ def ocr_image_region(
 
     opts = options or OcrOptions()
     requested_backend = (opts.backend_by_page or {}).get(page_index, opts.backend)
+    if (requested_backend or "auto").strip().lower() == "auto":
+        # The same diagnostic override ordinary page reading honors (see ocr.py). It is as strict
+        # as an explicit request: an unavailable engine is an error, never a silent substitute.
+        requested_backend = os.environ.get("WPT_OCR_ENGINE") or requested_backend
     backend_candidates = candidate_ocr_backends(requested_backend, onnx_model_path=opts.onnx_model_path)
     is_auto = (requested_backend or "auto").strip().lower() == "auto"
 
@@ -1077,6 +1138,7 @@ def ocr_image_region(
         reg_w, reg_h = max(region.width, 1e-6), max(region.height, 1e-6)
 
     prep: PreprocessResult = preprocess_for_ocr(work_img, opts.preprocess)
+    prep.ocr_dpi = dpi * prep.scale_factor
     if opts.dot_matrix_mode:
         prep.ocr_image = _enhance_dot_matrix_and_faint_punctuation(prep.ocr_image)
         prep.steps.append("dot_matrix_and_faint_punctuation_recovery")
@@ -1196,9 +1258,10 @@ def ocr_image_region(
     page_total_contradiction = bool(arbitration_diag.get("printedTotalContradiction", False))
 
     for idx, rw in enumerate(raw_words):
-        txt = rw["text"]
+        settled_elsewhere = _settled_by_another_backend(rw, active_backend, all_backend_word_sets)
+        txt = settled_elsewhere or rw["text"]
         conf = float(rw["conf"])
-        reproc = False
+        reproc = bool(settled_elsewhere)
         is_fin = _is_financial_candidate_token(txt)
         diag_before = diagnose_and_reconstruct_financial_token(txt) if is_fin else None
         incomplete_before = bool(is_fin and _looks_incomplete_cents(txt))
@@ -1238,6 +1301,7 @@ def ocr_image_region(
 
         should_retry_word = bool(
             tess_exe
+            and "settled" not in rw  # already read several times, close-ups included
             and opts.reprocess_low_confidence
             and (
                 conf < REPROCESS_CONF_FLOOR
@@ -1285,6 +1349,9 @@ def ocr_image_region(
 
         full_box = _full_page_box(rw["box"])
         susp, susp_reasons = _flag_suspicious(txt, conf)
+        if rw.get("settled") is False:
+            susp = True
+            susp_reasons = tuple(sorted(set(susp_reasons) | {"Repeated readings of this figure disagree"}))
         incomplete_final = bool(is_fin and _looks_incomplete_cents(txt))
         if incomplete_final:
             susp = True
@@ -1575,6 +1642,7 @@ def ocr_pdf(
             page_index=pm.page_index,
             options=opts,
             region=opts.region,
+            dpi=scale * 72.0,
         )
         page_res.had_existing_ocr_layer = has_existing_ocr
         results.append(page_res)
