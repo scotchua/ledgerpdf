@@ -4608,6 +4608,7 @@ button.preflight-anyway.armed:hover:not(:disabled) {
   }
   .app:has(.touch-review-nav) .toolbar.touch-tools-open { display: block; }
   .app:has(.touch-review-nav) .toolbar button { min-height: 44px; }
+  .app:has(.touch-review-nav) .toolbar > button { align-items: center; margin: 4px 4px 0 0; }
   .binder-review-bar {
     order: -1;
     min-height: 40px;
@@ -5956,6 +5957,7 @@ button.preflight-anyway.armed:hover:not(:disabled) {
   flex-direction: column;
   font-size: 12px;
 }
+.ne-queue-status:empty { display: none; }
 .ne-queue-status > .ne-banner { flex: 1; }
 .ne-queue-empty { flex: 1; display: flex; align-items: center; padding: 0 14px; color: var(--muted, #4b5563); }
 .ne-main-split { flex: 1; display: flex; min-height: 0; }
@@ -6156,3 +6158,11 @@ textarea:focus-visible,
   color: #3a2c00;
 }
 .discard-prompt span { flex: 1 1 16rem; }
+
+.preflight-pages { border-collapse: collapse; }
+.preflight-pages th, .preflight-pages td { padding: 3px 16px 3px 0; text-align: left; vertical-align: top; }
+
+/* On smaller windows the message needs this room. Shortcuts (?) lists the keys. */
+@media (pointer: coarse), (max-width: 1400px) {
+  .statusbar .key-hints { display: none; }
+}

@@ -5686,8 +5686,10 @@ export default function App(): React.JSX.Element {
         </button>
         <span className="muted">
           {binderPath ? baseName(binderPath) : 'unsaved binder'}
-          {dirty ? ' · unsaved changes' : binderPath ? ' · saved' : ''} · drag to reorder · [ ] rotate ·
-          {DELETE_KEY} delete · {MOD}Z undo
+          {dirty ? ' · unsaved changes' : binderPath ? ' · saved' : ''}
+          <span className="key-hints">
+            {` · drag to reorder · [ ] to rotate · ${DELETE_KEY} to remove · ${MOD}Z to undo`}
+          </span>
         </span>
       </footer>
       {shortcutsOpen && <ShortcutsDialog isMac={window.wpt.platform === 'darwin'}

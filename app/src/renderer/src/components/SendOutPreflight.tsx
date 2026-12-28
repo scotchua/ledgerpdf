@@ -305,7 +305,7 @@ export function SendOutPreflight({
             {indexError && <p className="preflight-index-error" role="alert">Index unavailable: {indexError}
               {' '}You can send the copy without an index.</p>}
             {indexPreview && <div className="preflight-index-preview">
-              <p><strong>{indexPreview.rows.length} bookmark rows</strong> on {indexPreview.index_page_count}
+              <p><strong>{indexPreview.rows.length} bookmark {indexPreview.rows.length === 1 ? 'row' : 'rows'}</strong> on {indexPreview.index_page_count}
                 {' '}index {indexPreview.index_page_count === 1 ? 'page' : 'pages'}, after
                 {' '}{indexPreview.binder_page_count} binder pages. The appended outline entry is
                 {' '}<bdi>{indexPreview.outline_title}</bdi>.</p>

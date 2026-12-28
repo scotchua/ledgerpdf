@@ -193,7 +193,7 @@ export function PrintPreflightWorkspace({
 
           <section aria-label="Per-page geometry and fonts">
             <h3>Pages</h3>
-            <table>
+            <table className="preflight-pages">
               <thead>
                 <tr>
                   <th scope="col">Page</th>
