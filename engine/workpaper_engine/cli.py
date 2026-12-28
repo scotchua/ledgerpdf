@@ -58,8 +58,22 @@ def _handle_docintel_render_page(command: dict) -> dict:
     safe_path = adapter._assert_approved_path(str(command.get("path") or ""), must_exist=True, for_write=False)
     page_index = int(command.get("page_index", 0))
     scale = float(command.get("scale", 1.5))
+    source: str | bytes = str(safe_path)
+    receipt = {}
+    if "expected_sha256" in command:
+        # Bind the page pixels to the very bytes used for recognition. A hash
+        # followed by reopening the path could render a different PDF.
+        from .pdf_snapshot import read_pdf_snapshot
+        expected = command["expected_sha256"]
+        if not isinstance(expected, str) or not expected:
+            return {"ok": False, "error": {"code": "INVALID_REQUEST", "message": "Missing OCR source digest."}}
+        try:
+            source, digest = read_pdf_snapshot(str(safe_path), operation="OCR preview", expected=expected)
+        except (ValueError, OSError):
+            return {"ok": False, "error": {"code": "STALE_DOCUMENT_SHA256", "message": "Run OCR again to refresh the preview."}}
+        receipt["fileSha256"] = digest
     with PDFIUM_LOCK:
-        doc = pdfium.PdfDocument(str(safe_path))
+        doc = pdfium.PdfDocument(source)
         try:
             if page_index < 0 or page_index >= len(doc):
                 return {"ok": False, "error": {"code": "PAGE_OUT_OF_RANGE", "message": f"Page {page_index} out of range (0..{len(doc)-1})."}}
@@ -73,6 +87,7 @@ def _handle_docintel_render_page(command: dict) -> dict:
                 "result": {
                     "pageIndex": page_index,
                     "pageCount": len(doc),
+                    **receipt,
                     "width": pil_img.width,
                     "height": pil_img.height,
                     "pngDataUrl": f"data:image/png;base64,{encoded}",

@@ -75,7 +75,7 @@ import type { EditCopyOriginalRequest } from '../edit-copy';
 
 export interface DocumentIntelligenceClient {
   invokeTool: (tool: string, args: Record<string, unknown>, signal?: AbortSignal) => Promise<Record<string, unknown>>;
-  renderPagePngDataUrl: (path: string, pageIndex: number) => Promise<string>;
+  renderPagePngDataUrl: (path: string, pageIndex: number, expectedSha256?: string) => Promise<string>;
   chooseFile?: () => Promise<{ path: string; name: string } | null>;
   openOriginal?: (request: EditCopyOriginalRequest) => Promise<{ path: string; name: string; pageIndex: number }>;
   chooseSave?: (opts: { suggestedName?: string; format?: string; sourcePath?: string }) => Promise<{ path: string; name: string; exists: boolean } | null>;

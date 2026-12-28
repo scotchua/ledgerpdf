@@ -268,6 +268,348 @@ const editorApi = (calls) => new Proxy(calls, { get: (all, key) => all[key] ?? (
   assert.match(view.text(), /C\.pdf/)
 }
 
+// OCR proposals must follow the selected scan word across preview changes. A late or
+// mismatched receipt cannot replace the recognized word or appear in Undo history.
+{
+  const { DocumentIntelligenceWorkspace } = load('DocumentIntelligence/DocumentIntelligenceWorkspace.tsx')
+  const sha = 'a'.repeat(64)
+  const box = [0.1, 0.2, 0.4, 0.3]
+  const word = { wordId: 'p1_ocrw0', text: 'Rent', box, confidence: 95 }
+  const page = { pageIndex: 1, pageNumber: 2, words: [word] }
+  const result = { fileSha256: sha, pages: { items: [page] } }
+  const ref = { fileSha256: sha, box, pageIndex: 1, pageNumber: 2, provenance: 'ocr' }
+  const receipt = { correctionId: 'edit', sessionOnly: true, fileSha256: sha, pageIndex: 1,
+    originalText: 'Rent', correctedText: 'Rental', wordId: word.wordId, sourceRef: ref }
+  const slow = defer()
+  let response = slow
+  let sent
+  const client = {
+    renderPagePngDataUrl: async (_, i) => 'image ' + i,
+    invokeTool: (tool, args) => {
+      if (tool === 'document_ocr_run') return Promise.resolve({ ok: true, result })
+      assert.equal(tool, 'document_ocr_correct_word')
+      sent = args
+      return response
+    }
+  }
+  let unsaved
+  const view = mount(DocumentIntelligenceWorkspace, { client, initialFilePath: '/synthetic/A.pdf', initialTab: 'ocr',
+    onUnsavedChange: value => { unsaved = value } })
+  await view.click('Run Local OCR')
+  await view.click('Rent')
+  const edit = text => view.act(() => view.find(n => n.props?.['aria-label'] === 'OCR corrected word')[0]
+    .props.onChange({ target: { value: text } }))
+  assert.equal(unsaved, false)
+  await edit('Rental')
+  assert.equal(unsaved, true, 'an OCR draft protects native close')
+  await view.click('Prev')
+  await view.click('Apply Correction')
+  assert.deepEqual(sent, { path: '/synthetic/A.pdf', expected_sha256: sha,
+    page_index: 1, source_box: box, word_id: word.wordId, original_text: 'Rent', corrected_text: 'Rental' })
+  await view.click('Cancel')
+  slow.resolve({ ok: true, result: receipt })
+  await view.act()
+  assert.equal(view.button('Rental'), undefined)
+  assert.equal(view.button('Undo correction').props.disabled, true)
+  for (const bad of [{ pageIndex: 0 }, { wordId: 'p0_ocrw0' }, { originalText: 'Rent2' },
+    { correctedText: 'Other' }, { fileSha256: 'b'.repeat(64) }, { sessionOnly: false },
+    { sourceRef: { ...ref, box: [0, 0, 1, 1] } }, { sourceRef: { ...ref, pageNumber: 1 } }]) {
+    response = Promise.resolve({ ok: true, result: { ...receipt, ...bad } })
+    await view.click('Apply Correction')
+    assert.match(view.text(), /did not match the selected source/)
+    assert.equal(view.button('Rental'), undefined)
+    assert.equal(view.button('Undo correction').props.disabled, true)
+  }
+  response = Promise.resolve({ ok: true, result: receipt })
+  await view.click('Apply Correction')
+  assert.equal(view.button('Rental').props['aria-pressed'], true)
+  await view.click('Undo correction')
+  assert.equal(view.button('Rental'), undefined)
+  await edit('Leases')
+  response = Promise.resolve({ ok: true, result: { ...receipt, correctedText: 'Leases' } })
+  await view.click('Apply Correction')
+  assert.equal(view.button('Leases').props['aria-pressed'], true)
+  assert.equal(view.button('Redo correction').props.disabled, true)
+}
+
+// Editing two pages then restoring only the first word must preserve later
+// corrections. Neither a stale restore nor history navigation can rebind a box.
+{
+  const { DocumentIntelligenceWorkspace } = load('DocumentIntelligence/DocumentIntelligenceWorkspace.tsx')
+  const fileSha256 = 'e'.repeat(64)
+  const pages = ['Rent', 'Tax'].map((text, pageIndex) => ({
+    pageIndex, pageNumber: pageIndex + 1,
+    words: [{ wordId: 'w0', text, box: [0.1, 0.1 + pageIndex / 2, 0.5, 0.2 + pageIndex / 2] }]
+  }))
+  let changed = false
+  const requests = []
+  const client = {
+    renderPagePngDataUrl: async (_, page, expected) => {
+      requests.push([page, expected])
+      if (expected === undefined) return 'unverified'
+      assert.equal(expected, fileSha256)
+      return changed ? '' : 'verified-' + page
+    },
+    invokeTool: async (name, args) => {
+      if (name === 'document_ocr_run') return { ok: true, result: { fileSha256, pages: { items: pages } } }
+      assert.equal(name, 'document_ocr_correct_word')
+      const i = args.page_index, word = pages[i].words[0]
+      assert.equal(args.expected_sha256, fileSha256)
+      assert.equal(args.original_text, word.text)
+      assert.deepEqual(args.source_box, word.box)
+      if (changed) return { ok: false, error: { code: 'STALE_DOCUMENT_SHA256', message: 'Changed' } }
+      if (args.original_text === args.corrected_text) return { ok: false, error: { code: 'INVALID_OCR_CORRECTION' } }
+      return { ok: true, result: {
+        sessionOnly: true, fileSha256, correctionId: 'edit', pageIndex: i, wordId: word.wordId,
+        originalText: word.text, correctedText: args.corrected_text,
+        sourceRef: { fileSha256, pageIndex: i, pageNumber: i + 1, provenance: 'ocr', box: word.box }
+      } }
+    }
+  }
+  const v = mount(DocumentIntelligenceWorkspace, { client, initialFilePath: '/synthetic/scan.pdf', initialTab: 'ocr' })
+  const field = () => v.find(n => n.props?.['aria-label'] === 'OCR corrected word')[0]
+  const image = () => v.find(n => n.type === 'img')[0]?.props.src
+  const apply = async (word, text) => {
+    const button = v.find(n => n.type === 'button' && n.props.children === word)[0]
+    await v.act(() => button.props.onClick())
+    await v.act(() => field().props.onChange({ target: { value: text } }))
+    await v.act(() => field().props.onKeyDown({ key: 'Enter', nativeEvent: {}, preventDefault() {} }))
+  }
+  await v.click('Run Local OCR')
+  assert.equal(image(), 'verified-0')
+  await apply('Rent', 'Lease')
+  await apply('Tax', 'Taxes')
+  await apply('Lease', 'Rent')
+  assert.equal(v.button('Rent').props['aria-pressed'], true)
+  assert.ok(v.button('Taxes'))
+  assert.equal(image(), 'verified-0')
+  await v.click('Undo correction')
+  assert.equal(field().props.value, 'Lease')
+  assert.ok(v.button('Taxes'))
+  await v.click('Redo correction')
+  assert.equal(field().props.value, 'Rent')
+  assert.ok(v.button('Taxes'))
+  await v.click('Undo correction')
+  changed = true
+  await v.click('Taxes')
+  assert.deepEqual(requests.at(-1), [1, fileSha256])
+  assert.equal(image(), undefined)
+  await apply('Taxes', 'Tax')
+  assert.ok(v.button('Taxes'))
+  await v.click('Reset draft')
+  assert.equal(field().props.value, 'Taxes')
+  await v.click('Undo correction')
+  await v.click('Undo correction')
+  await v.click('Redo correction')
+  assert.equal(field().props.value, 'Lease')
+  assert.equal(image(), undefined)
+  assert.match(v.text(), /Could not verify page 1 against this OCR run/)
+}
+
+// A conflicting OCR reading is offered only for its own word, copied only into an
+// untouched draft, and applied only by the separate Apply step.
+{
+  const { conflictingReading } = load('DocumentIntelligence/ocr-session.ts')
+  const { DocumentIntelligenceWorkspace } = load('DocumentIntelligence/DocumentIntelligenceWorkspace.tsx')
+  const fileSha256 = 'd'.repeat(64)
+  // The shape of OcrPageResult.to_dict and FinancialConsensusRecord.to_dict in the engine.
+  const scan = (...readings) => {
+    const words = readings.map(([text], i) => {
+      const box = [0.1, 0.1 + i / 10, 0.4, 0.15 + i / 10]
+      return { wordId: `p0_ocrw${i}`, text, box, confidence: 60,
+        sourceRef: { fileSha256, pageIndex: 0, pageNumber: 1, box, provenance: 'ocr', confidence: 0.6, engine: 'macos-vision' } }
+    })
+    const financialConsensus = readings.map((texts, i) => ({
+      fieldId: `p0_fin${i}`, pageIndex: 0, box: words[i].box, nativeText: null, selectedText: texts[0],
+      reviewStatus: 'CONFLICTING', requiresHumanReview: true,
+      observations: texts.map((rawText, n) => ({ backend: ['macos-vision', 'tesseract', 'tesseract_roi_3x'][n], rawText,
+        rawConfidence: 60, preprocessConfig: 'primary_gray', isNativeText: false }))
+    }))
+    return { fileSha256, pages: { items: [{ pageIndex: 0, pageNumber: 1, words, financialConsensus }], total: 1, hasMore: false } }
+  }
+  const pick = (ocr, i = 0) => {
+    const word = ocr.pages.items[0].words[i]
+    return { fileSha256, pageIndex: 0, wordId: word.wordId, originalText: word.text, box: [...word.box] }
+  }
+  const offer = (...texts) => { const ocr = scan(texts); return conflictingReading(ocr, pick(ocr)) }
+
+  // Exact observed strings, with opposite signs and decimals untouched.
+  assert.equal(offer('$1,250.00', '($1,250.00)'), '($1,250.00)')
+  assert.equal(offer('1,250.00-', '1,250.00'), '1,250.00')
+  assert.equal(offer('−$40.10', '$40.10'), '$40.10')
+  assert.equal(offer('$12,345.70', '$12,345.10', '$12,345.70'), '$12,345.10')
+  for (const texts of [
+    ['$1,250.00'], ['$1,250.00', '$1,250.00'],                 // no disagreement
+    ['$1,250.00', '1250.0'], ['(5.00)', '-5.00'], ['0.00', '-0.00'], // formatting only
+    ['$1,250.00', '$1,260.00', '$1,270.00'],                   // two alternatives
+    ['$1,250.00', '$1,260.00', '$1.260.00'],                   // malformed third reading
+    ['$1,250.00', '$1,26O.00'], ['$1,250.00', '$1,260.00 CR'], ['$1,250.00', '(1,260.00'],
+    ['$1,250.00', '-1,260.00-'], ['$1,250.00', '1,260.00\u202e'], ['$1,250.00', ''], ['$1.250.00', '$1,250.00']
+  ]) assert.equal(offer(...texts), null, texts.join(' | '))
+
+  const refused = (name, spoil) => {
+    const ocr = scan(['10.00', '-10.00'], ['20.00', '-20.00'])
+    const target = pick(ocr)
+    assert.equal(conflictingReading(ocr, target), '-10.00')
+    spoil(ocr.pages.items[0], ocr, target)
+    assert.equal(conflictingReading(ocr, target), null, name)
+  }
+  refused('duplicate evidence', p => p.financialConsensus.push({ ...p.financialConsensus[0] }))
+  refused('duplicate word', p => p.words.push({ ...p.words[0] }))
+  refused('duplicate page', (p, ocr) => ocr.pages.items.push({ ...p }))
+  refused('no evidence', p => { delete p.financialConsensus })
+  refused('evidence for another word only', p => p.financialConsensus.shift())
+  refused('evidence for another page', p => { p.financialConsensus[0].pageIndex = 1 })
+  refused('page numbers disagree', p => { p.pageNumber = 2 })
+  refused('evidence at another position', p => { p.financialConsensus[0].box = p.words[1].box })
+  refused('word reference on another page', p => { p.words[0].sourceRef.pageIndex = 1 })
+  refused('evidence without the original', p => { p.financialConsensus[0].observations.shift() })
+  refused('not a conflict', p => { p.financialConsensus[0].reviewStatus = 'AMBIGUOUS' })
+  refused('broken observation', p => { p.financialConsensus[0].observations.push(null) })
+  refused('non-string reading', p => { p.financialConsensus[0].observations[1].rawText = -10 })
+  refused('another document', (p, ocr) => { ocr.fileSha256 = 'e'.repeat(64) })
+  refused('unidentified document', (p, ocr, target) => { ocr.fileSha256 = target.fileSha256 = undefined })
+  refused('word id from another page', (p, ocr, target) => { p.words[0].wordId = target.wordId = 'p1_ocrw0' })
+  refused('selected text changed', (p, ocr, target) => { target.originalText = '11.00' })
+
+  const ocr = scan(['$10.00', '($10.00)'], ['20.00', '-20.00'], ['30.00', '30.00'], ['$10.00', '$70.00'])
+  const untouched = JSON.stringify(ocr)
+  const files = ['A', 'B'].map(name => ({ path: `/synthetic/${name}.pdf`, name: `${name}.pdf` }))
+  const sent = []
+  let stale = false
+  const client = {
+    chooseFile: async () => files.shift(), renderPagePngDataUrl: async () => 'image',
+    invokeTool: async (name, args) => {
+      if (name === 'document_ocr_run') return { ok: true, result: ocr }
+      assert.equal(name, 'document_ocr_correct_word')
+      sent.push(args)
+      if (stale) return { ok: false, error: { code: 'STALE_DOCUMENT_SHA256', message: 'Changed' } }
+      const word = ocr.pages.items[0].words.find(w => w.wordId === args.word_id)
+      return { ok: true, result: { sessionOnly: true, fileSha256, correctionId: 'edit', pageIndex: 0, wordId: word.wordId,
+        originalText: word.text, correctedText: args.corrected_text, sourceRef: word.sourceRef } }
+    }
+  }
+  const v = mount(DocumentIntelligenceWorkspace, { client, initialTab: 'ocr' })
+  const field = () => v.find(n => n.props?.['aria-label'] === 'OCR corrected word')[0]
+  const type = value => v.act(() => field().props.onChange({ target: { value } }))
+  const select = i => v.act(() => v.find(n => n.key === `p0_ocrw${i}`)[0].props.onClick())
+  const copy = () => v.button('Copy alternative to draft')
+  await v.click('Choose Document')
+  await v.click('Run Local OCR')
+  await select(2)
+  assert.equal(copy(), undefined, 'agreeing readings offered an alternative')
+  await select(0)
+  assert.match(v.text(), /Original amount: “\$10\.00”\. Alternative from another OCR reading, not verified: “\(\$10\.00\)”/)
+
+  // Copy fills the draft and moves focus there. Nothing is sent or recorded.
+  let focused = 0
+  field().props.ref.current = Object.assign(new HTMLElement(), { focus() { focused += 1 } })
+  await v.click('Copy alternative to draft')
+  assert.equal(field().props.value, '($10.00)')
+  assert.equal(focused, 1)
+  assert.deepEqual(sent, [])
+  assert.equal(v.button('Undo correction').props.disabled, true)
+  assert.equal(copy().props.disabled, true)
+  // Focus is now in the field, where the still-held Enter key must not apply the draft.
+  const group = v.find(n => n.props?.onKeyDownCapture)[0]
+  const inside = node => Array.isArray(node) ? node.some(inside)
+    : !!node && typeof node === 'object' && (node.props?.onClick === copy().props.onClick || inside(node.props?.children))
+  assert.ok(inside(group), 'Copy is outside the held-key guard')
+  let stopped = 0
+  group.props.onKeyDownCapture({ key: 'Enter', repeat: true, nativeEvent: {},
+    preventDefault() { stopped += 1 }, stopPropagation() { stopped += 1 } })
+  assert.equal(stopped, 2)
+  await v.click('Reset draft')
+  assert.equal(field().props.value, '$10.00')
+
+  // A person's typing always wins, even over a click handled from an older render.
+  const early = copy().props.onClick
+  await type('$10.05')
+  assert.equal(copy().props.disabled, true)
+  await v.act(copy().props.onClick)
+  await v.act(early)
+  assert.equal(field().props.value, '$10.05')
+  await v.click('Reset draft')
+
+  await v.click('Copy alternative to draft')
+  await v.click('Apply Correction')
+  assert.deepEqual(sent.map(a => [a.word_id, a.original_text, a.corrected_text]), [['p0_ocrw0', '$10.00', '($10.00)']])
+  assert.equal(field().props.value, '($10.00)')
+  assert.equal(copy().props.disabled, true)
+  await v.click('Undo correction')
+  assert.equal(field().props.value, '$10.00')
+  assert.equal(copy().props.disabled, false)
+  await v.click('Redo correction')
+  assert.equal(field().props.value, '($10.00)')
+
+  // A click left over from another word cannot fill this one, even when both read the same.
+  await v.click('Undo correction')
+  const fromFirstWord = copy().props.onClick
+  await select(3)
+  await v.act(fromFirstWord)
+  assert.equal(field().props.value, '$10.00')
+  await select(1)
+  await v.act(fromFirstWord)
+  assert.equal(field().props.value, '20.00')
+
+  // Once the PDF is known to have changed, the evidence is withdrawn and the draft stays.
+  stale = true
+  await v.click('Copy alternative to draft')
+  await v.click('Apply Correction')
+  assert.equal(copy(), undefined)
+  assert.equal(field().props.value, '-20.00')
+  await v.click('Reset draft')
+  assert.equal(field().props.value, '20.00')
+
+  // A new run clears the session, and another PDF inherits nothing.
+  stale = false
+  await v.click('Run Local OCR')
+  assert.equal(field(), undefined)
+  assert.equal(copy(), undefined)
+  await select(0)
+  const fromA = copy().props.onClick
+  await v.click('Choose a different PDF')
+  await v.act(fromA)
+  assert.match(v.text(), /B\.pdf/)
+  assert.equal(copy(), undefined)
+  assert.doesNotMatch(v.text(), /10\.00/)
+  assert.equal(sent.length, 2)
+  assert.equal(JSON.stringify(ocr), untouched, 'the recognized evidence was changed')
+}
+
+// A long page and a second batch of pages must be reachable without replacing prior work.
+{
+  const { DocumentIntelligenceWorkspace } = load('DocumentIntelligence/DocumentIntelligenceWorkspace.tsx')
+  const fileSha256 = 'c'.repeat(64)
+  const words = Array.from({ length: 61 }, (_, i) => ({ wordId: 'w'+i, text: 'Token-'+i, box: [0, 0, 1, 1] }))
+  const items = Array.from({ length: 50 }, (_, pageIndex) => ({ pageIndex, pageNumber: pageIndex+1, words: pageIndex ? [] : words }))
+  const first = { fileSha256, pages: { items, total: 51, hasMore: true } }
+  const more = { fileSha256, pages: { items: [{ pageIndex: 50, pageNumber: 51, words: [{ ...words[0], text: 'Last word' }] }] } }
+  const sent = []
+  const client = {
+    renderPagePngDataUrl: async (_, i) => 'image ' + i,
+    invokeTool: async (name, args) => {
+      sent.push(args)
+      return { ok: true, result: [first, { ...more, fileSha256: 'b'.repeat(64) }, more][sent.length-1] }
+    }
+  }
+  const view = mount(DocumentIntelligenceWorkspace, { client, initialFilePath: '/synthetic/A.pdf', initialTab: 'ocr' })
+  await view.click('Run Local OCR')
+  assert.equal(view.button('Token-60'), undefined)
+  await view.click('Show more words')
+  await view.click('Token-60')
+  await view.click('Load more OCR pages')
+  assert.equal(view.button('Last word'), undefined)
+  assert.match(view.text(), /Nothing was added/)
+  await view.click('Load more OCR pages')
+  assert.deepEqual(sent[2].pages, [50])
+  assert.equal(sent[2].expected_sha256, fileSha256)
+  assert.equal(view.button('Token-60').props['aria-pressed'], true)
+  await view.click('Last word')
+  assert.equal(view.find(n => n.type === 'img')[0].props.alt, 'PDF page 51')
+  assert.equal(view.button('Load more OCR pages'), undefined)
+}
+
 // Document Intelligence: nothing read from A shows under B.
 {
   const { DocumentIntelligenceWorkspace } = load('DocumentIntelligence/DocumentIntelligenceWorkspace.tsx')
@@ -457,6 +799,106 @@ const asks = (view) => !!view.button('Keep working')
   assert.match(view.text(), /Working/)
   await view.click('Close Document Intelligence')
   assert.ok(asks(view), 'Close while a tool runs showed nothing')
+}
+
+// Document Intelligence: Open in Binder closes the window, so it asks before losing OCR or table work.
+{
+  const { DocumentIntelligenceWorkspace } = load('DocumentIntelligence/DocumentIntelligenceWorkspace.tsx')
+  const fileSha256 = 'f'.repeat(64)
+  const word = { wordId: 'p0_ocrw0', text: 'Rent', box: [0.1, 0.2, 0.4, 0.3], confidence: 95 }
+  const matrix = [['Label', 'Amount'], ['Rent', '100']]
+  const results = {
+    document_ocr_run: { fileSha256, pages: { items: [{ pageIndex: 0, pageNumber: 1, words: [word] }], total: 1, hasMore: false } },
+    document_ocr_correct_word: { sessionOnly: true, fileSha256, correctionId: 'edit', pageIndex: 0, wordId: word.wordId,
+      originalText: 'Rent', correctedText: 'Rental',
+      sourceRef: { fileSha256, pageIndex: 0, pageNumber: 1, provenance: 'ocr', box: word.box } },
+    document_tables_extract: { tables: { items: [{ tableId: 't', pageIndex: 0, matrix }] } }
+  }
+  const client = { renderPagePngDataUrl: async () => 'image', invokeTool: async (tool) => ({ ok: true, result: results[tool] }) }
+  const tape = (id) => ({ id, title: `Tape ${id}`, pageId: 'p', entryCount: 1, openExceptionCount: 0 })
+  const start = () => {
+    const jumps = []
+    const props = { client, initialFilePath: '/synthetic/A.pdf', initialTab: 'workpapers',
+      nativeTapes: [tape('a'), tape('b')], onJumpToNativeTape: (id) => { jumps.push(id) } }
+    const view = mount(DocumentIntelligenceWorkspace, props)
+    const open = async (i) => {
+      await view.click('Evidence & Tapes')
+      await view.act(() => view.find((n) => n.type === 'button' && n.props.children === 'Open in Binder')[i].props.onClick())
+    }
+    return { view, props, jumps, open }
+  }
+  const field = (view) => view.find((n) => n.props?.['aria-label'] === 'OCR corrected word')[0]
+  const editor = (view) => view.find((n) => typeof n.props?.onStateChange === 'function')[0]
+  const draft = async (view) => {
+    await view.click('OCR Review')
+    await view.click('Run Local OCR')
+    await view.click('Rent')
+    await view.act(() => field(view).props.onChange({ target: { value: 'Rental' } }))
+  }
+
+  // Nothing to lose: the chosen tape opens at once.
+  const clean = start()
+  await clean.open(1)
+  assert.ok(!asks(clean.view), 'a clean window asked')
+  assert.deepEqual(clean.jumps, ['b'])
+
+  // An unapplied draft, then an applied correction, each survive Keep working.
+  const ocr = start()
+  await draft(ocr.view)
+  await ocr.open(1)
+  assert.deepEqual(ocr.jumps, [], 'an OCR draft was dropped')
+  assert.match(ocr.view.text(), /OCR edits are only available in this session/)
+  await ocr.view.click('Keep working')
+  assert.ok(!asks(ocr.view))
+  await ocr.view.click('OCR Review')
+  assert.equal(field(ocr.view).props.value, 'Rental')
+  await ocr.view.click('Apply Correction')
+  assert.equal(ocr.view.button('Undo correction').props.disabled, false)
+  await ocr.open(1)
+  assert.deepEqual(ocr.jumps, [], 'an applied OCR correction was dropped')
+  await ocr.view.click('Keep working')
+  await ocr.view.click('OCR Review')
+  assert.ok(ocr.view.button('Rental'))
+  await ocr.open(1)
+  await ocr.view.click('Continue without exporting')
+  assert.deepEqual(ocr.jumps, ['b'], 'the chosen tape opens once')
+  assert.ok(!asks(ocr.view))
+
+  // Table corrections get the same question.
+  const table = start()
+  await table.view.click('Table Extraction')
+  await table.view.click('Extract Tables')
+  const corrected = { matrix: [['Label', 'Amount'], ['Rent', '125']] }
+  await table.view.act(() => editor(table.view).props.onStateChange({ config: corrected, undoStack: [{}], redoStack: [] }))
+  await table.open(0)
+  assert.deepEqual(table.jumps, [], 'table corrections were dropped')
+  assert.match(table.view.text(), /corrections to the table are not exported/)
+  await table.view.click('Keep working')
+  await table.view.click('Table Extraction')
+  assert.deepEqual(editor(table.view).props.initialState.config.matrix, corrected.matrix)
+  await table.open(0)
+  await table.view.click('Continue without exporting')
+  assert.deepEqual(table.jumps, ['a'])
+
+  // The binder changes while the question is open. A removed tape opens nothing and keeps the work.
+  const late = start()
+  await draft(late.view)
+  await late.open(1)
+  late.props.nativeTapes = [tape('a')]
+  await late.view.click('Collapse navigation')
+  await late.view.click('Continue without exporting')
+  assert.deepEqual(late.jumps, [], 'a removed tape was opened')
+  assert.match(late.view.text(), /no longer in the binder/)
+  await late.view.click('Expand navigation')
+  await late.view.click('OCR Review')
+  assert.equal(field(late.view).props.value, 'Rental')
+  // A tape that is still there opens through the binder's latest callback.
+  await late.open(0)
+  const latest = []
+  late.props.onJumpToNativeTape = (id) => { latest.push(id) }
+  await late.view.click('Collapse navigation')
+  await late.view.click('Continue without exporting')
+  assert.deepEqual([late.jumps, latest], [[], ['a']])
 }
 
 // Fill form: a typed override counts before it is queued.

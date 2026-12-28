@@ -39,6 +39,7 @@ import {
 } from './table-transfer';
 
 import type { ExtractedCellInput } from './tape-bridge';
+import { conflictingReading, currentWords, emptyOcrHistory, verifiedChange, wordKey, type OcrTarget } from './ocr-session';
 import { parseTapeColumnsDraft } from './tape-column-selection';
 
 export interface NativeBinderTapeSummary {
@@ -175,8 +176,7 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
   const [filePath, setFilePath] = useState<string>(initialFilePath);
   const [pageIndex, setPageIndex] = useState<number>(0);
   const [zoom, setZoom] = useState<number>(1.0);
-  const [pagePng, setPagePng] = useState<string>('');
-  const [highlight, setHighlight] = useState<HighlightBox | null>(null);
+  const [highlight, setHighlight] = useState<(HighlightBox & { ocrDigest?: string }) | null>(null);
   const [busy, setBusy] = useState<boolean>(false);
   const [progressPct, setProgressPct] = useState<number>(0);
   const [statusMessage, setStatusMessage] = useState<string>('Ready — 100% local offline processing');
@@ -221,7 +221,35 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
   const [tapeSelectedColsDraft, setTapeSelectedColsDraft] = useState<string>('1');
   const [appendTapeId, setAppendTapeId] = useState<string>('');
   const [transferNotice, setTransferNotice] = useState<{ text: string; error: boolean } | null>(null);
-  const [ocrEditWordId, setOcrEditWordId] = useState<string>('');
+  const [wordLimits, setWordLimits] = useState<Record<number, number>>({});
+  const [ocrTarget, setOcrTarget] = useState<OcrTarget | null>(null);
+  const [ocrStale, setOcrStale] = useState(false);
+  const [ocrHistory, setOcrHistory] = useState(emptyOcrHistory);
+  const ocrWords = React.useMemo(() => currentWords(ocrHistory), [ocrHistory]);
+  const ocrField = useRef<HTMLInputElement>(null);
+  const ocrApply = useRef<HTMLButtonElement>(null);
+  const ocrReset = useRef<HTMLButtonElement>(null);
+  const ocrFocus = useRef<{ field: HTMLInputElement; from: Element } | null>(null);
+  useEffect(() => {
+    if (busy || !ocrFocus.current) return;
+    const { field, from } = ocrFocus.current;
+    ocrFocus.current = null;
+    // Disabling Apply can drop keyboard focus onto the body. Restore it only
+    // for this editor, never over a control the person moved to while waiting.
+    if (field !== ocrField.current || !field.isConnected ||
+        (document.activeElement !== document.body && document.activeElement !== from)) return;
+    if (toolState === 'document_ocr_correct_word:failed' && ocrStale) ocrReset.current?.focus();
+    else if (toolState === 'document_ocr_correct_word:failed' || toolState === 'document_ocr_correct_word:done') field.focus();
+  }, [busy, toolState, ocrStale]);
+  const currentTab = useRef(activeTab);
+  currentTab.current = activeTab;
+  const ocrSelected = ocrTarget && (ocrWords.get(wordKey(ocrTarget.pageIndex, ocrTarget.wordId)) ?? ocrTarget.originalText);
+  const ocrAlternative = React.useMemo(
+    () => (ocrTarget && !ocrStale ? conflictingReading(ocrData, ocrTarget) : null), [ocrData, ocrTarget, ocrStale]);
+  // Two words can hold the same text, so a late click must also match the selection.
+  const ocrOfferFor = useRef<OcrTarget | null>(null);
+  ocrOfferFor.current = ocrAlternative === null ? null : ocrTarget;
+  useEffect(() => { if (ocrTarget) ocrField.current?.focus(); }, [ocrTarget]);
   const [ocrEditText, setOcrEditText] = useState<string>('');
   const [editableMatrix, setEditableMatrix] = useState<string[][]>([]);
   // DI-006 The one table every native tape transfer reads: the extraction it was
@@ -267,12 +295,14 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
     }
     setFilePath(nextPath);
     setPageIndex(nextPageIndex);
-    setPagePng('');
     setTimesOpened((n) => n + 1);
     setHighlight(null);
     setAnalysis(null);
     setOcrData(null);
-    setOcrEditWordId('');
+    setOcrStale(false);
+    setWordLimits({});
+    setOcrTarget(null);
+    setOcrHistory(emptyOcrHistory);
     setOcrEditText('');
     setFinancialData(null);
     setTaxData(null);
@@ -331,7 +361,20 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
       ? tableEditor.state.undoStack.length > 0
       : tableExportContents(tableEditor.state.config) !== exportedTableRef.current);
   const tableLost = tableUnsaved ? 'Your corrections to the table are not exported yet.' : null;
-  const discard = useDiscardGuard(busy, !!tableLost, onUnsavedChange);
+  const draftChanged = !!ocrTarget && ocrSelected !== ocrEditText;
+  const ocrLost = draftChanged || ocrHistory.position > 0 ? 'OCR edits are only available in this session.' : null;
+  const workLost = [tableLost, ocrLost].filter(Boolean).join(' ') || null;
+  const discard = useDiscardGuard(busy, !!workLost, onUnsavedChange);
+
+  // The binder can change while the question is open, so the answer reads its latest tapes.
+  const binderTapes = useRef({ nativeTapes, onJumpToNativeTape });
+  binderTapes.current = { nativeTapes, onJumpToNativeTape };
+  const openTapeInBinder = (tapeId: string) =>
+    discard.guard(workLost && `${workLost} Opening the tape closes this window and loses them.`, 'Continue without exporting', () => {
+      const latest = binderTapes.current;
+      if (latest.nativeTapes.some((t) => t.id === tapeId)) latest.onJumpToNativeTape?.(tapeId);
+      else setStatusMessage('That tape is no longer in the binder. Nothing was closed.');
+    });
 
   const notifyTransfer = (text: string, error: boolean) => {
     setTransferNotice({ text, error });
@@ -417,17 +460,30 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
     });
   }, []);
 
+  // A new page or reopen must never inherit pixels from a previous request,
+  // even for a single render before the old effect is cleaned up.
+  // A marker may remain visible after leaving OCR. Never overlay a box from
+  // the scan on an ordinary path-only render, even when the page is unchanged.
+  const ocrDigest: string | undefined = highlight?.ocrDigest ??
+    (activeTab === 'ocr' && ocrData ? ocrData.fileSha256 ?? '' : undefined);
+  const blocked = ocrDigest !== undefined && (ocrStale || !/^[a-f0-9]{64}$/.test(ocrDigest));
+  const previewRequest = React.useMemo(
+    () => ({ filePath, pageIndex, timesOpened, client, ocrDigest, blocked }),
+    [filePath, pageIndex, timesOpened, client, ocrDigest, blocked],
+  );
+  const [preview, setPreview] = useState<{ request: typeof previewRequest; png: string } | null>(null);
+  const pagePng = blocked ? '' : preview?.request === previewRequest ? preview.png : undefined;
   useLayoutEffect(() => {
-    setPagePng('');
-    if (!filePath) return;
+    const { filePath, pageIndex, client, ocrDigest, blocked } = previewRequest;
+    if (!filePath || blocked) return;
     let current = true;
-    void client.renderPagePngDataUrl(filePath, pageIndex).then((dataUrl) => {
-      if (current) setPagePng(dataUrl);
+    void client.renderPagePngDataUrl(filePath, pageIndex, ocrDigest).then((png) => {
+      if (current) setPreview({ request: previewRequest, png });
     }).catch(() => {
-      if (current) setPagePng('');
+      if (current) setPreview({ request: previewRequest, png: '' });
     });
     return () => { current = false; };
-  }, [filePath, pageIndex, timesOpened, client]);
+  }, [previewRequest]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -483,6 +539,10 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
       if (ctrl.signal.aborted) return;
       setProgressPct(100);
       if (!env?.ok) {
+        if (env?.error?.code === 'STALE_DOCUMENT_SHA256' &&
+            (tool === 'document_ocr_correct_word' || (tool === 'document_ocr_run' && args.expected_sha256))) {
+          setOcrStale(true);
+        }
         const plain = formatDocIntelError(env?.error);
         setStatusMessage(plain);
         setToolState(`${tool}:failed`);
@@ -549,11 +609,81 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
     }
     setPageIndex(sr.pageIndex ?? 0);
     setHighlight({
+      ocrDigest: sr.wordId ? sr.fileSha256 ?? '' : undefined,
       pageIndex: sr.pageIndex ?? 0,
       box: sr.box as [number, number, number, number],
       label,
       provenance: sr.provenance,
     });
+  };
+
+  const loadMoreOcr = () => {
+    const { items, total } = ocrData.pages;
+    const start = items.length;
+    if (busy || !ocrData.fileSha256 || start >= total) return;
+    const pages = Array.from({ length: Math.min(50, total - start) }, (_, i) => start + i);
+    void runTool('document_ocr_run', { path: filePath, expected_sha256: ocrData.fileSha256,
+      backend: prefs.preferredOcrBackend, pages }, result => {
+      const extra = result?.pages?.items;
+      if (result?.fileSha256 !== ocrData.fileSha256 || !Array.isArray(extra) || extra.length !== pages.length ||
+          extra.some((pg, i) => pg?.pageIndex !== pages[i])) {
+        setToolState('document_ocr_run:failed');
+        setStatusMessage('These pages did not match the open OCR results. Nothing was added.');
+        return;
+      }
+      setOcrData({ ...ocrData, pages: { ...ocrData.pages, items: [...items, ...extra], hasMore: start + extra.length < total } });
+      setStatusMessage(`Loaded OCR through page ${start + extra.length} of ${total}.`);
+    });
+  };
+
+  const applyOcr = () => {
+    if (busy || !ocrTarget || !draftChanged) return;
+    const target = ocrTarget;
+    const restoreOriginal = ocrEditText === target.originalText;
+    // A session restore removes a prior change. Revalidate that exact change
+    // against the source, rather than submitting an unchanged word to OCR.
+    const text = restoreOriginal ? ocrSelected : ocrEditText;
+    if (text == null) return;
+    const from = document.activeElement;
+    if (from && ocrField.current && (from === ocrField.current || from === ocrApply.current)) {
+      ocrFocus.current = { field: ocrField.current, from };
+    }
+    void runTool('document_ocr_correct_word', {
+      path: filePath, expected_sha256: target.fileSha256, page_index: target.pageIndex,
+      word_id: target.wordId, source_box: target.box, original_text: target.originalText, corrected_text: text,
+    }, (result) => {
+      const change = verifiedChange(target, text, result, restoreOriginal);
+      if (!change) {
+        setToolState('document_ocr_correct_word:failed');
+        setStatusMessage('The returned word did not match the selected source. Nothing was changed.');
+        return;
+      }
+      setOcrHistory(h => ({ entries: [...h.entries.slice(0, h.position), change], position: h.position + 1 }));
+      setStatusMessage(`${restoreOriginal ? 'Restored' : 'Corrected'} the word on page ${target.pageIndex + 1} for this session. The PDF is unchanged.`);
+      if (currentTab.current === 'ocr') focusSourceRef(target, target.originalText);
+    });
+  };
+
+  /** Fills the draft only. Apply Correction stays a separate, validated step. */
+  const copyOcrAlternative = () => {
+    if (busy || draftChanged || ocrAlternative === null || ocrOfferFor.current !== ocrTarget) return;
+    // Typing that lands before this update wins.
+    setOcrEditText(draft => (draft === ocrSelected ? ocrAlternative : draft));
+    // The button is about to be disabled, which would drop keyboard focus.
+    ocrField.current?.focus();
+  };
+
+  const moveOcrHistory = (direction: -1 | 1) => {
+    if (busy || draftChanged) return;
+    const position = ocrHistory.position + direction;
+    const entry = ocrHistory.entries[Math.min(position, ocrHistory.position)];
+    if (!entry) return;
+    const next = { entries: ocrHistory.entries, position };
+    setOcrHistory(next);
+    setOcrTarget({ ...entry });
+    setOcrEditText(currentWords(next).get(wordKey(entry.pageIndex, entry.wordId)) ?? entry.originalText);
+    focusSourceRef(entry, entry.originalText);
+    setStatusMessage(`${direction < 0 ? 'Undid' : 'Redid'} a correction on page ${entry.pageIndex + 1}. The PDF is unchanged.`);
   };
 
   const panelStyle: React.CSSProperties = {
@@ -608,7 +738,17 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
               <button
                 style={btnStyle}
                 disabled={busy || !filePath}
-                onClick={() => void runTool('document_ocr_run', { path: filePath, backend: prefs.preferredOcrBackend }, setOcrData)}
+                onClick={() => discard.guard(ocrLost && `${ocrLost} Running OCR again will clear them.`, 'Run OCR again', () =>
+                  void runTool('document_ocr_run', { path: filePath, backend: prefs.preferredOcrBackend }, result => {
+                    setOcrData(result);
+                    setOcrStale(false);
+                    setWordLimits({});
+                    setOcrQuality(null);
+                    setOcrTarget(null);
+                    setOcrEditText('');
+                    setOcrHistory(emptyOcrHistory);
+                    setHighlight(null);
+                  }))}
               >
                 Run Local OCR
               </button>
@@ -636,15 +776,19 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
                   <div key={pg.pageIndex} style={{ marginBottom: 8 }}>
                     <strong>Page {pg.pageNumber}</strong> (Avg Conf: {pg.averageConfidence}%)
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 4 }}>
-                      {(pg.words || []).slice(0, 60).map((w: any) => (
+                      {(pg.words || []).slice(0, wordLimits[pg.pageIndex] ?? 60).map((w: any) => (
                         <button
                           key={w.wordId}
                           type="button"
-                          onClick={() => {
-                            focusSourceRef(w.sourceRef, `${w.text} (${w.confidence}%)`);
-                            setOcrEditWordId(w.wordId);
-                            setOcrEditText(w.text);
-                          }}
+                          disabled={busy}
+                          aria-pressed={ocrTarget?.wordId === w.wordId && ocrTarget?.pageIndex === pg.pageIndex}
+                          onClick={() => discard.guard(draftChanged ? 'Selecting another word will discard your draft.' : null, 'Discard draft', () => {
+                            const target = { wordId: w.wordId, pageIndex: pg.pageIndex, originalText: w.text,
+                              box: w.box ?? w.sourceRef?.box ?? [], fileSha256: ocrData.fileSha256 };
+                            focusSourceRef(target, `${w.text} (${w.confidence}%)`);
+                            setOcrTarget(target);
+                            setOcrEditText(ocrWords.get(wordKey(pg.pageIndex, w.wordId)) ?? w.text);
+                          })}
                           style={{
                             border: `1px solid ${w.suspicious ? colors.warn : colors.border}`,
                             background: colors.bg,
@@ -655,34 +799,76 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
                             fontSize: 11,
                           }}
                         >
-                          {w.text}
+                          {ocrWords.get(wordKey(pg.pageIndex, w.wordId)) ?? w.text}
                         </button>
                       ))}
+                      {pg.words?.length > (wordLimits[pg.pageIndex] ?? 60) && (
+                        <button type="button" onClick={() => setWordLimits(limits => ({
+                          ...limits, [pg.pageIndex]: (limits[pg.pageIndex] ?? 60) + 60,
+                        }))}>Show more words on page {pg.pageNumber}</button>
+                      )}
                     </div>
                   </div>
                 ))}
+                {ocrData.pages.hasMore && (
+                  <button type="button" disabled={busy} onClick={loadMoreOcr}>
+                    Load more OCR pages ({ocrData.pages.items.length} of {ocrData.pages.total} shown)
+                  </button>
+                )}
               </div>
             )}
-            {ocrEditWordId && (
-              <div style={{ marginTop: 10, display: 'flex', gap: 8, alignItems: 'center' }}>
-                <input
-                  aria-label="OCR corrected word"
-                  value={ocrEditText}
-                  onChange={(e) => setOcrEditText(e.target.value)}
-                  style={{ padding: 5, borderRadius: 4, border: `1px solid ${colors.border}`, background: colors.bg, color: colors.text }}
-                />
-                <button
-                  style={btnStyle}
-                  onClick={() =>
-                    void runTool(
-                      'document_ocr_correct_word',
-                      { path: filePath, page_index: pageIndex, word_id: ocrEditWordId, original_text: '', corrected_text: ocrEditText },
-                      () => setStatusMessage(`Saved reversible OCR correction for ${ocrEditWordId}`),
-                    )
-                  }
+            {ocrTarget && (
+              <div style={{ marginTop: 10 }}>
+                <p id="docintel-ocr-word">
+                  Page {ocrTarget.pageIndex + 1}, recognized as “{ocrTarget.originalText}”. Corrections appear only in this
+                  review until you close it or run OCR again. They do not change the PDF or exports.
+                </p>
+                <div
+                  style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}
+                  onKeyDownCapture={e => {
+                    // A held Apply key can follow focus to Reset draft after a stale refusal.
+                    if (e.key === 'Enter' && e.repeat && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                    }
+                  }}
                 >
-                  Apply Correction
-                </button>
+                  <input
+                    ref={ocrField}
+                    aria-label="OCR corrected word"
+                    aria-describedby="docintel-ocr-word"
+                    value={ocrEditText}
+                    readOnly={busy}
+                    onChange={(e) => setOcrEditText(e.target.value)}
+                    onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); applyOcr(); } }}
+                    style={{ padding: 5, borderRadius: 4, border: `1px solid ${colors.border}`, background: colors.bg, color: colors.text }}
+                  />
+                  <button ref={ocrApply} style={btnStyle} disabled={busy || !draftChanged} onClick={applyOcr}>Apply Correction</button>
+                  <button ref={ocrReset} style={btnStyle} disabled={busy || !draftChanged} onClick={() => {
+                    setOcrEditText(ocrSelected ?? '');
+                    ocrField.current?.focus();
+                  }}>Reset draft</button>
+                  <button style={btnStyle} disabled={busy || draftChanged || !ocrHistory.position} onClick={() => moveOcrHistory(-1)}>Undo correction</button>
+                  <button style={btnStyle} disabled={busy || draftChanged || ocrHistory.position === ocrHistory.entries.length} onClick={() => moveOcrHistory(1)}>Redo correction</button>
+                  {ocrAlternative !== null && (
+                    <div data-testid="ocr-alternative" style={{ flexBasis: '100%' }}>
+                      <p id="docintel-ocr-alternative" style={{ margin: '4px 0' }}>
+                        Original amount: “{ocrTarget.originalText}”. Alternative from another OCR reading, not
+                        verified: “{ocrAlternative}”. Check the page image. Copying fills an unchanged draft only.
+                        Nothing changes until you select Apply Correction.
+                      </p>
+                      <button
+                        type="button"
+                        style={btnStyle}
+                        disabled={busy || draftChanged || ocrEditText === ocrAlternative}
+                        aria-describedby="docintel-ocr-alternative"
+                        onClick={copyOcrAlternative}
+                      >
+                        Copy alternative to draft
+                      </button>
+                    </div>
+                  )}
+                </div>
               </div>
             )}
           </div>
@@ -1259,7 +1445,7 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
                         <span style={{ color: colors.danger, marginLeft: 6 }}>({t.openExceptionCount} open exception)</span>
                       )}
                       {onJumpToNativeTape && (
-                        <button type="button" onClick={() => onJumpToNativeTape(t.id)} style={{ marginLeft: 8, fontSize: 11, cursor: 'pointer' }}>
+                        <button type="button" onClick={() => openTapeInBinder(t.id)} style={{ marginLeft: 8, fontSize: 11, cursor: 'pointer' }}>
                           Open in Binder
                         </button>
                       )}
@@ -1383,7 +1569,7 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
               type="button"
               style={btnStyle}
               disabled={busy}
-              onClick={() => discard.guard(tableLost && `${tableLost} Another PDF replaces them.`, 'Continue without exporting', async () => {
+              onClick={() => discard.guard(workLost && `${workLost} Another PDF replaces them.`, 'Continue without exporting', async () => {
                 const seq = ++choiceSeqRef.current;
                 try {
                   const picked = await client.chooseFile?.();
@@ -1412,7 +1598,7 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
               value={filePath}
               onChange={(e) => {
                 const next = e.target.value;
-                discard.guard(tableLost && `${tableLost} Another PDF replaces them.`, 'Continue without exporting', () => switchDocument(next));
+                discard.guard(workLost && `${workLost} Another PDF replaces them.`, 'Continue without exporting', () => switchDocument(next));
               }}
               style={{ padding: 5, borderRadius: 4, border: `1px solid ${colors.border}`, background: colors.bg, color: colors.text }}
             >
@@ -1435,7 +1621,7 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
             <button
               type="button"
               aria-label="Close Document Intelligence"
-              onClick={() => discard.guard(tableLost && `${tableLost} Close and lose them?`, 'Close without exporting', onClose)}
+              onClick={() => discard.guard(workLost && `${workLost} Close and lose them?`, 'Close without exporting', onClose)}
               style={{ padding: '5px 10px', borderRadius: 4, border: `1px solid ${colors.border}`, background: colors.bg, color: colors.text, cursor: 'pointer', fontWeight: 600 }}
             >
               Close
@@ -1541,8 +1727,14 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
                   />
                 )}
               </div>
-            ) : (
+            ) : ocrDigest === undefined ? (
               <div style={{ padding: 24, color: '#64748b', fontSize: 12 }}>Select a PDF to render local preview.</div>
+            ) : (
+              <div role="status" style={{ padding: 24, color: '#334155', fontSize: 12 }}>
+                {pagePng === undefined
+                  ? `Loading page ${pageIndex + 1}…`
+                  : `Could not verify page ${pageIndex + 1} against this OCR run. Check the page number or run OCR again.`}
+              </div>
             )}
           </div>
         </aside>

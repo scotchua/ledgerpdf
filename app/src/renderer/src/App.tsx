@@ -1412,11 +1412,15 @@ export default function App(): React.JSX.Element {
   const docIntelClient = useMemo<DocumentIntelligenceClient>(
     () => ({
       invokeTool: async (tool, args) => window.wpt.docIntelInvoke(tool, args),
-      renderPagePngDataUrl: async (filePath, pageIndex) => {
-        const res = (await window.wpt.docIntelRenderPage(filePath, pageIndex)) as {
+      renderPagePngDataUrl: async (filePath, pageIndex, expectedSha256) => {
+        const res = (await window.wpt.docIntelRenderPage(filePath, pageIndex, expectedSha256)) as {
           ok?: boolean
-          result?: { pngDataUrl?: string }
+          result?: { pngDataUrl?: string; fileSha256?: string; pageIndex?: number }
           pngDataUrl?: string
+        }
+        if (expectedSha256 !== undefined) {
+          if (!res?.ok || res.result?.fileSha256 !== expectedSha256 || res.result.pageIndex !== pageIndex) return ''
+          return res.result.pngDataUrl ?? ''
         }
         return res?.result?.pngDataUrl ?? res?.pngDataUrl ?? ''
       },

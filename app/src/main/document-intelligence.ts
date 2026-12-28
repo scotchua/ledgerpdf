@@ -412,7 +412,12 @@ export function registerDocumentIntelligenceIpc({
 
   ipcMain.handle('documentIntelligence:renderPage', async (event, payload: unknown) => {
     assertTrusted(event)
-    const { path: filePath, pageIndex } = (payload ?? {}) as { path?: unknown; pageIndex?: unknown }
+    const { path: filePath, pageIndex, expectedSha256 } = (payload ?? {}) as {
+      path?: unknown; pageIndex?: unknown; expectedSha256?: unknown
+    }
+    if (expectedSha256 !== undefined && (typeof expectedSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(expectedSha256))) {
+      return { ok: false, error: { code: 'INVALID_REQUEST', message: 'Invalid OCR source digest.' } }
+    }
     if (typeof filePath !== 'string' || !filePath.trim()) {
       return { ok: false, error: { code: 'INVALID_PATH', message: 'Provide a PDF path.' } }
     }
@@ -421,6 +426,7 @@ export function registerDocumentIntelligenceIpc({
     const approvedOutputs = Array.from(getGrants(event.sender).selectedOutputs)
     const response = await runEngine({
       cmd: 'docintel_render_page',
+      ...(expectedSha256 !== undefined ? { expected_sha256: expectedSha256 } : {}),
       path: filePath,
       page_index: typeof pageIndex === 'number' && Number.isInteger(pageIndex) && pageIndex >= 0 ? pageIndex : 0,
       approved_roots: approvedRoots,

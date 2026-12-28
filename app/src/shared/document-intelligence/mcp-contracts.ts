@@ -83,7 +83,15 @@ export const MCP_TOOL_INPUT_SCHEMAS: Record<DocumentIntelligenceToolName, z.ZodO
   }),
   document_ocr_searchable_pdf: PathInputSchema.extend({ output_path: z.string().min(1) }).merge(WriteGateSchema),
   document_ocr_quality_report: PathInputSchema.extend({ pages: z.array(z.number().int().min(0)).optional() }),
-  document_ocr_correct_word: PathInputSchema.extend({ page_index: z.number().int().min(0), word_id: z.string(), original_text: z.string(), corrected_text: z.string(), reviewer: z.string().optional() }),
+  // A caller can submit a proposed correction, never a reviewer identity.
+  document_ocr_correct_word: PathInputSchema.extend({
+    expected_sha256: z.string().regex(/^[a-f0-9]{64}$/i),
+    page_index: z.number().int().min(0),
+    word_id: z.string().min(1),
+    source_box: BBoxSchema,
+    original_text: z.string().min(1),
+    corrected_text: z.string().min(1),
+  }),
   document_layout_reconstruct: PathInputSchema,
   document_extract_by_mode: PathInputSchema.extend({ mode: z.enum(['exact_visual', 'logical_reading_order', 'plain_text', 'structured_document', 'accessibility_reading_order']) }),
   document_tables_extract: PathInputSchema.extend({ pages: z.array(z.number().int().min(0)).optional(), join_multipage: z.boolean().optional() }).merge(PaginationSchema.partial()),

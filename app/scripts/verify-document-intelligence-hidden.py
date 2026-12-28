@@ -404,9 +404,146 @@ def check_finding_survives_and_sources(page, dialog, tape_id: str):
     page.screenshot(path=str(SHOTS / '04-native-tape-in-binder.png'))
 
 
+def check_scan_corrections(tmp: Path) -> None:
+    """Review a scanned word while viewing another page, then reverse the edit."""
+    from PIL import Image, ImageDraw, ImageFont
+    from reportlab.lib.utils import ImageReader
+    source = tmp / 'scan.pdf'
+    pdf = Canvas(str(source), pagesize=(504, 540), invariant=1)
+    font = ImageFont.truetype(str(REPO / 'tools/document-intelligence/assets/fonts/LiberationSans-Regular.ttf'), 72)
+    for y, line in [(180, 'Rent 320.41'), (570, 'Rent 188.28')]:
+        image = Image.new('RGB', (1400, 1500), 'white')
+        ImageDraw.Draw(image).text((180, y), line, fill='black', font=font)
+        pdf.drawImage(ImageReader(image), 0, 0, width=504, height=540)
+        pdf.showPage()
+    pdf.save()
+    before = digest(source)
+    manual = tmp / 'manual-scan.pdf'
+    manual.write_bytes(source.read_bytes())
+    with hidden_electron(APP, None, tmp / 'scan-profile', {
+        'WPT_DEV_OPEN': str(source), 'WPT_DEV_DOCINTEL_FILE': str(manual),
+    }) as page:
+        page.wait_for_function("() => document.querySelectorAll('.page-slot').length === 2", timeout=30_000)
+        dialog = open_workspace(page)
+        status = dialog.locator('header').get_by_role('status')
+        panel = select_tab(dialog, 'OCR Review', 'ocr')
+        expect(status).to_have_text('Loaded scan.pdf (page 1)', timeout=30_000)
+        run = panel.get_by_role('button', name='Run Local OCR', exact=True)
+        run.press('Enter')
+        wait_for_tool(status, 'document_ocr_run')
+        preview = dialog.get_by_label('Source Document Preview')
+        both = panel.get_by_role('button', name='Rent', exact=True)
+        expect(both).to_have_count(2)
+        both.nth(1).press('Enter')
+        field = panel.get_by_label('OCR corrected word')
+        expect(field).to_be_focused()
+        expect(field).to_have_accessible_description(re.compile('Page 2, recognized as'))
+        field.fill('Rental')
+        preview.get_by_role('button', name='Prev', exact=True).press('Enter')
+        expect(preview.get_by_role('img', name='PDF page 1')).to_be_visible()
+        field.press('Enter')
+        wait_for_tool(status, 'document_ocr_correct_word')
+        expect(preview.get_by_role('img', name='PDF page 2')).to_be_visible()
+        expect(both).to_have_count(1)
+        expect(panel.get_by_role('button', name='Rental', exact=True)).to_have_attribute('aria-pressed', 'true')
+        panel.get_by_role('button', name='Undo correction').press('Enter')
+        expect(both).to_have_count(2)
+        expect(field).to_have_value('Rent')
+        panel.get_by_role('button', name='Redo correction').press('Enter')
+        expect(field).to_have_value('Rental')
+        expect(both).to_have_count(1)
+        # Restore only the page 2 word, leaving the more recent page 1 edit in place.
+        both.press('Enter')
+        apply = panel.get_by_role('button', name='Apply Correction', exact=True)
+        reset = panel.get_by_role('button', name='Reset draft', exact=True)
+        field.fill('Two words')
+        apply.press('Enter')
+        expect(status).to_have_attribute('data-tool-state', 'document_ocr_correct_word:failed', timeout=ENGINE_TIMEOUT_MS)
+        expect(field).to_be_focused()
+        expect(field).to_have_value('Two words')
+        field.fill('Lease')
+        apply.press('Enter')
+        wait_for_tool(status, 'document_ocr_correct_word')
+        expect(field).to_be_focused()
+        lease = panel.get_by_role('button', name='Lease', exact=True)
+        expect(lease).to_have_attribute('aria-pressed', 'true')
+        panel.get_by_role('button', name='Rental', exact=True).press('Enter')
+        field.fill('Rent')
+        field.press('Enter')
+        wait_for_tool(status, 'document_ocr_correct_word')
+        expect(both).to_have_attribute('aria-pressed', 'true')
+        expect(lease).to_have_count(1)
+        expect(preview.get_by_role('img', name='PDF page 2')).to_be_visible()
+        panel.get_by_role('button', name='Undo correction').press('Enter')
+        expect(field).to_have_value('Rental')
+        expect(lease).to_have_count(1)
+        panel.get_by_role('button', name='Redo correction').press('Enter')
+        expect(field).to_have_value('Rent')
+        expect(lease).to_have_count(1)
+        panel.get_by_role('button', name='Undo correction').press('Enter')
+        expect(field).to_have_value('Rental')
+        run.press('Enter')
+        keep = dialog.get_by_role('button', name='Keep working')
+        expect(keep).to_be_focused()
+        keep.press('Escape')
+        expect(run).to_be_focused()
+        expect(field).to_have_value('Rental')
+        run.press('Enter')
+        dialog.get_by_role('button', name='Run OCR again').press('Enter')
+        expect(both).to_have_count(2, timeout=ENGINE_TIMEOUT_MS)
+        expect(field).to_have_count(0)
+        expect(panel.get_by_role('button', name='Rental', exact=True)).to_have_count(0)
+
+        # Only the manually chosen disposable copy changes. A rejected proposal
+        # must leave keyboard users on Reset draft, not back at the start of the dialog.
+        dialog.get_by_role('button', name='Choose a different PDF…', exact=True).press('Enter')
+        expect(status).to_have_text(f'Selected {manual.name}', timeout=30_000)
+        run.press('Enter')
+        wait_for_tool(status, 'document_ocr_run')
+        both.first.press('Enter')
+        field.fill('Leased')
+        changed = source.read_bytes() + b'\n% External change in synthetic copy\n'
+        manual.write_bytes(changed)
+        apply.focus()
+        page.keyboard.down('Enter')
+        try:
+            expect(status).to_have_attribute('data-tool-state', 'document_ocr_correct_word:failed', timeout=ENGINE_TIMEOUT_MS)
+            expect(reset).to_be_focused()
+            # Holding Apply across the focus change must not activate Reset.
+            page.keyboard.down('Enter')
+        finally:
+            page.keyboard.up('Enter')
+        expect(field).to_have_value('Leased')
+        expect(reset).to_be_focused()
+        page.keyboard.press('Enter')
+        expect(field).to_be_focused()
+        expect(field).to_have_value('Rent')
+
+        # Move focus only after the asynchronous operation has started.
+        field.fill('Rental')
+        zoom = preview.get_by_role('button', name='+', exact=True)
+        apply.evaluate('''(button, zoom) => {
+            const observer = new MutationObserver(() => {
+                if (!button.disabled) return
+                observer.disconnect()
+                zoom.focus()
+            })
+            observer.observe(button, { attributes: true, attributeFilter: ['disabled'] })
+        }''', zoom.element_handle())
+        apply.press('Enter')
+        expect(zoom).to_be_focused()
+        expect(status).to_have_attribute('data-tool-state', 'document_ocr_correct_word:failed', timeout=ENGINE_TIMEOUT_MS)
+        expect(zoom).to_be_focused()
+        expect(field).to_have_value('Rental')
+        assert manual.read_bytes() == changed
+    assert digest(source) == before, 'OCR correction changed the original PDF'
+    print('PASS scanned duplicate word, page identity, Undo/Redo, cancellation, rerun, Apply focus, stale Reset, moved focus and original bytes')
+
+
 def run_acceptance() -> None:
     SHOTS.mkdir(parents=True, exist_ok=True)
     with hidden_test_directory('wpt-docintel-hidden-') as tmp:
+        check_scan_corrections(tmp)
         inputs = tmp / 'inputs'
         exports = tmp / 'exports'
         batches = tmp / 'batches'
