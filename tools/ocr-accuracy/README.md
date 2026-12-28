@@ -10,9 +10,10 @@ cd app && npm run verify:ocr-accuracy
 `npm run verify` includes it, so it runs in every CI workflow and before every
 release. `npm run verify:package` repeats it on the packaged engine.
 
-The release criterion is Acrobat peer performance on these pages: at least 1,115
-of 1,170 amounts exact on every run, plus the floors below. Stricter goals are
-reported on every run. To fail on them too:
+The release criterion is Acrobat peer performance on signed amounts on these
+pages: at least 1,115 of 1,170 exact on every run, plus the checks below. It
+makes no general text parity claim. Stricter goals, including character accuracy,
+are reported on every run. To fail on them too:
 
 ```
 cd app && npm run verify:ocr-accuracy -- --strict
@@ -101,8 +102,6 @@ run blocks the release.
 | --- | --- | --- |
 | Exact amounts | at least 1,115 of 1,170 | The saved Acrobat 26 Mac OCR of the same 24 pages got 1,115 exact. Whole counts are compared, with no rounding. |
 | Amounts and characters graded | exactly 1,170 and 24,669 | A page left out or graded twice is not a result. |
-| Character accuracy | at least 99% | Names and labels must be good enough to search. |
-| Character accuracy, worst page | at least 95% | An average must not hide one unreadable page. |
 | Correct amounts flagged anyway, page reading | at most 23 (2%) | Flags that appear everywhere get ignored, and flagging everything must not be a way to pass. |
 
 A missing engine, a different engine answering, a changed page or label, or any
@@ -115,6 +114,8 @@ other measurement error also fails, in every mode.
 | Exact amount accuracy | at least 99% | A 50-line page has about one figure to fix by hand at most, usually none. Below that, retyping competes with checking. |
 | Wrong amounts, flagged or not | at most 5 | Fewer than 1 in 200. A flag helps only if a person acts on it. |
 | Wrong amounts with no review flag | 0 | This is the error that reaches a workpaper unseen. |
+| Character accuracy | at least 99% | Names and labels must be good enough to search. |
+| Character accuracy, worst page | at least 95% | An average must not hide one unreadable page. |
 
 A missed goal prints `GOAL MISSED` with the run and the count, even when the
 release criterion passes. `--strict` applies the release criterion and these
@@ -125,13 +126,20 @@ review flag.** The release criterion does not cap them. Every wrong, garbled,
 missed and invented amount is printed on every run. Read that list before
 releasing.
 
+**A release pass can also include weak text.** Neither overall nor worst-page
+character accuracy blocks a release, so searching for names and labels may miss
+matches. A page has fewer than 49 amounts on average, and a run may lose 55. One
+page could therefore be read badly, or not at all, and still pass if the other
+pages read well enough. Check every `GOAL MISSED` line for character accuracy.
+
 ### What changed
 
 The values in `limits.json` were committed before any scored page was read and
-have not changed. All of them used to block a release. The three goals above no
-longer do. The release owner chose Acrobat peer performance as the criterion
-after the readings below had been seen, so it is not a blind limit. Do not lower
-a limit or a goal to get a pass. Improve the engine or report the gap.
+have not changed. All of them used to block a release. The five goals above no
+longer do. The release owner chose Acrobat peer performance on exact signed
+amounts as the criterion after the readings below had been seen, so it is not a
+blind limit. Do not lower a limit or a goal to get a pass. Improve the engine or
+report the gap.
 
 ### Limits of the Acrobat comparison
 
@@ -139,7 +147,8 @@ a limit or a goal to get a pass. Improve the engine or report the gap.
   says nothing about other products, other Acrobat versions or settings, or real
   client scans.
 - It compares exact amounts only. Acrobat's wrong amounts, lost signs and
-  character accuracy are not recorded here.
+  character accuracy are not recorded here. A pass does not show that text is
+  read or searched as well as in Acrobat.
 - The saved Acrobat output is not in this repository. The gate uses the count
   1,115 as given and cannot check it.
 

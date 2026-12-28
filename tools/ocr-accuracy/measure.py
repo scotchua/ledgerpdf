@@ -44,13 +44,17 @@ PLATFORM_RUNS = {
 EXTRA_RUNS = {"darwin": ["page-reading:tesseract-only", "scan-review:tesseract-only"]}
 FORCED = {"vision-only": "macos-vision", "tesseract-only": "tesseract"}
 
-# The release criterion: every run reads at least as many scored amounts exactly
-# as the saved Acrobat 26 Mac OCR of the same 24 pages. Whole counts, never a
-# rounded percentage. The counts belong to those pages and to no others.
+# The release criterion: every run reads at least as many scored amounts exactly,
+# sign included, as the saved Acrobat 26 Mac OCR of the same 24 pages. Whole
+# counts, never a rounded percentage. The counts belong to those pages only.
 ACROBAT_EXACT, ACROBAT_AMOUNTS = 1115, 1170
 # The limits.json entries that are goals, each set to a value nothing can miss.
 # Goals are always reported and fail the command only with --strict.
-WITHOUT_GOALS = {"amountAccuracy": 0.0, "wrong": math.inf, "unflaggedWrong": math.inf}
+# Character accuracy can fall below zero, so its stand-in is minus infinity.
+WITHOUT_GOALS = {
+    "characterAccuracy": -math.inf, "worstPageCharacterAccuracy": -math.inf,
+    "amountAccuracy": 0.0, "wrong": math.inf, "unflaggedWrong": math.inf,
+}
 
 
 class MeasurementError(RuntimeError):

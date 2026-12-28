@@ -114,10 +114,53 @@ def test_strict_passes_exactly_at_its_goals_and_fails_one_past_each(command):
         assert command({PAGE: past}, "--strict")[0] == 1
 
 
-@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("run", RUNS)
 @pytest.mark.parametrize("damaged, reason", [
     (reading(characters=.9899), "character accuracy 98.9900% is below 99.0000%"),
     (reading(worst=.9499), "worst page character accuracy 94.9900% is below 95.0000%"),
+    # Stray words count as edits, so character accuracy can fall below zero.
+    (reading(characters=-.5), "character accuracy -50.0000% is below 99.0000%"),
+    (reading(worst=-.5), "worst page character accuracy -50.0000% is below 95.0000%"),
+])
+def test_a_character_shortfall_is_reported_and_fails_only_strict(command, run, damaged, reason):
+    code, out, err, _ = command({run: damaged})
+    assert (code, err) == (0, "")
+    assert f"GOAL MISSED {run}: {reason}\n" in out and "1 stricter goals missed" in out
+    assert f"{run}: characters {damaged['total']['characterAccuracy']:.3%}" in out
+    assert f"(worst page {damaged['total']['worstPageCharacterAccuracy']:.3%})" in out
+
+    code, out, err, _ = command({run: damaged}, "--strict")
+    assert code == 1
+    assert err == f"FAILED strict goal, {run}: {reason}\n"
+    assert f"GOAL MISSED {run}: {reason}\n" in out and "OCR accuracy passed" not in out
+
+
+def test_strict_passes_exactly_at_the_character_goals(command):
+    code, out, err, _ = command({PAGE: reading(characters=.99, worst=.95)}, "--strict")
+    assert (code, err) == (0, "") and "GOAL MISSED" not in out
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("run", RUNS)
+@pytest.mark.parametrize("key", ["amounts", "characters"])
+@pytest.mark.parametrize("change", [-1, 1, None])
+def test_a_wrong_or_absent_count_cannot_pass(command, mode, run, key, change):
+    damaged = reading()
+    if change is None:
+        del damaged["total"][key]
+    else:
+        damaged["total"][key] += change
+    # describe() prints the amount count, so an absent one stops the run even earlier.
+    code, out, err, _ = command({run: damaged}, *mode)
+    assert code == 1 and "OCR accuracy passed" not in out
+    if change is None:
+        assert f"FAILED no measurement: KeyError: '{key}'" in err
+    else:
+        assert f"FAILED {run}: graded " in err
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("damaged, reason", [
     (reading(needless=24), "24 correct amounts flagged for review, the limit is 23"),
     (reading(amounts=1169), "graded 1169 amounts and 24669 characters"),
     (reading(amounts=1171), "graded 1171 amounts and 24669 characters"),
