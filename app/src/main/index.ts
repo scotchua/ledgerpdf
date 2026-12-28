@@ -13,7 +13,8 @@ import {
   protocol,
   shell,
   type IpcMainEvent,
-  type IpcMainInvokeEvent
+  type IpcMainInvokeEvent,
+  type WebContents
 } from 'electron'
 import { buildAppMenuTemplate } from './app-menu'
 import {
@@ -358,6 +359,8 @@ const openWorkingCopies = new Map<string, string>()
  * another program or a sync put there is never lost.
  */
 const knownBinderBytes = new Map<string, string>()
+/** The version on disk the person agreed to replace in Save As. Only the save that follows may use it. */
+const agreedReplacements = new Map<string, string>()
 const BINDER_CHANGED =
   'Another program changed this binder after you opened it, so LedgerPDF did not save over it. ' +
   'Use Save As with a new name to keep both versions.'
@@ -448,6 +451,7 @@ async function releaseBinder(binder: string, preserveAutosave = false): Promise<
   openWorkingCopies.delete(absolute)
   unfinishedOpens.delete(absolute)
   knownBinderBytes.delete(absolute)
+  agreedReplacements.delete(absolute)
   const removeCopy = (file: string): Promise<void> => rm(file, { force: true }).catch(() => {})
   const cleanup = Promise.all([
     copying ? copying.catch(() => {}).then(() => removeCopy(workingCopyPathFor(absolute)))
@@ -854,7 +858,7 @@ async function currentLiveAccess(): Promise<{ on: boolean; socketPath?: string }
   return status ? { on: true, socketPath: status.socketPath } : { on: false }
 }
 
-async function openBinderAt(target: string): Promise<unknown> {
+async function openBinderAt(target: string, window: WebContents): Promise<unknown> {
 
     // ---- the older two-file format: read it so the user can convert it once
     if (path.extname(target).toLowerCase() === '.json') {
@@ -896,6 +900,11 @@ async function openBinderAt(target: string): Promise<unknown> {
     // The window can close while the engine is still reading.
     const abandoned = (): boolean => closingBinders.has(target) || binderLocks.get(target) !== claimed.lease
     const closedMeanwhile = { kind: 'error' as const, path: target, error: 'The window closed before the binder finished opening.' }
+    // It closed while the lock was being taken, so its cleanup never saw this binder.
+    if (window.isDestroyed()) {
+      await releaseFailedOpen()
+      return closedMeanwhile
+    }
 
     const opened = await runEngine({ cmd: 'open_binder', path: target })
     if (!opened.ok) {
@@ -968,29 +977,29 @@ async function openBinderAt(target: string): Promise<unknown> {
     await hideFromUser(working)
     void rememberBinder(app.getPath('userData'), target).catch(() => {})
 
-    // An autosave sibling newer than the binder means the app closed without a
-    // save. Hand both to the renderer and let the user choose; never silently
+    // An autosave sibling means the app closed without a save. Its date proves
+    // nothing: another program may have written the binder since. Hand both to the renderer and let the user choose; never silently
     // prefer one over the other.
     const pendingAutosave = await orderRecovery(target, async () => {
       try {
         const recoveryPath = binderRecoveryPathFor(target)
+        const text = await readFile(recoveryPath, 'utf8')
+        const saved: unknown = JSON.parse(text)
+        const madeFor = (saved as { binderSha256?: unknown } | null)?.binderSha256
+        if (typeof madeFor === 'string') return { ...(saved as object), binderMatches: madeFor === openedBytes }
+        // An older autosave names no version. If the binder was written after it,
+        // it was made from another one.
         const [recoveryStat, binderStat] = await Promise.all([stat(recoveryPath), stat(target)])
-        if (recoveryStat.mtimeMs > binderStat.mtimeMs) {
-          try {
-            const saved: unknown = JSON.parse(await readFile(recoveryPath, 'utf8'))
-            const madeFor = (saved as { binderSha256?: unknown } | null)?.binderSha256
-            return typeof madeFor === 'string' ? { ...(saved as object), binderMatches: madeFor === openedBytes } : saved
-          } catch {
-            // A corrupt recovery is still recovery evidence. Hand a deliberately
-            // invalid wrapper to the renderer so it stops and offers Preserve or
-            // explicit Discard instead of opening normally and deleting it later.
-            return { error: 'recovery file is not valid JSON' }
-          }
-        }
-      } catch {
+        return typeof saved === 'object' && saved !== null && recoveryStat.mtimeMs <= binderStat.mtimeMs
+          ? { ...saved, binderMatches: false } : saved
+      } catch (error) {
         // No autosave sibling is the normal case.
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+        // A corrupt recovery is still recovery evidence. Hand a deliberately
+        // invalid wrapper to the renderer so it stops and offers Preserve or
+        // explicit Discard instead of opening normally and deleting it later.
+        return { error: 'recovery file cannot be read' }
       }
-      return undefined
     })
 
     return {
@@ -1470,7 +1479,7 @@ function registerIpc(): void {
     // refused at that name, so choosing it says nothing about the binder.
     if (editable && knownBinderBytes.has(abs)) {
       const current = await sha256OfFile(abs)
-      if (current) knownBinderBytes.set(abs, current)
+      if (current) agreedReplacements.set(abs, current)
     }
     return abs
   }
@@ -1531,7 +1540,8 @@ function registerIpc(): void {
     let result: Awaited<ReturnType<typeof runEngine>>
     let succeeded = false
     try {
-      const known = retain ? knownBinderBytes.get(output) : undefined
+      const known = retain ? agreedReplacements.get(output) ?? knownBinderBytes.get(output) : undefined
+      agreedReplacements.delete(output)
       // A binder that was moved or deleted is written again, unless another
       // file takes its name while this one is being made.
       const guard = known && (existsSync(output) ? { sha256: known } : { must_not_exist: true })
@@ -1549,7 +1559,7 @@ function registerIpc(): void {
     } finally {
       // A working binder keeps its lease until it is closed. Flattened copies
       // and failed Save As attempts need only a write-duration lock.
-      if (claimed.acquired && (!retain || !succeeded)) await releaseBinderLease(output)
+      if (claimed.acquired && (!retain || !succeeded || _e.sender.isDestroyed())) await releaseBinderLease(output)
     }
     // A binder you just saved is one you will want back. A flattened copy is
     // not — it cannot be reopened for editing, so offering it later would be
@@ -1869,7 +1879,7 @@ function registerIpc(): void {
      */
     if (asked && osRequestedOpens.has(asked)) {
       osRequestedOpens.delete(asked)
-      return openBinderAt(asked)
+      return openBinderAt(asked, event.sender)
     }
     /**
      * A binder from "Pick up where you left off".
@@ -1889,16 +1899,16 @@ function registerIpc(): void {
      */
     if (asked) {
       const known = await readRecents(app.getPath('userData'))
-      if (known.some((r) => path.resolve(r.path) === asked)) return openBinderAt(asked)
+      if (known.some((r) => path.resolve(r.path) === asked)) return openBinderAt(asked, event.sender)
     }
     // Dev seam: open a binder without the dialog, so the single-file reopen
     // path can be driven headlessly. Dev builds only.
     if (isDev && asked) {
-      return openBinderAt(asked)
+      return openBinderAt(asked, event.sender)
     }
     // Exercise the normal Open command without displaying a native picker.
     if (!asked && isDev && backgroundTest && process.env.WPT_DEV_BINDER_PICK) {
-      return openBinderAt(path.resolve(process.env.WPT_DEV_BINDER_PICK))
+      return openBinderAt(path.resolve(process.env.WPT_DEV_BINDER_PICK), event.sender)
     }
     const res = await dialog.showOpenDialog({
       title: 'Open binder',
@@ -1910,7 +1920,7 @@ function registerIpc(): void {
       ]
     })
     if (res.canceled || !res.filePaths[0]) return null
-    return openBinderAt(path.resolve(res.filePaths[0]))
+    return openBinderAt(path.resolve(res.filePaths[0]), event.sender)
   })
 
   /**

@@ -1214,8 +1214,10 @@ async function main(): Promise<number> {
     'error' in recoveredFromOriginalSources ? recoveredFromOriginalSources.error : ''
   )
 
-  const afterReopenMark = addMark(savedRebound, {
-    page: savedRebound.pages[1].id,
+  const reopenedOnce: Session = { ...savedRebound, sources: savedRebound.sources.map((source) => ({ ...source,
+    fingerprint: { sha256: 'a'.repeat(64), size: 1, mtime_ns: 1 } })) }
+  const afterReopenMark = addMark(reopenedOnce, {
+    page: reopenedOnce.pages[1].id,
     kind: 'tick',
     nx: 0.6,
     ny: 0.4,
@@ -1224,7 +1226,7 @@ async function main(): Promise<number> {
   const recoveredAfterReopen = recoverBinderAutosave(
     { session: afterReopenMark },
     s,
-    savedRebound,
+    reopenedOnce,
     recoveryProbe,
     recoveryProbe.path,
     'binder.pdf'
@@ -1343,6 +1345,29 @@ async function main(): Promise<number> {
     check('a deleted bookmark that comes back is reported',
       'session' in deleted && deleted.notRestored === 'changes to existing bookmarks',
       JSON.stringify('error' in deleted ? deleted.error : deleted.notRestored))
+    // A section owns the bookmarks after its page, so a new target for it also moves them.
+    const sectioned: Session = { ...marked, bookmarks: [...marked.bookmarks!,
+      { ...marked.bookmarks![0], id: 'bk_section', title: 'Balance sheet', page: first, section: true }] }
+    const sectionProbe = { ...recoveryProbe, outline: outline(buildBookmarks(sectioned) as Node[]) }
+    const sectionBack = rebindToBinder(sectioned, sectionProbe, sectionProbe.path, 'binder.pdf').session
+    const recoverSection = (candidate: Session): ReturnType<typeof recoverBinderAutosave> => recoverBinderAutosave(
+      { binderMatches: true, session: candidate }, sectioned, sectionBack, sectionProbe, sectionProbe.path, 'binder.pdf')
+    const movedSection = recoverSection(assignBookmarkPage(sectioned, 'u:bk_section', second))
+    check('a section whose bookmarks moved with it is reported',
+      'session' in movedSection && movedSection.notRestored === 'changes to existing bookmarks',
+      JSON.stringify('error' in movedSection ? movedSection.error : [movedSection.notRestored, buildBookmarks(movedSection.session)]))
+    const renamedSection = recoverSection(setBookmarkTitle(sectioned, 'u:bk_section', 'Assets'))
+    check('a renamed section comes back without a warning',
+      'session' in renamedSection && !renamedSection.notRestored &&
+        flat(buildBookmarks(renamedSection.session) as Node[]).some((entry) => entry.startsWith('Assets>')),
+      JSON.stringify('error' in renamedSection ? renamedSection.error : [renamedSection.notRestored, buildBookmarks(renamedSection.session)]))
+    const nameless = (session: Session, folder: string): Session => ({ ...session, sources: session.sources.map((source) => {
+      const { fingerprint: _none, ...rest } = source
+      return { ...rest, name: 'Cash.pdf', path: `/${folder}/Cash.pdf` }
+    }) })
+    check('an older autosave that shares only a file name with the binder is refused',
+      'error' in recoverBinderAutosave({ session: nameless(marked, 'a') }, nameless(marked, 'b'), nameless(back, 'b'),
+        writtenProbe, writtenProbe.path, 'binder.pdf'))
     const turned = recover(rotatePages(marked, [second], 90))
     check('bookmarks nobody touched are not reported', 'session' in turned && !turned.notRestored)
   }

@@ -19,6 +19,7 @@ Windows the default did not carry them.
 
 from __future__ import annotations
 
+import io
 import json
 import signal
 import sys
@@ -39,10 +40,9 @@ def _open_binder(path: str) -> dict:
     someone is importing, which is the normal case. The caller decides.
     """
     from . import session_store
-    with open(path, "rb") as held:
-        digest = session_store.file_sha256(held)
-        with pikepdf.open(held) as pdf:
-            return {**session_store.read_session(pdf), "file_sha256": digest}
+    data, digest = session_store.read_version(path)
+    with pikepdf.open(io.BytesIO(data)) as pdf:
+        return {**session_store.read_session(pdf), "file_sha256": digest}
 
 
 def _handle_docintel_render_page(command: dict) -> dict:

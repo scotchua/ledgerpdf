@@ -31,7 +31,9 @@ import json
 import math
 import os
 import re
+import secrets
 import tempfile
+from pathlib import Path
 import zlib
 
 import pikepdf
@@ -140,41 +142,63 @@ WPT_FLATTENED = Name("/WPT_Flattened")
 #: program that reorders pages carries it along, so a swap of two same-size
 #: pages, which their geometry cannot show, is still recognized on reopen.
 WPT_PAGE = Name("/WPT_Page")
+#: Envelope key for the random value that makes one save's page names its own.
+PAGE_TOKEN_KEY = "page_token"
 
 
 # ---------------------------------------------------------------- fingerprint
 
 
-def stamp_page_ids(pdf: pikepdf.Pdf, ids: list[str] | None) -> None:
+def stamp_page_ids(pdf: pikepdf.Pdf, ids: list[str] | None, token: str = "") -> None:
     """Name each page for the session being saved, or clear names carried in from sources."""
     for index, page in enumerate(pdf.pages):
         if ids is not None and index < len(ids) and isinstance(ids[index], str):
-            page.obj[WPT_PAGE] = String(ids[index])
+            page.obj[WPT_PAGE] = String(f"{token}:{ids[index]}")
         elif WPT_PAGE in page.obj:
             del page.obj[WPT_PAGE]
 
 
-def _page_order_from_stamps(pdf: pikepdf.Pdf, session: dict) -> list[int] | None:
+def _named_pages(pdf: pikepdf.Pdf, envelope: dict) -> list[str | None] | None:
+    """The page id this save wrote on each page of the file, or None where there is none.
+
+    Every save has its own token, because short page ids repeat from binder to
+    binder. None for the whole file means an older binder that never named its pages.
+    """
+    token = envelope.get(PAGE_TOKEN_KEY)
+    if not isinstance(token, str) or not token:
+        return None
+    prefix = f"{token}:"
+    names = [str(page.obj[WPT_PAGE]) if WPT_PAGE in page.obj else "" for page in pdf.pages]
+    return [name.removeprefix(prefix) if name.startswith(prefix) else None for name in names]
+
+
+def _page_order_from_stamps(pdf: pikepdf.Pdf, envelope: dict) -> list[int] | None:
     """Where each page of the file sat when it was saved.
 
     An empty list means the order cannot be told: a page was replaced, repeated
     or lost its name. None means an older binder that never named its pages.
     """
-    stamps = [str(page.obj[WPT_PAGE]) if WPT_PAGE in page.obj else None for page in pdf.pages]
-    if not any(stamps):
+    names = _named_pages(pdf, envelope)
+    if names is None:
         return None
-    ids = [page.get("id") if isinstance(page, dict) else None for page in session.get("pages", [])]
+    ids = [page.get("id") if isinstance(page, dict) else None for page in envelope["session"].get("pages", [])]
     positions = {pid: index for index, pid in enumerate(ids)}
-    if len(positions) != len(ids) or len(set(stamps)) != len(stamps) or set(stamps) != set(ids):
+    if len(positions) != len(ids) or len(set(names)) != len(names) or set(names) != set(ids):
         return []
-    return [positions[stamp] for stamp in stamps]
+    return [positions[name] for name in names]
 
 
-def _page_ids_in_file(pdf: pikepdf.Pdf, session: dict) -> list[str | None]:
-    """The saved page each page of the file still is, or None for one that cannot be told."""
-    stamps = [str(page.obj[WPT_PAGE]) if WPT_PAGE in page.obj else None for page in pdf.pages]
-    ids = [page.get("id") if isinstance(page, dict) else None for page in session.get("pages", [])]
-    return [stamp if stamps.count(stamp) == 1 and ids.count(stamp) == 1 else None for stamp in stamps]
+def _page_ids_in_file(pdf: pikepdf.Pdf, envelope: dict) -> list[str | None] | None:
+    """The saved page each page of the file still is, or None for one that cannot be told.
+
+    None for the whole file when another program dropped every name. No sheet can
+    then be told from another, so the caller warns instead of taking all marks off.
+    """
+    if not any(WPT_PAGE in page.obj for page in pdf.pages):
+        return None
+    names = _named_pages(pdf, envelope) or []
+    ids = [page.get("id") if isinstance(page, dict) else None for page in envelope["session"].get("pages", [])]
+    return [name if names.count(name) == 1 and ids.count(name) == 1 else None for name in names]
 
 
 def page_geometry_fingerprint(pdf: pikepdf.Pdf, saved_order: list[int] | None = None) -> str:
@@ -513,7 +537,7 @@ def _validate_saved_findings(session: dict) -> None:
             raise ValueError("Removed-page footing finding lost its follow-up history.")
 
 
-def _envelope_bytes(session: dict, pdf: pikepdf.Pdf) -> bytes:
+def _envelope_bytes(session: dict, pdf: pikepdf.Pdf, page_token: str) -> bytes:
     """Wrap a session in the envelope that is actually embedded.
 
     `payload_sha256` covers the session alone, so a truncated or mangled payload
@@ -531,6 +555,7 @@ def _envelope_bytes(session: dict, pdf: pikepdf.Pdf) -> bytes:
             "algo": "page-geometry-v1",
             "sha256": page_geometry_fingerprint(pdf),
         },
+        PAGE_TOKEN_KEY: page_token,
         "session": session,
     }
     targets = _evidence_page_ids(session)
@@ -1502,8 +1527,9 @@ def embed_session(pdf: pikepdf.Pdf, session: dict) -> int:
     _validate_saved_findings(session)
     if _signed_page_ids(session):
         _sync_acroform_appearances_if_needed(pdf)
-    stamp_page_ids(pdf, [page.get("id") for page in session.get("pages", []) if isinstance(page, dict)])
-    data = _envelope_bytes(session, pdf)
+    page_token = secrets.token_hex(16)
+    stamp_page_ids(pdf, [page.get("id") for page in session.get("pages", []) if isinstance(page, dict)], page_token)
+    data = _envelope_bytes(session, pdf, page_token)
 
     # Anchor 1 — document level. Visible in Acrobat's attachment pane, which is
     # why an editor that drops it breaks its own feature.
@@ -1620,7 +1646,7 @@ def read_session(pdf: pikepdf.Pdf) -> dict:
     envelope = best["envelope"]
     recorded = (envelope.get("binder_fingerprint") or {}).get("sha256")
     # Follow each page to where another program moved it, so its marks stay on it.
-    saved_order = _page_order_from_stamps(pdf, best["session"]) if best["payload_intact"] else None
+    saved_order = _page_order_from_stamps(pdf, envelope) if best["payload_intact"] else None
     pages_reordered = bool(saved_order) and saved_order != sorted(saved_order)
     if pages_reordered:
         saved_pages = best["session"]["pages"]
@@ -1628,7 +1654,7 @@ def read_session(pdf: pikepdf.Pdf) -> dict:
     actual = page_geometry_fingerprint(pdf, saved_order)
     # Pages were replaced or repeated: say which sheets are still known, so the
     # caller keeps marks off the others.
-    page_ids = _page_ids_in_file(pdf, best["session"]) if saved_order == [] else None
+    page_ids = _page_ids_in_file(pdf, envelope) if saved_order == [] else None
     in_file = best["session"]
     if page_ids is not None:
         saved_by_id = {page["id"]: page for page in in_file["pages"] if isinstance(page, dict) and "id" in page}
@@ -1884,19 +1910,10 @@ def strip_embedded_session(pdf: pikepdf.Pdf) -> None:
         pass
 
 
-def file_sha256(held) -> str:
-    """The digest of an open file, whatever happens to its name meanwhile."""
-    held.seek(0)
-    digest = hashlib.sha256()
-    while block := held.read(1024 * 1024):
-        digest.update(block)
-    held.seek(0)
-    return digest.hexdigest()
-
-
-def _expect_bytes(held, expected: str | None) -> None:
-    if expected is not None and file_sha256(held) != expected:
-        raise ValueError("Another program changed this binder while it was opening. Open it again.")
+def read_version(path: str) -> tuple[bytes, str]:
+    """One version of a file and its digest. The pages are read from these bytes, never the path again."""
+    data = Path(path).read_bytes()
+    return data, hashlib.sha256(data).hexdigest()
 
 
 def _restore_cropped_pages(pdf: pikepdf.Pdf) -> list[int]:
@@ -1921,7 +1938,7 @@ def _restore_cropped_pages(pdf: pikepdf.Pdf) -> list[int]:
             _validate_page_crops(pages, session.get("formatVersion", 0))
         except (UnicodeDecodeError, ValueError, KeyError, TypeError, AttributeError):
             continue
-        order = _page_order_from_stamps(pdf, session)
+        order = _page_order_from_stamps(pdf, envelope)
         if order == [] or recorded != page_geometry_fingerprint(pdf, order):
             return []
         if order:
@@ -1965,14 +1982,14 @@ def clean_copy(source: str, destination: str, expected_sha256: str | None = None
         os.chmod(temporary, 0o600)
         with os.fdopen(fd, "w+b") as output:
             fd = -1
-            with open(source, "rb") as held:
-                _expect_bytes(held, expected_sha256)
-                with pikepdf.open(held) as pdf:
-                    uncropped = _restore_cropped_pages(pdf)
-                    removed = strip_wpt_annotations(pdf)
-                    strip_embedded_session(pdf)
-                    pdf.save(output, deterministic_id=True)
-                _expect_bytes(held, expected_sha256)
+            data, digest = read_version(source)
+            if expected_sha256 is not None and digest != expected_sha256:
+                raise ValueError("Another program changed this binder while it was opening. Open it again.")
+            with pikepdf.open(io.BytesIO(data)) as pdf:
+                uncropped = _restore_cropped_pages(pdf)
+                removed = strip_wpt_annotations(pdf)
+                strip_embedded_session(pdf)
+                pdf.save(output, deterministic_id=True)
             output.flush()
             os.fsync(output.fileno())
         os.replace(temporary, absolute)

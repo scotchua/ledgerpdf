@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 import pikepdf
 import pytest
 from pikepdf import Array
 
-from workpaper_engine import cli
+from workpaper_engine import binder, cli, session_store
 from workpaper_engine.binder import export_binder
 from workpaper_engine.session_store import WPT_PAGE, clean_copy, read_session
 
@@ -67,7 +68,8 @@ def test_a_replaced_page_is_flagged(tmp_path: Path):
         assert read_session(pdf)["geometry_matches"] is False
 
 
-def test_an_older_binder_without_page_names_still_opens(tmp_path: Path):
+def test_an_older_binder_without_page_names_still_opens(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(session_store.secrets, "token_hex", lambda _size: "")
     path = _binder(tmp_path)
     with pikepdf.open(path, allow_overwriting_input=True) as pdf:
         for page in pdf.pages:
@@ -129,3 +131,69 @@ def test_the_working_copy_of_one_binder_is_always_the_same_bytes(tmp_path: Path)
     for name in ("one.pdf", "two.pdf"):
         clean_copy(str(path), str(tmp_path / name))
     assert (tmp_path / "one.pdf").read_bytes() == (tmp_path / "two.pdf").read_bytes()
+
+
+def test_a_page_from_another_binder_is_not_taken_for_ours(tmp_path: Path):
+    """Short page ids repeat: every binder has a pg_1."""
+    ours, theirs = tmp_path / "ours", tmp_path / "theirs"
+    ours.mkdir(), theirs.mkdir()
+    path, other = _binder(ours), _binder(theirs)
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf, pikepdf.open(other) as foreign:
+        pdf.pages[0] = foreign.pages[0]
+        pdf.save(path)
+    with pikepdf.open(path) as pdf:
+        found = read_session(pdf)
+    assert found["geometry_matches"] is False and found["page_ids"] == [None, "pg_1", "pg_2"]
+
+
+def test_pages_that_all_lost_their_names_are_flagged(tmp_path: Path):
+    path = _binder(tmp_path)
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        for page in pdf.pages:
+            del page.obj[WPT_PAGE]
+        pdf.save(path)
+    with pikepdf.open(path) as pdf:
+        found = read_session(pdf)
+    assert found["geometry_matches"] is False and "page_ids" not in found
+
+
+def test_the_session_and_its_digest_come_from_one_read(tmp_path: Path, monkeypatch):
+    path = _binder(tmp_path)
+    first = hashlib.sha256(path.read_bytes()).hexdigest()
+    real = session_store.read_version
+
+    def then_changed(name: str):
+        got = real(name)
+        _reorder(path, [2, 0, 1])
+        return got
+
+    monkeypatch.setattr(session_store, "read_version", then_changed)
+    opened = cli.handle({"cmd": "open_binder", "path": str(path)})["binder"]
+    assert opened["file_sha256"] == first and opened["pages_reordered"] is False
+
+
+@pytest.mark.parametrize("one_step", [True, False])
+def test_a_file_that_takes_the_name_at_the_last_moment_is_kept(tmp_path: Path, monkeypatch, one_step):
+    real = binder._publish_exclusively
+    out = tmp_path / "Binder.pdf"
+
+    def beaten(temporary, output):
+        out.write_bytes(b"someone else's file")
+        if not one_step:
+            raise ValueError("this volume cannot do that")
+        real(temporary, output)
+
+    monkeypatch.setattr(binder, "_publish_exclusively", beaten)
+    with pytest.raises(ValueError, match="export destination appeared"):
+        _binder(tmp_path, output_guard={"must_not_exist": True})
+    assert out.read_bytes() == b"someone else's file"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["Binder.pdf", "source.pdf"]
+
+
+def test_a_volume_without_a_one_step_rename_still_saves(tmp_path: Path, monkeypatch):
+    def unsupported(_temporary, _output):
+        raise ValueError("this volume cannot do that")
+
+    monkeypatch.setattr(binder, "_publish_exclusively", unsupported)
+    with pikepdf.open(_binder(tmp_path, output_guard={"must_not_exist": True})) as pdf:
+        assert len(pdf.pages) == 3

@@ -12,6 +12,7 @@ import subprocess
 import sys
 
 import openpyxl
+import pypdfium2 as pdfium
 import pikepdf
 from PIL import Image
 import pytest
@@ -520,3 +521,18 @@ def test_rf12_packaged_font_lookup(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(sys, "_MEIPASS", str(fake_bundle), raising=False)
     dirs = reports_mod._font_candidate_dirs()
     assert dirs[0] == ref_dir
+
+
+@pytest.mark.parametrize("digits", [16, 66, 407, 3000])
+def test_reports_keep_every_digit_of_a_difference(tmp_path: Path, digits):
+    exact = "-" + "9" * digits
+    fin = [{"kind": "changed", "label": "Cash", "beforeValue": {"rawText": "10.00"}, "afterValue": {"rawText": "x"},
+            "deltaCents": None, "deltaCentsExact": exact}]
+    out = export_revision_reports({"beforeSha256": "a" * 64, "afterSha256": "b" * 64, "beforePageCount": 1,
+                                   "afterPageCount": 1, "mappings": [], "groups": [], "added": [], "removed": [],
+                                   "unresolved": []}, output_dir=tmp_path, stem="long", financial_findings=fin)
+    with pdfium.PdfDocument(out["pdf"]["path"]) as pdf:
+        text = "".join(page.get_textpage().get_text_range() for page in pdf)
+    assert exact in "".join(text.split())
+    book = openpyxl.load_workbook(out["xlsx"]["path"], read_only=True)
+    assert list(book["FinancialFindings"].values)[1][4] == exact

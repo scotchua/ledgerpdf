@@ -39,6 +39,7 @@ import pikepdf
 from pikepdf import Array, Dictionary, Name, OutlineItem
 
 from . import appearance, documents, graphic_stamps, images, native_links, outline_dest, session_store, sheets, shapes, status
+from .edit_copy_io import _publish_exclusively
 from .bookmark_index import append_bookmark_index, plan_index
 from .form_carry import FormSource, carry_form_settings
 from .page_labels import write_page_labels
@@ -649,6 +650,19 @@ def _build_outline_items(
     return items
 
 
+def _publish_new(temporary: Path, output: Path) -> None:
+    """Give a finished file its name only if nothing has that name yet."""
+    try:
+        try:
+            _publish_exclusively(str(temporary), output)
+        except ValueError:
+            # This volume cannot do that in one step. Take the name, then fill it.
+            os.close(os.open(output, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+            os.replace(temporary, output)
+    except FileExistsError:
+        raise ValueError("export destination appeared while the export was being prepared") from None
+
+
 def export_binder(spec: dict) -> dict:
     """Materialize a binder spec to a single PDF. Returns a result summary.
 
@@ -1065,12 +1079,18 @@ def export_binder(spec: dict) -> dict:
             if actual["sha256"] != expected.get("sha256"):
                 raise ValueError(f"source changed during export: {spec['sources'][key]}")
 
+        # Windows requires a writable handle to fsync: _commit() on a
+        # read-only fd raises EBADF, where POSIX is happy to flush one.
+        with temp_output.open("rb+") as handle:
+            os.fsync(handle.fileno())
+        output_sha256 = fingerprint_file(str(temp_output))["sha256"]
         # MCP exports carry the destination state observed under their
         # cross-process lease. Recheck it at the last possible moment: another
         # program does not honor our lock and could save or create this path
         # while the new PDF is being materialized. The assertion turns that
         # race into a refusal rather than replacing a person's newer bytes.
         output_guard = spec.get("output_guard")
+        new_name = False
         if output_guard:
             expected_output_sha256 = output_guard.get("sha256")
             if expected_output_sha256 is not None:
@@ -1084,19 +1104,13 @@ def export_binder(spec: dict) -> dict:
                         "export destination changed while the replacement was being prepared"
                     )
             elif output_guard.get("must_not_exist"):
-                if output.exists():
-                    raise ValueError(
-                        "export destination appeared while the export was being prepared"
-                    )
+                new_name = True
             else:
                 raise ValueError("invalid export output guard")
-
-        # Windows requires a writable handle to fsync: _commit() on a
-        # read-only fd raises EBADF, where POSIX is happy to flush one.
-        with temp_output.open("rb+") as handle:
-            os.fsync(handle.fileno())
-        output_sha256 = fingerprint_file(str(temp_output))["sha256"]
-        os.replace(temp_output, output)
+        if new_name:
+            _publish_new(temp_output, output)
+        else:
+            os.replace(temp_output, output)
         try:
             directory_fd = os.open(output.parent, os.O_RDONLY)
             try:

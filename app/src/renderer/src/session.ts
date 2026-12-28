@@ -1348,7 +1348,7 @@ function sameRecoveryStructure(candidate: Session, baseline: Session): boolean {
  * target is an override on that place. A bookmark that was deleted, or moved to
  * another level, cannot be said that way and is reported instead.
  */
-function carryBookmarkEdits(kept: Session, embedded: Session, rebound: Session):
+function carryBookmarkEdits(kept: Session, embedded: Session, rebound: Session, pages: BinderPage[]):
 { outline: Pick<Session, 'titles' | 'bookmarkPages' | 'bookmarks'>; incomplete: boolean } {
   type Place = { title: string; page: string; at: string }
   const places = (nodes: BookmarkNode[], prefix = ''): Array<[string, Place]> => nodes.flatMap((node, index) => [
@@ -1385,21 +1385,28 @@ function carryBookmarkEdits(kept: Session, embedded: Session, rebound: Session):
     if (now.title !== was.title) titles[place] = now.title
     if (now.page !== was.page) bookmarkPages[place] = now.page
   }
-  return {
-    outline: {
-      ...(Object.keys(titles).length ? { titles } : {}),
-      ...(Object.keys(bookmarkPages).length ? { bookmarkPages } : {}),
-      ...(fresh.length ? { bookmarks: fresh } : {})
-    },
-    incomplete
+  const outline = {
+    ...(Object.keys(titles).length ? { titles } : {}),
+    ...(Object.keys(bookmarkPages).length ? { bookmarkPages } : {}),
+    ...(fresh.length ? { bookmarks: fresh } : {})
   }
+  // Sections gather the bookmarks that follow them, so a new target can also
+  // move other bookmarks in or out. The written outline keeps its levels.
+  const place = new Map(before.map(([key, was]) => [key, `o:${BINDER_SOURCE_ID}:${was.at}`]))
+  const parents = (nodes: BookmarkNode[], parent = ''): Array<[string, string]> => nodes.flatMap((node) =>
+    [[node.key, parent] as [string, string], ...parents(node.children, node.key)])
+  const carried = new Map(parents(buildBookmarks({ ...rebound, ...outline, pages })))
+  for (const [key, parent] of parents(buildBookmarks(kept))) {
+    const now = carried.get(place.get(key) ?? key)
+    if (now !== undefined && now !== (place.get(parent) ?? parent)) incomplete = true
+  }
+  return { outline, incomplete }
 }
 
 /** Whether two records of a source name the same file contents. */
 function sameSourceFile(a: SourceDoc, b: SourceDoc): boolean {
-  return a.fingerprint || b.fingerprint
-    ? a.fingerprint?.sha256 === b.fingerprint?.sha256
-    : a.name === b.name && a.nPages === b.nPages
+  // A name and a page count prove nothing: every client has a Cash.pdf.
+  return !!a.fingerprint && a.fingerprint.sha256 === b.fingerprint?.sha256
 }
 
 /**
@@ -1478,7 +1485,7 @@ function rebaseRecovery(candidate: Session, embedded: Session, rebound: Session,
   }
   if (!reopened) {
     // The saved binder's own outline already holds every bookmark up to that save.
-    const carried = carryBookmarkEdits(kept, embedded, rebound)
+    const carried = carryBookmarkEdits(kept, embedded, rebound, pages)
     if (carried.incomplete) missing.push('changes to existing bookmarks')
     outline = carried.outline
   }
