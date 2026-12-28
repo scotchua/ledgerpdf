@@ -982,7 +982,11 @@ def _run_tesseract_multipass(
         for cand_name, cand_img in selected_cands:
             c_words = _run_tesseract_tsv(exe, cand_img, lang=opts.languages, psm=opts.psm, timeout_s=20)
             c_score = _score_ocr_pass(c_words)
-            if c_score > best_score + 1.5:
+            # An amount split at a lost comma scores as two valid amounts, so the score alone would
+            # let one pass replace a whole amount that was already read with its two halves.
+            if c_score > best_score + 1.5 and not ocr_careful.divides_an_amount(
+                [(w["text"], w["box"]) for w in c_words], [(w["text"], w["box"]) for w in best_words]
+            ):
                 best_score = c_score
                 best_words = c_words
                 best_img = cand_img

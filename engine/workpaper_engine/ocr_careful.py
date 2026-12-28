@@ -40,6 +40,9 @@ _FIGURE = re.compile(r"\d")
 _AMOUNT = re.compile(r"^[-(]?\$?-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{2})?[-)]?$")
 # The same, punctuated the way money is printed, which "4349500" is not.
 _PRINTED_MONEY = re.compile(r"^[-(]?\$?-?\d{1,3}(?:(?:,\d{3})+(?:\.\d{2})?|\.\d{2})[-)]?$")
+# The two halves of an amount whose comma was lost: "$43" then "495.00".
+_BEFORE_LOST_COMMA = re.compile(r"[-(]?\$?\d{1,3}$")
+_AFTER_LOST_COMMA = re.compile(r"\d{3}\.\d{2}")
 # Symbols that do belong next to a printed figure. Any other character outside
 # ASCII means the reading is damaged ("570,06" followed by accented letters).
 _KNOWN_SYMBOLS = frozenset("€£¥¢§°–—−‘’“”•®™©")
@@ -164,7 +167,7 @@ def _rejoined(words: list[dict]) -> list[dict]:
                 if not before["box"][1] < middle < before["box"][3]:
                     continue
                 comma_kept = re.search(r"\d,$", before["t"]) and -tall / 2 < gap < tall
-                comma_lost = (re.match(r"[-(]?\$?\d{1,3}$", before["t"]) and re.match(r"\d{3}\.\d{2}", word["t"])
+                comma_lost = (_BEFORE_LOST_COMMA.match(before["t"]) and _AFTER_LOST_COMMA.match(word["t"])
                               and -tall / 2 < gap < tall)
                 if comma_kept or comma_lost:
                     if comma_lost:
@@ -196,6 +199,22 @@ def _only_lost_marks(text: str, best: str) -> bool:
         return False
     rest = iter(best)
     return all(ch in rest for ch in text)
+
+
+def divides_an_amount(words: list[tuple[str, list[float]]], known: list[tuple[str, list[float]]]) -> bool:
+    """True when words show, as two pieces without a comma, an amount that known shows whole.
+
+    Both are (text, box) pairs. Two neighboring cells are never one amount in known, so they do not count.
+    """
+    for text, box in known:
+        if "," not in text or not _PRINTED_MONEY.match(text):
+            continue
+        inside = sorted((w for w in words if _covered(w[1], box) > 0.5), key=lambda w: w[1][0])
+        for (left, left_box), (right, right_box) in zip(inside, inside[1:]):
+            same_row = left_box[1] < (right_box[1] + right_box[3]) / 2 < left_box[3]
+            if same_row and _BEFORE_LOST_COMMA.match(left) and _AFTER_LOST_COMMA.match(right):
+                return True
+    return False
 
 
 def _malformed(text: str) -> bool:
