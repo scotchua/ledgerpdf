@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { plainError } from '../../../shared/plain-errors'
 import { checkedRegisterPreview, type ExceptionRegister, type RegisterPreview } from '../../../shared/exception-register'
 
 function literal(value: string): string {
@@ -70,7 +71,7 @@ export function ExceptionRegisterWorkspace({ plan, isCurrent, onClose, onSaved }
       setPreview(checked)
       setMessage(`${checked.exceptionCount} open exception${checked.exceptionCount === 1 ? '' : 's'} and ${checked.followUpCount} recorded follow-up${checked.followUpCount === 1 ? '' : 's'} verified for this internal workbook.`)
     } catch (error) {
-      if (operation.current === generation) setMessage(error instanceof Error ? error.message : 'Could not preview the internal register.')
+      if (operation.current === generation) setMessage(plainError(error, 'Could not preview the internal register.'))
     } finally {
       if (operation.current === generation) setBusy(false)
     }
@@ -104,7 +105,7 @@ export function ExceptionRegisterWorkspace({ plan, isCurrent, onClose, onSaved }
       // remains the exact snapshot explicitly previewed by the preparer.
       onSaved(result.output, result.warning)
     } catch (error) {
-      if (operation.current === generation) setMessage(error instanceof Error ? error.message : 'The internal workbook was not saved.')
+      if (operation.current === generation) setMessage(plainError(error, 'The internal workbook was not saved.'))
     } finally {
       publishing.current = false
       if (grantId) {

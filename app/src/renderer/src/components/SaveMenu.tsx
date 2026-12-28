@@ -1,4 +1,6 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+
+const EDGE = 8
 
 /** Save updates the current binder. Keep editable copies and permanent
  * send-out copies separate so their consequences are visible before picking a file. */
@@ -20,6 +22,25 @@ export function SaveMenu({
   const [open, setOpen] = useState(false)
   const wrap = useRef<HTMLSpanElement>(null)
   const caret = useRef<HTMLButtonElement>(null)
+  const panel = useRef<HTMLDivElement>(null)
+
+  // The menu hangs from its right edge. When the toolbar has wrapped, this
+  // button sits near the LEFT of the window and the panel ran off that side,
+  // so move it back by whatever is outside the window.
+  useLayoutEffect(() => {
+    if (!open) return
+    const place = (): void => {
+      const box = panel.current
+      if (!box) return
+      box.style.transform = ''
+      const { left, right } = box.getBoundingClientRect()
+      const shift = left < EDGE ? EDGE - left : Math.min(0, document.documentElement.clientWidth - EDGE - right)
+      if (shift) box.style.transform = `translateX(${Math.round(shift)}px)`
+    }
+    place()
+    window.addEventListener('resize', place)
+    return () => window.removeEventListener('resize', place)
+  }, [open])
 
   useEffect(() => {
     if (!open) return
@@ -67,7 +88,7 @@ export function SaveMenu({
       </button>
 
       {open && (
-        <div className="sm-menu" onKeyDown={(event) => {
+        <div className="sm-menu" ref={panel} onKeyDown={(event) => {
           if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
           event.preventDefault()
           event.stopPropagation()

@@ -75,7 +75,9 @@ import type { EditCopyOriginalRequest } from '../edit-copy';
 
 export interface DocumentIntelligenceClient {
   invokeTool: (tool: string, args: Record<string, unknown>, signal?: AbortSignal) => Promise<Record<string, unknown>>;
-  renderPagePngDataUrl: (path: string, pageIndex: number, expectedSha256?: string) => Promise<string>;
+  /** The page as a PNG data URL ('' when it cannot be shown), with the file's page count when it is known. */
+  renderPagePngDataUrl: (path: string, pageIndex: number, expectedSha256?: string) =>
+    Promise<string | { png: string; pageCount?: number }>;
   chooseFile?: () => Promise<{ path: string; name: string } | null>;
   openOriginal?: (request: EditCopyOriginalRequest) => Promise<{ path: string; name: string; pageIndex: number }>;
   chooseSave?: (opts: { suggestedName?: string; format?: string; sourcePath?: string }) => Promise<{ path: string; name: string; exists: boolean } | null>;

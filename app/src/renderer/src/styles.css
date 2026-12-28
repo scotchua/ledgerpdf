@@ -547,6 +547,9 @@ button.link {
 .pageview > .sheet-scroll { grid-area: 2 / 1; }
 .sheet-scroll {
   overflow: auto;
+  /* The space for the vertical scroll bar is always kept, so fitting a page to
+     the width cannot make the bar come and go and change the width again. */
+  scrollbar-gutter: stable;
   padding: var(--lg);
 }
 
@@ -3166,7 +3169,7 @@ button.review-close {
 
 .review-overview {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(5, 1fr);
   gap: 1px;
   background: var(--border);
   border-bottom: 1px solid var(--border);
@@ -3998,7 +4001,9 @@ button.preflight-anyway.armed:hover:not(:disabled) {
 .initials-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 60;
+  /* Above the Find panel (70), the narrow-window Tools drawer (75), the review
+     drawer (80) and the Pages and Outline sheets (82): this is a question. */
+  z-index: 86;
   background: rgb(0 0 0 / 0.18);
   display: flex;
   align-items: flex-start;
@@ -4270,6 +4275,8 @@ button.preflight-anyway.armed:hover:not(:disabled) {
 .live-settings {
   font-size: 11.5px;
   padding: 2px 7px;
+  flex: none;
+  white-space: nowrap;
 }
 
 .ap-choice {
@@ -5003,6 +5010,7 @@ button.preflight-anyway.armed:hover:not(:disabled) {
 /* Text highlight copy: every printed word of the page is a button laid over the rendered page. */
 .comments-add-highlight { min-height: 28px; }
 .comments-panel .panel-head { flex-wrap: wrap; gap: 4px; }
+.comments-panel .panel-head button { white-space: nowrap; }
 .text-highlight-stage { cursor: default; }
 /* Selectors are deliberately more specific than the global button hover and disabled rules, which
    would otherwise paint an opaque fill over, or fade, the printed word underneath. */
@@ -5228,6 +5236,7 @@ button.preflight-anyway.armed:hover:not(:disabled) {
 .compare-command span { color: var(--muted); }
 .compare-primary { color: #fff; background: var(--primary); }
 .compare-error, .compare-limits { color: var(--warning); }
+.compare-notice { color: var(--text); }
 .compare-result { display: grid; gap: 12px; }
 .compare-findings { flex-wrap: wrap; gap: 5px 15px; font-weight: 600; }
 .compare-images, .compare-lines { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
@@ -5810,7 +5819,9 @@ button.preflight-anyway.armed:hover:not(:disabled) {
 .ne-overlay {
   position: fixed;
   inset: 0;
-  z-index: 60;
+  /* A full-window workspace: above the Find panel (70) and the narrow-window
+     drawers (75 to 82), below the dialogs that start at 90. */
+  z-index: 85;
   background: rgba(15, 23, 42, 0.58);
   display: flex;
   padding: 14px;

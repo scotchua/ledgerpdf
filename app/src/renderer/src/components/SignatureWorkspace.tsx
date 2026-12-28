@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { plainError } from '../../../shared/plain-errors'
 import type { SignatureValidationResult } from '../../../shared/pdf-signatures'
 import { dialogKeyHandler } from '../dialog-focus'
 
@@ -65,7 +66,7 @@ export function SignatureWorkspace({
       })
       .catch((err) => {
         if (!active) return
-        setError((err as Error).message)
+        setError(plainError(err, 'The signatures in this PDF could not be checked.'))
       })
       .finally(() => {
         if (active) setBusy(false)
@@ -82,7 +83,7 @@ export function SignatureWorkspace({
       setCertName(picked.name)
       setCertPassword('')
     } catch (err) {
-      setError((err as Error).message)
+      setError(plainError(err, 'That certificate file could not be used.'))
     }
   }, [])
 
@@ -117,7 +118,7 @@ export function SignatureWorkspace({
         `Saved signed copy (${saved.result.fieldName}). Integrity verified; certificate trust depends on the recipient reader's trust list.`
       )
     } catch (err) {
-      setError((err as Error).message)
+      setError(plainError(err, 'The signed copy could not be saved. The original PDF is unchanged.'))
     } finally {
       setCertPassword('')
       setBusy(false)
@@ -132,7 +133,7 @@ export function SignatureWorkspace({
       const res = await window.wpt.sigValidate({ path: savedPath })
       setResult(res)
     } catch (err) {
-      setError((err as Error).message)
+      setError(plainError(err, 'The signatures in the saved copy could not be checked.'))
     } finally {
       setBusy(false)
     }

@@ -1415,14 +1415,14 @@ export default function App(): React.JSX.Element {
       renderPagePngDataUrl: async (filePath, pageIndex, expectedSha256) => {
         const res = (await window.wpt.docIntelRenderPage(filePath, pageIndex, expectedSha256)) as {
           ok?: boolean
-          result?: { pngDataUrl?: string; fileSha256?: string; pageIndex?: number }
+          result?: { pngDataUrl?: string; fileSha256?: string; pageIndex?: number; pageCount?: number }
           pngDataUrl?: string
         }
         if (expectedSha256 !== undefined) {
           if (!res?.ok || res.result?.fileSha256 !== expectedSha256 || res.result.pageIndex !== pageIndex) return ''
-          return res.result.pngDataUrl ?? ''
+          return { png: res.result.pngDataUrl ?? '', pageCount: res.result.pageCount }
         }
-        return res?.result?.pngDataUrl ?? res?.pngDataUrl ?? ''
+        return { png: res?.result?.pngDataUrl ?? res?.pngDataUrl ?? '', pageCount: res?.result?.pageCount }
       },
       chooseFile: () => window.wpt.docIntelChooseFile(),
       openOriginal: (request) => window.wpt.docIntelOpenOriginal(request),

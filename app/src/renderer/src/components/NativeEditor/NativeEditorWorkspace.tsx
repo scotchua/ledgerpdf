@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { plainError } from '../../../../shared/plain-errors'
 import {
   NativeEditorUndoStack,
   nativeEditorFontQuestionText,
@@ -340,7 +341,7 @@ export function NativeEditorWorkspace({ binderPage = null, onClose, onUnsavedCha
     try {
       await task()
     } catch (err) {
-      if (mountedRef.current) setError(err instanceof Error ? err.message : String(err))
+      if (mountedRef.current) setError(plainError(err, 'LedgerPDF could not finish that step. Try again.'))
     } finally {
       inspectInFlightRef.current = false
       if (mountedRef.current) setInspectBusy(false)
@@ -446,7 +447,7 @@ export function NativeEditorWorkspace({ binderPage = null, onClose, onUnsavedCha
       setPendingImageAlt('')
       setTool('image')
     } catch (err) {
-      if (mountedRef.current && sourceRef.current === source) setError(err instanceof Error ? err.message : String(err))
+      if (mountedRef.current && sourceRef.current === source) setError(plainError(err, 'LedgerPDF could not finish that step. Try again.'))
     }
   }
 

@@ -1,8 +1,11 @@
+import { plainError } from '../../shared/plain-errors'
+
 /**
  * Status-bar text for a refused or failed write. The engine starts a changed
  * source refusal with `ValueError: ` and one of two reasons; a source that can
  * no longer be found arrives as a Python FileNotFoundError that names the old
- * absolute path. Anything else is passed through untouched.
+ * absolute path. Anything else is said plainly, never as a Python class name,
+ * an error number or a path.
  */
 const CHANGED_SOURCE = /^ValueError: source changed (?:since import|during export):/
 
@@ -66,5 +69,23 @@ export function writeFailureStatus(flatten: boolean, error: unknown, context: Wr
     const source = context.sources?.find((entry) => entry.path === missing)
     if (source) return `${label} failed. ${source.canLocate ? MISSING_SOURCE_LOCATE : MISSING_SOURCE_RESTORE}`
   }
-  return `${label} failed — ${error}`
+  return `${label} failed. ${plainWriteReason(text)}`
+}
+
+/**
+ * The write problems a person can fix, in their own words. Windows reports a
+ * file that Acrobat or Excel holds open as WinError 32 or 5 (Python's
+ * PermissionError), which is the likeliest reason a save fails there.
+ */
+function plainWriteReason(text: string): string {
+  if (/\[(?:Errno 28|WinError (?:112|39))\]/.test(text)) return 'The disk is full. Free some space, then try again.'
+  if (/\[(?:Errno 30|WinError 19)\]/.test(text)) return 'That location is read-only. Choose another folder.'
+  if (/PermissionError|\[(?:Errno (?:1|13)|WinError (?:5|32|33))\]/.test(text)) {
+    return 'The file may be open in another program, or you may not have permission to save there. Close it, or choose another name or folder.'
+  }
+  if (/FileNotFoundError|NotADirectoryError|\[(?:Errno (?:2|20)|WinError (?:2|3|53|67))\]/.test(text)) {
+    return 'A file or folder it needs is no longer there. Check that the folder still exists, then try again.'
+  }
+  const said = plainError(text, 'LedgerPDF could not write the file. Try again, or choose another folder.')
+  return said[0].toUpperCase() + said.slice(1)
 }

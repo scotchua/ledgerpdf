@@ -20,7 +20,8 @@ export function plainError(input: unknown, fallback: string): string {
   if (LOCKED.test(raw)) return `${LOCKED_FILE} Save an unlocked copy, then use that.`
   let text = raw
   for (let i = 0; i < 4; i++) text = text.replace(CLASS_PREFIX, '').replace(CODE_PREFIX, '').trim()
-  return text && !TECHNICAL.test(text) ? text : fallback
+  // One word on its own ('/Root', 'name') is a leftover from the code, not an explanation.
+  return /\s/.test(text) && !TECHNICAL.test(text) ? text : fallback
 }
 
 /** Why a file was not added to the binder. */

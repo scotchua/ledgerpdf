@@ -169,7 +169,7 @@ const ipc = (text: string): Error => new Error(`Error invoking remote method 'pd
 assert.equal(plainError(ipc('CompressRefusal: COMPRESS_NOTHING_TO_DO: This PDF has no large images.'), FALLBACK),
   'This PDF has no large images.')
 assert.equal(plainError(ipc('Choose a saved PDF up to 128 MiB.'), FALLBACK), 'Choose a saved PDF up to 128 MiB.')
-for (const raw of ['ValueError: /Users/someone/Clients/file.pdf: bad xref', 'KeyError: "/Root"', '{"ok": false}', '',
+for (const raw of ['ValueError: /Users/someone/Clients/file.pdf: bad xref', "KeyError: '/Root'", 'KeyError: "/Root"', '{"ok": false}', '',
   'Traceback (most recent call last):', 'RuntimeError: C:\\Users\\someone\\file.pdf failed', 'SOME_CODE'])
   assert.ok(!/Error|Traceback|Users|SOME_CODE|[{}]/.test(plainError(ipc(raw), FALLBACK)), raw)
 for (const raw of ['Could not open file:///Users/x/a.pdf', 'path=/Users/x/a.pdf', 'Missing ~/Clients/x/a.pdf',

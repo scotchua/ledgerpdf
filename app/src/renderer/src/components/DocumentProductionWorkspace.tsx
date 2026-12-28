@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { plainError } from '../../../shared/plain-errors'
 import {
   DEFAULT_PRODUCTION_PREFS,
   PRODUCTION_TABS,
@@ -407,7 +408,7 @@ export function DocumentProductionWorkspace({ binderPage = null, onClose }: Docu
         setStatusMsg({ kind: 'info', text: `Output set to ${res.name}` })
       }
     } catch (e) {
-      setStatusMsg({ kind: 'error', text: String(e) })
+      setStatusMsg({ kind: 'error', text: plainError(e, 'LedgerPDF could not finish that step. Try again.') })
     }
   }, [source])
 
@@ -419,7 +420,7 @@ export function DocumentProductionWorkspace({ binderPage = null, onClose }: Docu
         setStatusMsg({ kind: 'info', text: `Output folder set to ${res.name}` })
       }
     } catch (e) {
-      setStatusMsg({ kind: 'error', text: String(e) })
+      setStatusMsg({ kind: 'error', text: plainError(e, 'LedgerPDF could not finish that step. Try again.') })
     }
   }, [])
 

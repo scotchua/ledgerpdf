@@ -1247,7 +1247,18 @@ def redact_sensitive_text(command: dict[str, Any], mode: str = "apply") -> dict[
             verify["partialLocations"] = partial_verify
             verify["verified"] = bool(verify["verified"] and partial_verify["verified"])
     if not verify["verified"]:
-        raise TextRedactionRefusal("VERIFY_FAILED", f"Post-redaction verification failed: {verify}")
+        # A term of one to three characters turns up by chance in a PDF's own
+        # structure, so its removal can never be shown. Say so: the person can
+        # act on that, and the extractor results mean nothing to them.
+        if any(len(t) <= 3 for t in verify_targets):
+            raise TextRedactionRefusal(
+                "VERIFY_FAILED",
+                "A term this short cannot be proved removed, so no copy was saved. Use a longer term, or Redact a copy to black out an area.",
+            )
+        raise TextRedactionRefusal(
+            "VERIFY_FAILED",
+            "The text could still be found in the redacted copy, so no copy was saved. Use Redact a copy to black out the area instead.",
+        )
 
     def _recheck() -> None:
         _, cur = read_pdf_snapshot(path, operation="Vector text redaction recheck")

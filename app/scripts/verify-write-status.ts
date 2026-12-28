@@ -17,7 +17,8 @@ for (const [flatten, error, label] of cases) {
 // Only the real prefix at the start of the error counts.
 for (const error of ['source changed since import: <x>', 'Error: ValueError: source changed since import: <x>',
   'ValueError: other problem: source changed during export:']) {
-  assert.equal(writeFailureStatus(false, error), `Save failed — ${error}`)
+  assert.ok(!isChangedSourceStatus(writeFailureStatus(false, error)))
+  assert.ok(!/ValueError/.test(writeFailureStatus(false, error)), error)
 }
 
 // A mark too large for its page is explained without the Python class name.
@@ -26,9 +27,9 @@ assert.equal(writeFailureStatus(true, 'ValueError: The calculator tape on page 3
 assert.equal(writeFailureStatus(true, 'ValueError: The text note on page 12 has more words than the page can hold.'),
   'Copy failed. The text note on page 12 has more words than the page can hold.')
 
-// Generic errors pass through unchanged.
-assert.equal(writeFailureStatus(false, 'disk is full'), 'Save failed — disk is full')
-assert.equal(writeFailureStatus(true, 'disk is full'), 'Copy failed — disk is full')
+// A plain sentence is kept. A class name, an error number or a path never reaches the person.
+assert.equal(writeFailureStatus(false, 'disk is full'), 'Save failed. Disk is full')
+assert.equal(writeFailureStatus(true, 'disk is full'), 'Copy failed. Disk is full')
 // Only the known refusal gets the full-width recovery row.
 assert.ok(isChangedSourceStatus(writeFailureStatus(false, 'ValueError: source changed since import: <x>')))
 assert.ok(isChangedSourceStatus(writeFailureStatus(true, 'ValueError: source changed during export: <x>')))
@@ -66,19 +67,31 @@ assert.equal(writeFailureStatus(false, `FileNotFoundError: [Errno 2] No such fil
 // Destination and unrelated problems keep their own meaning. A missing file is
 // not assumed to be an input.
 const destinationFolder = notFound('/synthetic/out/gone-folder/Binder.pdf.tmp')
-assert.equal(writeFailureStatus(false, destinationFolder, context), `Save failed — ${destinationFolder}`)
-assert.equal(writeFailureStatus(true, destinationFolder, context), `Copy failed — ${destinationFolder}`)
+const GONE = 'A file or folder it needs is no longer there. Check that the folder still exists, then try again.'
+assert.equal(writeFailureStatus(false, destinationFolder, context), `Save failed. ${GONE}`)
+assert.equal(writeFailureStatus(true, destinationFolder, context), `Copy failed. ${GONE}`)
 assert.equal(writeFailureStatus(false, notFound(DEST), { ...context, sources: [{ path: DEST, canLocate: true }] }),
-  `Save failed — ${notFound(DEST)}`)
+  `Save failed. ${GONE}`)
 const replaceFailure = `FileNotFoundError: [Errno 2] No such file or directory: '${OLD}' -> '${DEST}'`
-assert.equal(writeFailureStatus(false, replaceFailure, context), `Save failed — ${replaceFailure}`)
+assert.equal(writeFailureStatus(false, replaceFailure, context), `Save failed. ${GONE}`)
 assert.equal(writeFailureStatus(false, notFound('/synthetic/elsewhere/Unknown.pdf'), context),
-  `Save failed — ${notFound('/synthetic/elsewhere/Unknown.pdf')}`)
-assert.equal(writeFailureStatus(false, notFound(OLD)), `Save failed — ${notFound(OLD)}`)
-for (const error of ['PermissionError: [Errno 13] Permission denied: \'/synthetic/out/Binder.pdf\'',
-  'OSError: [Errno 28] No space left on device', 'NotADirectoryError: [Errno 20] Not a directory: \'/synthetic/old-folder/Source A.pdf\'',
-  `Error: ${notFound(OLD)}`]) {
-  assert.equal(writeFailureStatus(false, error, context), `Save failed — ${error}`)
+  `Save failed. ${GONE}`)
+assert.equal(writeFailureStatus(false, notFound(OLD)), `Save failed. ${GONE}`)
+const LOCKED = 'The file may be open in another program, or you may not have permission to save there. Close it, or choose another name or folder.'
+const FULL = 'The disk is full. Free some space, then try again.'
+for (const [error, said] of [
+  ["PermissionError: [Errno 13] Permission denied: '/synthetic/out/Binder.pdf'", LOCKED],
+  // What Windows says when Acrobat has the file open.
+  ["PermissionError: [WinError 32] The process cannot access the file because it is being used by another process: 'C:\\\\Out\\\\Binder.pdf'", LOCKED],
+  ["PermissionError: [WinError 5] Access is denied: 'C:\\\\Out\\\\a.tmp' -> 'C:\\\\Out\\\\Binder.pdf'", LOCKED],
+  ['OSError: [Errno 28] No space left on device', FULL],
+  ['OSError: [WinError 112] There is not enough space on the disk', FULL],
+  ["NotADirectoryError: [Errno 20] Not a directory: '/synthetic/old-folder/Source A.pdf'", GONE],
+  [`Error: ${notFound(OLD)}`, GONE],
+  ['AccessibleExportRefusal: PDFUA_UNEMBEDDED_FONT: Cannot tag this copy: a font is not embedded.', 'Cannot tag this copy: a font is not embedded.'],
+  ["KeyError: '/Root'", 'LedgerPDF could not write the file. Try again, or choose another folder.']
+]) {
+  assert.equal(writeFailureStatus(false, error, context), `Save failed. ${said}`)
   assert.ok(!isMissingSourceStatus(writeFailureStatus(false, error, context)))
 }
 // A changed source keeps its own instruction, even with a context.

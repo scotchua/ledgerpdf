@@ -472,13 +472,19 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
     [filePath, pageIndex, timesOpened, client, ocrDigest, blocked],
   );
   const [preview, setPreview] = useState<{ request: typeof previewRequest; png: string } | null>(null);
+  /** How many pages the open file has, once one of them has been drawn. */
+  const [sourcePages, setSourcePages] = useState<{ filePath: string; timesOpened: number; count: number } | null>(null);
+  const pageTotal = sourcePages?.filePath === filePath && sourcePages.timesOpened === timesOpened ? sourcePages.count : null;
   const pagePng = blocked ? '' : preview?.request === previewRequest ? preview.png : undefined;
   useLayoutEffect(() => {
     const { filePath, pageIndex, client, ocrDigest, blocked } = previewRequest;
     if (!filePath || blocked) return;
     let current = true;
-    void client.renderPagePngDataUrl(filePath, pageIndex, ocrDigest).then((png) => {
-      if (current) setPreview({ request: previewRequest, png });
+    void client.renderPagePngDataUrl(filePath, pageIndex, ocrDigest).then((page) => {
+      if (!current) return;
+      const { png, pageCount } = typeof page === 'string' ? { png: page, pageCount: undefined } : page;
+      setPreview({ request: previewRequest, png });
+      if (pageCount) setSourcePages({ filePath, timesOpened: previewRequest.timesOpened, count: pageCount });
     }).catch(() => {
       if (current) setPreview({ request: previewRequest, png: '' });
     });
@@ -1698,10 +1704,10 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
 
         <aside style={panelStyle} aria-label="Source Document Preview">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-            <strong style={{ fontSize: 13 }}>Source Page {pageIndex + 1}</strong>
+            <strong style={{ fontSize: 13 }}>Source Page {pageIndex + 1}{pageTotal ? ` of ${pageTotal}` : ''}</strong>
             <div style={{ display: 'flex', gap: 4 }}>
-              <button type="button" onClick={() => setPageIndex((p) => Math.max(0, p - 1))}>Prev</button>
-              <button type="button" onClick={() => setPageIndex((p) => p + 1)}>Next</button>
+              <button type="button" disabled={!filePath || pageIndex <= 0} onClick={() => setPageIndex((p) => Math.max(0, p - 1))}>Prev</button>
+              <button type="button" disabled={!filePath || (pageTotal !== null && pageIndex + 1 >= pageTotal)} onClick={() => setPageIndex((p) => p + 1)}>Next</button>
               <button type="button" onClick={() => setZoom((z) => Math.max(0.5, Number((z - 0.15).toFixed(2))))}>-</button>
               <span style={{ fontSize: 12, padding: '2px 4px' }}>{Math.round(zoom * 100)}%</span>
               <button type="button" onClick={() => setZoom((z) => Math.min(2.5, Number((z + 0.15).toFixed(2))))}>+</button>
@@ -1727,12 +1733,14 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
                   />
                 )}
               </div>
-            ) : ocrDigest === undefined ? (
+            ) : !filePath ? (
               <div style={{ padding: 24, color: '#64748b', fontSize: 12 }}>Select a PDF to render local preview.</div>
             ) : (
               <div role="status" style={{ padding: 24, color: '#334155', fontSize: 12 }}>
                 {pagePng === undefined
                   ? `Loading page ${pageIndex + 1}…`
+                  : ocrDigest === undefined
+                  ? `Page ${pageIndex + 1} could not be shown.`
                   : `Could not verify page ${pageIndex + 1} against this OCR run. Check the page number or run OCR again.`}
               </div>
             )}
