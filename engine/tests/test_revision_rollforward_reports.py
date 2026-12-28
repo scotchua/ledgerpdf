@@ -536,3 +536,13 @@ def test_reports_keep_every_digit_of_a_difference(tmp_path: Path, digits):
     assert exact in "".join(text.split())
     book = openpyxl.load_workbook(out["xlsx"]["path"], read_only=True)
     assert list(book["FinancialFindings"].values)[1][4] == exact
+
+
+@pytest.mark.parametrize("value", ["=1+1", "=1+1+1+1+1+1+1+1+1", "+12345678901234567", "abc"])
+def test_a_difference_that_is_not_a_number_is_never_a_formula(tmp_path: Path, value):
+    fin = [{"kind": "changed", "label": "Cash", "deltaCentsExact": value}]
+    out = export_revision_reports({"beforeSha256": "a" * 64, "afterSha256": "b" * 64, "beforePageCount": 1,
+                                   "afterPageCount": 1, "mappings": [], "groups": [], "added": [], "removed": [],
+                                   "unresolved": []}, output_dir=tmp_path, stem="bad", financial_findings=fin)
+    cell = openpyxl.load_workbook(out["xlsx"]["path"])["FinancialFindings"].cell(2, 5)
+    assert cell.data_type == "s" and value in cell.value

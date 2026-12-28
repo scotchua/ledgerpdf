@@ -6,6 +6,7 @@ from hashlib import sha256
 from io import BytesIO
 import json
 import os
+import re
 from pathlib import Path
 import sys
 import tempfile
@@ -469,7 +470,9 @@ def _build_xlsx_bytes(payload: dict[str, Any]) -> bytes:
         if dc is None:
             dc = f.get("deltaCents")
         num_val = None
-        if dc is not None and len(str(dc).lstrip("-")) <= _MAX_SAFE_EXCEL_DIGITS:
+        if dc is not None and not re.fullmatch(r"-?[0-9]+", str(dc)):
+            dc = excel_safe_str(dc)  # not a number of cents, so never a formula
+        elif dc is not None and len(str(dc).lstrip("-")) <= _MAX_SAFE_EXCEL_DIGITS:
             dc = int(dc)
             num_val = dc / 100.0
         elif dc is not None:

@@ -80,6 +80,17 @@ def visible_box(page_obj) -> list[float]:
     return shown if shown[0] < shown[2] and shown[1] < shown[3] else media
 
 
+def drop_crop_off_the_paper(page_obj) -> None:
+    """Remove a CropBox that lies wholly outside the page's paper.
+
+    The app shows such a page whole. Other viewers show nothing at all.
+    """
+    media = _whole_box(page_obj, "/MediaBox") or [0.0, 0.0, 612.0, 792.0]
+    crop = _whole_box(page_obj, "/CropBox")
+    if crop and (crop[0] >= media[2] or crop[2] <= media[0] or crop[1] >= media[3] or crop[3] <= media[1]):
+        del page_obj["/CropBox"]
+
+
 def page_rotation(page_obj) -> int:
     """The page's own turn: 0, 90, 180 or 270. Viewers ignore any other angle."""
     try:

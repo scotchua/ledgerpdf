@@ -43,7 +43,8 @@ from .edit_copy_io import _publish_exclusively
 from .bookmark_index import append_bookmark_index, plan_index
 from .form_carry import FormSource, carry_form_settings
 from .page_labels import write_page_labels
-from .geometry import PageGeom, center_on_page, crop_page_object, is_page_crop, page_geom, visual_to_user
+from .geometry import (PageGeom, center_on_page, crop_page_object, drop_crop_off_the_paper, is_page_crop, page_geom,
+                       page_rotation, visual_to_user)
 from .probe import fingerprint_file, sanitize_text
 
 
@@ -793,14 +794,15 @@ def export_binder(spec: dict) -> dict:
             # comes before the turn. Everything placed below then sees the final
             # visible page.
             for page, entry in zip(out.pages, spec["pages"], strict=True):
+                if spec.get("accessible") is not True:  # that export refuses such a page and says why
+                    drop_crop_off_the_paper(page.obj)
                 if entry.get("crop") is not None:
                     if not is_page_crop(entry["crop"]):
                         raise ValueError("A page crop in this binder is not valid.")
                     crop_page_object(page.obj, entry["crop"])
                 delta = int(entry.get("rotate", 0)) % 360
                 if delta:
-                    current = int(page.obj.get(Name.Rotate, 0))
-                    page.obj.Rotate = (current + delta) % 360
+                    page.obj.Rotate = (page_rotation(page.obj) + delta) % 360
 
             # A page used more than once arrives with the same annotation
             # objects on every copy. Separate them before anything below

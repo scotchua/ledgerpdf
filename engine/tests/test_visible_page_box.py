@@ -5,6 +5,7 @@ import pypdfium2 as pdfium
 import pytest
 from reportlab.pdfgen.canvas import Canvas
 
+from workpaper_engine.binder import export_binder
 from workpaper_engine.geometry import page_geom, visual_to_user
 from workpaper_engine.probe import probe_pdf
 
@@ -57,3 +58,23 @@ def test_the_app_is_told_the_size_the_viewer_shows(tmp_path, boxes):
     size = (x1 - x0, y1 - y0) if page["rotate"] % 180 == 0 else (y1 - y0, x1 - x0)
     with pdfium.PdfDocument(path) as doc:
         assert size == pytest.approx(doc[0].get_size(), abs=0.01)
+
+
+@pytest.mark.parametrize("turn", [0, 90, 180, 270])
+@pytest.mark.parametrize("boxes", [*BOXES.values(), {"/CropBox": [700, 800, 900, 1000]}],
+                         ids=[*BOXES, "crop off the paper"])
+def test_a_saved_mark_stays_put_when_the_page_is_turned(tmp_path, boxes, turn):
+    path, out = _source(tmp_path, boxes), tmp_path / "out.pdf"
+    export_binder({"output": str(out), "sources": {"s": str(path)}, "flatten": True,
+                   "pages": [{"id": "p", "source": "s", "index": 0, "rotate": turn}],
+                   "annotations": [{"kind": "cross", "page": "p", "nx": 0.25, "ny": 0.4, "size": 16}]})
+    page = probe_pdf(str(path))["pages"][0]
+    x0, y0, x1, y1 = page["cropbox"] or page["mediabox"]
+    size = (x1 - x0, y1 - y0) if (page["rotate"] + turn) % 180 == 0 else (y1 - y0, x1 - x0)
+    with pdfium.PdfDocument(out) as doc:
+        assert doc[0].get_size() == pytest.approx(size, abs=0.01)
+        image = doc[0].render(scale=2).to_pil().convert("RGB")
+    ink = [(i % image.width, i // image.width) for i, (r, g, b) in enumerate(image.getdata()) if r > g + 60]
+    assert ink
+    assert sum(p[0] for p in ink) / len(ink) / image.width == pytest.approx(0.25, abs=0.015)
+    assert sum(p[1] for p in ink) / len(ink) / image.height == pytest.approx(0.4, abs=0.015)
