@@ -359,8 +359,11 @@ const openWorkingCopies = new Map<string, string>()
  * another program or a sync put there is never lost.
  */
 const knownBinderBytes = new Map<string, string>()
-/** The version on disk the person agreed to replace in Save As. Only the save that follows may use it. */
-const agreedReplacements = new Map<string, string>()
+/**
+ * The version on disk the person agreed to replace in the latest Save As
+ * window. Only the save that window was opened for may use it.
+ */
+let agreedReplacement: { output: string; sha256: string } | undefined
 const BINDER_CHANGED =
   'Another program changed this binder after you opened it, so LedgerPDF did not save over it. ' +
   'Use Save As with a new name to keep both versions.'
@@ -377,6 +380,8 @@ async function sha256OfFile(file: string): Promise<string | undefined> {
 /** binder path -> the cross-process lease held for as long as it is open. */
 const binderLocks = new Map<string, BinderLease>()
 const closingBinders = new Map<string, Promise<void>>()
+/** Working binders being written now. Closing one waits, so nobody opens the version about to be replaced. */
+const savesInProgress = new Map<string, Promise<unknown>>()
 
 // Only an editable Save to the exact leased path can reuse its lease.
 // A different name for that file would acquire an independent lock.
@@ -416,11 +421,9 @@ async function claimBinder(binder: string): Promise<{ lease: BinderLease; acquir
   return { lease, acquired: true }
 }
 
-async function releaseBinderLease(binder: string): Promise<void> {
-  const absolute = path.resolve(binder)
-  const lease = binderLocks.get(absolute)
-  if (!lease) return
-  binderLocks.delete(absolute)
+/** Give back this one lease. A later window may hold a newer lease on the same binder. */
+async function releaseBinderLease(lease: BinderLease): Promise<void> {
+  if (binderLocks.get(lease.binder) === lease) binderLocks.delete(lease.binder)
   await lease.release().catch(() => {})
 }
 
@@ -447,19 +450,22 @@ async function releaseBinder(binder: string, preserveAutosave = false): Promise<
   if (!openWorkingCopies.has(absolute) && !binderLocks.has(absolute)) return
   const working = openWorkingCopies.get(absolute)
   const copying = copiesInProgress.get(absolute)
+  const writing = savesInProgress.get(absolute)
+  const lease = binderLocks.get(absolute)
   const keepAutosave = preserveAutosave || unfinishedOpens.has(absolute)
   openWorkingCopies.delete(absolute)
   unfinishedOpens.delete(absolute)
   knownBinderBytes.delete(absolute)
-  agreedReplacements.delete(absolute)
+  if (agreedReplacement?.output === absolute) agreedReplacement = undefined
   const removeCopy = (file: string): Promise<void> => rm(file, { force: true }).catch(() => {})
   const cleanup = Promise.all([
+    writing?.catch(() => {}),
     copying ? copying.catch(() => {}).then(() => removeCopy(workingCopyPathFor(absolute)))
       : working ? removeCopy(working) : Promise.resolve(),
     orderRecovery(absolute, async () => {
       if (!keepAutosave) await rm(binderRecoveryPathFor(absolute), { force: true }).catch(() => {})
     })
-  ]).then(() => releaseBinderLease(absolute))
+  ]).then(() => lease && releaseBinderLease(lease))
   closingBinders.set(absolute, cleanup)
   try {
     await cleanup
@@ -895,7 +901,7 @@ async function openBinderAt(target: string, window: WebContents): Promise<unknow
     const releaseFailedOpen = async (): Promise<void> => {
       if (!claimed.acquired || binderLocks.get(target) !== claimed.lease) return
       unfinishedOpens.delete(target)
-      await releaseBinderLease(target)
+      await releaseBinderLease(claimed.lease)
     }
     // The window can close while the engine is still reading.
     const abandoned = (): boolean => closingBinders.has(target) || binderLocks.get(target) !== claimed.lease
@@ -981,25 +987,28 @@ async function openBinderAt(target: string, window: WebContents): Promise<unknow
     // nothing: another program may have written the binder since. Hand both to the renderer and let the user choose; never silently
     // prefer one over the other.
     const pendingAutosave = await orderRecovery(target, async () => {
+      // A corrupt recovery is still recovery evidence. Hand a deliberately
+      // invalid wrapper to the renderer so it stops and offers Preserve or
+      // explicit Discard instead of opening normally and deleting it later.
+      const unreadable = { error: 'recovery file cannot be read' }
+      const recoveryPath = binderRecoveryPathFor(target)
+      let text: string
       try {
-        const recoveryPath = binderRecoveryPathFor(target)
-        const text = await readFile(recoveryPath, 'utf8')
-        const saved: unknown = JSON.parse(text)
-        const madeFor = (saved as { binderSha256?: unknown } | null)?.binderSha256
-        if (typeof madeFor === 'string') return { ...(saved as object), binderMatches: madeFor === openedBytes }
-        // An older autosave names no version. If the binder was written after it,
-        // it was made from another one.
-        const [recoveryStat, binderStat] = await Promise.all([stat(recoveryPath), stat(target)])
-        return typeof saved === 'object' && saved !== null && recoveryStat.mtimeMs <= binderStat.mtimeMs
-          ? { ...saved, binderMatches: false } : saved
+        text = await readFile(recoveryPath, 'utf8')
       } catch (error) {
-        // No autosave sibling is the normal case.
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
-        // A corrupt recovery is still recovery evidence. Hand a deliberately
-        // invalid wrapper to the renderer so it stops and offers Preserve or
-        // explicit Discard instead of opening normally and deleting it later.
-        return { error: 'recovery file cannot be read' }
+        // No autosave sibling is the normal case, and only this read can say so.
+        return (error as NodeJS.ErrnoException).code === 'ENOENT' ? undefined : unreadable
       }
+      let saved: unknown
+      try { saved = JSON.parse(text) } catch { return unreadable }
+      if (typeof saved !== 'object' || saved === null) return unreadable
+      const madeFor = (saved as { binderSha256?: unknown }).binderSha256
+      if (typeof madeFor === 'string') return { ...saved, binderMatches: madeFor === openedBytes }
+      // An older autosave names no version. Unless its date shows the binder was
+      // not written since, it may have been made from another one.
+      const newer = await Promise.all([stat(recoveryPath), stat(target)])
+        .then(([recovery, binder]) => recovery.mtimeMs > binder.mtimeMs, () => false)
+      return newer ? saved : { ...saved, binderMatches: false }
     })
 
     return {
@@ -1479,12 +1488,13 @@ function registerIpc(): void {
     // refused at that name, so choosing it says nothing about the binder.
     if (editable && knownBinderBytes.has(abs)) {
       const current = await sha256OfFile(abs)
-      if (current) agreedReplacements.set(abs, current)
+      if (current) agreedReplacement = { output: abs, sha256: current }
     }
     return abs
   }
   ipcMain.handle('dialog:saveBinderAs', async (_e, suggested: unknown, editable: unknown) => {
     assertTrustedIpc(_e)
+    agreedReplacement = undefined
     if (isDev && backgroundTest && process.env.WPT_DEV_BINDER_SAVE_SEQUENCE) {
       const choices: unknown = JSON.parse(process.env.WPT_DEV_BINDER_SAVE_SEQUENCE)
       const next = Array.isArray(choices) ? choices[testSaveIndex++] : null
@@ -1515,8 +1525,11 @@ function registerIpc(): void {
     return chosen(path.resolve(res.filePath), editable === true)
   })
 
-  ipcMain.handle('engine:export', async (_e, spec: unknown) => {
+  ipcMain.handle('engine:export', async (_e, spec: unknown, justChosen: unknown) => {
     assertTrustedIpc(_e)
+    // The yes ends with this attempt, whether or not it gets as far as writing.
+    const agreed = agreedReplacement
+    agreedReplacement = undefined
     if (typeof spec !== 'object' || spec === null) {
       return { ok: false, error: 'bad spec' }
     }
@@ -1539,9 +1552,12 @@ function registerIpc(): void {
     }
     let result: Awaited<ReturnType<typeof runEngine>>
     let succeeded = false
+    let finished = (): void => {}
+    const saving = new Promise<void>((resolve) => { finished = resolve })
+    if (retain) savesInProgress.set(output, saving)
     try {
-      const known = retain ? agreedReplacements.get(output) ?? knownBinderBytes.get(output) : undefined
-      agreedReplacements.delete(output)
+      const known = !retain ? undefined
+        : justChosen === true && agreed?.output === output ? agreed.sha256 : knownBinderBytes.get(output)
       // A binder that was moved or deleted is written again, unless another
       // file takes its name while this one is being made.
       const guard = known && (existsSync(output) ? { sha256: known } : { must_not_exist: true })
@@ -1549,7 +1565,9 @@ function registerIpc(): void {
       result = await runEngine({ cmd: 'export', binder: { ...binder, output,
         ...(guard ? { output_guard: guard } : {}) } })
       succeeded = result.ok
-      if (result.ok && retain) {
+      // Once the window has let go of the binder, what it wrote says nothing
+      // about the version a later window has open.
+      if (result.ok && retain && binderLocks.get(output) === claimed.lease) {
         const written = (result as { result?: { output_sha256?: unknown } }).result?.output_sha256
         if (typeof written === 'string') knownBinderBytes.set(output, written)
         else knownBinderBytes.delete(output)
@@ -1559,7 +1577,9 @@ function registerIpc(): void {
     } finally {
       // A working binder keeps its lease until it is closed. Flattened copies
       // and failed Save As attempts need only a write-duration lock.
-      if (claimed.acquired && (!retain || !succeeded || _e.sender.isDestroyed())) await releaseBinderLease(output)
+      if (claimed.acquired && (!retain || !succeeded || _e.sender.isDestroyed())) await releaseBinderLease(claimed.lease)
+      if (savesInProgress.get(output) === saving) savesInProgress.delete(output)
+      finished()
     }
     // A binder you just saved is one you will want back. A flattened copy is
     // not — it cannot be reopened for editing, so offering it later would be

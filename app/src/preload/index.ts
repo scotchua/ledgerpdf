@@ -519,8 +519,9 @@ const api = {
   chooseBinderOutput: (suggested: string, editable = false): Promise<string | null> =>
     ipcRenderer.invoke('dialog:saveBinderAs', suggested, editable),
 
-  exportBinder: (spec: unknown): Promise<{ ok: boolean; result?: unknown; error?: string }> =>
-    ipcRenderer.invoke('engine:export', spec),
+  /** `justChosen` says the person picked this name in the save window for this very save. */
+  exportBinder: (spec: unknown, justChosen = false): Promise<{ ok: boolean; result?: unknown; error?: string }> =>
+    ipcRenderer.invoke('engine:export', spec, justChosen),
 
   /**
    * Open a saved binder, or an older `.wptsession.json` so it can be converted.

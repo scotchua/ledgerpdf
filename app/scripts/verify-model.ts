@@ -1368,6 +1368,20 @@ async function main(): Promise<number> {
     check('an older autosave that shares only a file name with the binder is refused',
       'error' in recoverBinderAutosave({ session: nameless(marked, 'a') }, nameless(marked, 'b'), nameless(back, 'b'),
         writtenProbe, writtenProbe.path, 'binder.pdf'))
+    // Same level, other order: two bookmarks swap places when their pages or targets do.
+    const order = (session: Session): string => (buildBookmarks(session) as Node[]).flatMap(function walk(node): string[] {
+      return [node.title, ...node.children.flatMap(walk)]
+    }).filter((title) => title === 'Cash' || title === 'Loans').join()
+    for (const [how, candidate] of [
+      ['re-pointed past each other', assignBookmarkPage(assignBookmarkPage(marked, cash, second), loans, first)],
+      ['moved with their pages', movePages(marked, [first], marked.pages.length)]
+    ] as const) {
+      const swapped = recover(candidate)
+      check(`bookmarks that lose their new order are reported when ${how}`,
+        order(marked) === 'Cash,Loans' && order(candidate) === 'Loans,Cash' && 'session' in swapped &&
+          (order(swapped.session) === 'Loans,Cash' || swapped.notRestored === 'changes to existing bookmarks'),
+        JSON.stringify('error' in swapped ? swapped.error : [order(candidate), order(swapped.session), swapped.notRestored]))
+    }
     const turned = recover(rotatePages(marked, [second], 90))
     check('bookmarks nobody touched are not reported', 'session' in turned && !turned.notRestored)
   }

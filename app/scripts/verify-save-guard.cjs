@@ -19,9 +19,9 @@ if (!process.versions.electron) {
     fs.copyFileSync('../spike/fixtures/fixture_b.pdf', pdf)
     const binder = path.join(dir, 'Binder.pdf')
     const result = require('node:child_process').spawnSync(electron, [__filename], {
-      stdio: 'inherit', timeout: 90000, killSignal: 'SIGKILL',
+      stdio: 'inherit', timeout: 150000, killSignal: 'SIGKILL',
       env: { ...process.env, GUARD_DIR: dir, WPT_DEV_SHOW_WINDOW: '0', WPT_DEV_OPEN: pdf,
-        WPT_DEV_BINDER_SAVE_SEQUENCE: JSON.stringify([binder, binder, binder, binder]),
+        WPT_DEV_BINDER_SAVE_SEQUENCE: JSON.stringify([binder, binder, binder, binder, binder, path.join(dir, 'Slow.pdf')]),
         WPT_DEV_USERDATA: path.join(dir, 'profile'),
         ELECTRON_RENDERER_URL: pathToFileURL(path.resolve('out/renderer/index.html')).href }
     })
@@ -32,11 +32,71 @@ if (!process.versions.electron) {
   }
 } else {
   assert(process.env.WPT_DEV_USERDATA && process.env.WPT_DEV_SHOW_WINDOW === '0')
+  holdSaves()
   electron.app.once('browser-window-created', (_, win) => {
     win.webContents.once('did-finish-load', () => run(win).then(() => electron.app.exit(0),
       (error) => { console.error(error); electron.app.exit(1) }))
   })
   require('../out/main/index.js')
+}
+
+/** Lets a check pause the engine in the middle of writing a binder. */
+const held = { on: false, pid: 0, done: false }
+function holdSaves() {
+  const childProcess = require('node:child_process')
+  const spawn = childProcess.spawn
+  childProcess.spawn = (...args) => {
+    const child = spawn(...args)
+    const end = child.stdin?.end.bind(child.stdin)
+    if (end) child.stdin.end = (data, ...rest) => {
+      if (held.on && String(data).includes('"cmd":"export"')) {
+        held.on = false
+        held.pid = child.pid
+        child.once('close', () => { held.done = true })
+        process.kill(child.pid, 'SIGSTOP')
+      }
+      return end(data, ...rest)
+    }
+    return child
+  }
+}
+
+/** A window closes while its save is still being written, and a new window opens that binder. */
+async function saveOutlivesItsWindow(dir, binder, check) {
+  const wait = async (condition, tries = 200) => {
+    for (let i = 0; i < tries && !(await condition()); i++) await delay(50)
+  }
+  const nextWindow = async () => {
+    electron.app.emit('activate')
+    const [win] = electron.BrowserWindow.getAllWindows()
+    await wait(() => win.webContents.executeJavaScript('document.querySelectorAll(".page-slot").length === 3').catch(() => false))
+    return win
+  }
+  const slow = path.join(dir, 'Slow.pdf')
+  const lock = path.join(dir, '.Slow.wpt-lock')
+  fs.copyFileSync(binder, slow)
+  const first = await nextWindow()
+  held.on = true
+  first.webContents.send('menu:action', 'save-as')
+  await wait(() => held.pid)
+  check('a save is under way when its window closes', held.pid > 0 && fs.existsSync(lock))
+  first.destroy()
+  const second = await nextWindow()
+  let opened
+  let afterSave = false
+  second.webContents.executeJavaScript(`window.wpt.openBinder(${JSON.stringify(slow)})`)
+    .then((got) => { afterSave = held.done; opened = got }, (error) => { opened = { error: String(error) } })
+  await wait(() => opened, 80)
+  if (held.pid) process.kill(held.pid, 'SIGCONT')
+  await wait(() => held.done && opened, 400)
+  await delay(500)
+  check('a binder opened again while its save finishes keeps its lock', opened?.kind === 'binder' && fs.existsSync(lock),
+    [opened?.kind, opened?.error, fs.existsSync(lock)])
+  await second.webContents.executeJavaScript(
+    `window.wpt.releaseBinderPreservingAutosave(${JSON.stringify(slow)})`)
+  check('it waited for the version that save wrote', afterSave)
+  check('closing it then gives the lock back', !fs.existsSync(lock))
+  second.destroy()
 }
 
 async function run(win) {
@@ -108,6 +168,15 @@ async function run(win) {
   check('a yes to replacing the file covers only that one save',
     fs.readFileSync(binder).equals(newer) && /Another program changed this binder/.test(await status()), await status())
 
+  // ---- a yes whose save never starts, because the work changed meanwhile, is not kept for a later one
+  await js('window.wpt.chooseBinderOutput("Binder.pdf", true)')
+  act('rotate-right')
+  await says('Rotated')
+  act('save')
+  await until('the fourth save to settle', async () => /Another program changed|Saved Binder/.test(await status()))
+  check('a yes whose save never started does not cover the next one',
+    fs.readFileSync(binder).equals(newer) && /Another program changed this binder/.test(await status()), await status())
+
   // ---- picking the same name in the save window is a yes to replacing it
   act('save-as')
   await until('Save As', async () => !fs.readFileSync(binder).equals(newer), 120).catch(() => {})
@@ -151,6 +220,23 @@ async function run(win) {
       await leave()
     }
     check('leaving keeps that autosave', fs.existsSync(lateRecovery))
+    // The binder can vanish between reading it and dating it. Its autosave is then the only copy.
+    const readFile = fs.promises.readFile
+    fs.promises.readFile = async (file, ...rest) => {
+      const text = await readFile(file, ...rest)
+      if (String(file) === lateRecovery) fs.rmSync(late, { force: true })
+      return text
+    }
+    const vanished = await open()
+    fs.promises.readFile = readFile
+    check('an autosave is still offered when the binder vanishes while it opens',
+      vanished.pendingAutosave?.binderMatches === false, vanished.pendingAutosave ?? vanished)
+    await leave()
+    fs.copyFileSync(binder, late)
+    fs.writeFileSync(lateRecovery, 'null')
+    const empty = await open()
+    check('an autosave with nothing readable in it is reported, not ignored', !!empty.pendingAutosave?.error, empty.pendingAutosave)
+    await leave()
     fs.rmSync(lateRecovery)
     // Two more binders are on their way in: one waiting in the window, one still being read.
     const unsaved = JSON.stringify({ savedAt: new Date().toISOString(), session: {} })
@@ -185,6 +271,7 @@ async function run(win) {
     await delay(2000)
     check('closing the window removes working copies and locks, and keeps work nobody has seen',
       JSON.stringify(siblings().sort()) === JSON.stringify(kept), siblings())
+    await saveOutlivesItsWindow(dir, binder, check)
   }
   assert.deepEqual(failures, [])
 }

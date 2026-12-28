@@ -1345,8 +1345,9 @@ function sameRecoveryStructure(candidate: Session, baseline: Session): boolean {
  *
  * That outline was written from `embedded`, so the two trees have the same
  * shape and each bookmark is found by its place in it. A rename or a new
- * target is an override on that place. A bookmark that was deleted, or moved to
- * another level, cannot be said that way and is reported instead.
+ * target is an override on that place. A bookmark that was deleted, or that
+ * comes back at another level or in another order, cannot be said that way and
+ * is reported instead.
  */
 function carryBookmarkEdits(kept: Session, embedded: Session, rebound: Session, pages: BinderPage[]):
 { outline: Pick<Session, 'titles' | 'bookmarkPages' | 'bookmarks'>; incomplete: boolean } {
@@ -1390,16 +1391,26 @@ function carryBookmarkEdits(kept: Session, embedded: Session, rebound: Session, 
     ...(Object.keys(bookmarkPages).length ? { bookmarkPages } : {}),
     ...(fresh.length ? { bookmarks: fresh } : {})
   }
-  // Sections gather the bookmarks that follow them, so a new target can also
-  // move other bookmarks in or out. The written outline keeps its levels.
+  // Bookmarks follow page order and sections gather the ones after them, so a
+  // moved page or a new target can also move other bookmarks. The written
+  // outline keeps its own order and levels, so compare the two whole trees.
   const place = new Map(before.map(([key, was]) => [key, `o:${BINDER_SOURCE_ID}:${was.at}`]))
-  const parents = (nodes: BookmarkNode[], parent = ''): Array<[string, string]> => nodes.flatMap((node) =>
-    [[node.key, parent] as [string, string], ...parents(node.children, node.key)])
-  const carried = new Map(parents(buildBookmarks({ ...rebound, ...outline, pages })))
-  for (const [key, parent] of parents(buildBookmarks(kept))) {
-    const now = carried.get(place.get(key) ?? key)
-    if (now !== undefined && now !== (place.get(parent) ?? parent)) incomplete = true
+  const { titles: _titles, bookmarkPages: _pages, bookmarks: _bookmarks, ...rest } = kept
+  const rows = (nodes: BookmarkNode[], at: (key: string) => string, parent = ''): Array<[string, string]> =>
+    nodes.flatMap((node) => [[at(node.key), parent] as [string, string], ...rows(node.children, at, at(node.key))])
+  const wanted = rows(buildBookmarks(kept), (key) => place.get(key) ?? key)
+  const carried = rows(buildBookmarks({ ...rest, ...outline, sources: rebound.sources, pages }), (key) => key)
+  // A bookmark the saved outline never held was dealt with above.
+  const shared = (list: Array<[string, string]>, other: Array<[string, string]>): string => {
+    const keys = new Set(other.map(([key]) => key))
+    return JSON.stringify(list.filter(([key]) => keys.has(key)))
   }
+  if (shared(wanted, carried) !== shared(carried, wanted)) incomplete = true
+  // Nor may one come back that is gone from the kept outline, or go missing from it.
+  const known = new Set([...place.values(), ...fresh.map((bookmark) => `${USER_BOOKMARK_PREFIX}${bookmark.id}`)])
+  const held = (list: Array<[string, string]>): string =>
+    list.map(([key]) => key).filter((key) => known.has(key) && (written.has(key) || !key.startsWith('o:'))).sort().join('\n')
+  if (held(wanted) !== held(carried)) incomplete = true
   return { outline, incomplete }
 }
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
 
 import pikepdf
@@ -203,6 +204,51 @@ def test_a_file_that_takes_the_name_at_the_last_moment_is_kept(tmp_path: Path, m
         _binder(tmp_path, output_guard={"must_not_exist": True})
     assert out.read_bytes() == b"someone else's file"
     assert sorted(p.name for p in tmp_path.iterdir()) == ["Binder.pdf", "source.pdf"]
+
+
+@pytest.mark.parametrize("taken", ["nobody", "written into", "replaced", "replaced before"])
+def test_a_failed_save_leaves_no_empty_file_and_no_one_elses_gone(tmp_path: Path, monkeypatch, taken):
+    out = tmp_path / "Binder.pdf"
+    theirs = b"someone else's file"
+
+    def unsupported(_temporary, _output):
+        raise ValueError("this volume cannot do that")
+
+    def someone_else():
+        if taken == "written into":
+            out.write_bytes(theirs)
+        elif taken.startswith("replaced"):
+            other = tmp_path / "other"
+            other.write_bytes(theirs)
+            real_replace(other, out)
+
+    def refused(_source, _target):
+        assert out.stat().st_size == 0
+        someone_else()
+        raise PermissionError("the volume refused")
+
+    real_replace, real_close = os.replace, os.close
+
+    def closed(descriptor):
+        real_close(descriptor)
+        if out.exists() and out.stat().st_size == 0:
+            someone_else()
+
+    monkeypatch.setattr(binder, "_publish_exclusively", unsupported)
+    if taken == "replaced before":
+        monkeypatch.setattr(binder.os, "close", closed)
+        expected = pytest.raises(ValueError, match="export destination appeared")
+    else:
+        monkeypatch.setattr(binder.os, "replace", refused)
+        expected = pytest.raises(PermissionError)
+    with expected:
+        _binder(tmp_path, output_guard={"must_not_exist": True})
+    monkeypatch.undo()
+    if taken == "nobody":
+        assert not out.exists()
+    else:
+        assert out.read_bytes() == theirs
+    assert not [p.name for p in tmp_path.iterdir() if p.name not in ("Binder.pdf", "source.pdf")]
 
 
 def test_a_volume_without_a_one_step_rename_still_saves(tmp_path: Path, monkeypatch):

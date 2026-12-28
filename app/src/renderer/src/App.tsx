@@ -2715,12 +2715,13 @@ export default function App(): React.JSX.Element {
       opts: {
         flatten?: boolean
         reveal?: boolean
+        justChosen?: boolean
         bookmarkIndexPreviewId?: string
         accessible?: boolean
         accessibleMeta?: AccessibleExportChoice
       } = {}
     ) => {
-      const { flatten = false, reveal = false, bookmarkIndexPreviewId, accessible, accessibleMeta } = opts
+      const { flatten = false, reveal = false, justChosen = false, bookmarkIndexPreviewId, accessible, accessibleMeta } = opts
       setBusy(true)
       setStatus(flatten ? 'Preparing copy…' : 'Saving…')
       try {
@@ -2728,7 +2729,8 @@ export default function App(): React.JSX.Element {
           toExportSpec(target, out, { pageCounts, flatten, embedSession: !flatten,
             includeVariance: includeTapeVariance,
             ...(flatten && bookmarkIndexPreviewId ? { bookmarkIndexPreviewId } : {}),
-            ...(accessible ? { accessible: true, ...(accessibleMeta ? { accessibleMeta } : {}) } : {}) })
+            ...(accessible ? { accessible: true, ...(accessibleMeta ? { accessibleMeta } : {}) } : {}) }),
+          justChosen
         )
         if (res.ok) {
           const r = res.result as {
@@ -2774,6 +2776,7 @@ export default function App(): React.JSX.Element {
       saving.current = true
       try {
         let out = forceDialog ? null : binderPath
+        const justChosen = !out
         if (!out) {
           const revision = liveRevision.current
           const documentId = liveDocumentId.current
@@ -2791,7 +2794,7 @@ export default function App(): React.JSX.Element {
             return setStatus('This file is still the source of the active binder. Choose a different name.')
           }
         }
-        const res = await writeBinder(session, out)
+        const res = await writeBinder(session, out, { justChosen })
         if (!res.ok) return
         // Only now is the file on disk the thing on screen.
         lastSaved.current = JSON.stringify(session)

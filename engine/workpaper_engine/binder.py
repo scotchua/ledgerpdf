@@ -28,6 +28,7 @@ Binder spec (JSON-friendly dict):
 
 from __future__ import annotations
 
+import errno
 import os
 import math
 import re
@@ -651,6 +652,16 @@ def _build_outline_items(
     return items
 
 
+def _drop_reservation(output: Path, reserved: os.stat_result) -> None:
+    """Remove the empty file that held a name, unless another program has it now."""
+    try:
+        found = os.lstat(output)
+        if os.path.samestat(found, reserved) and found.st_size == 0:
+            os.unlink(output)
+    except OSError:
+        pass
+
+
 def _publish_new(temporary: Path, output: Path) -> None:
     """Give a finished file its name only if nothing has that name yet."""
     try:
@@ -658,8 +669,18 @@ def _publish_new(temporary: Path, output: Path) -> None:
             _publish_exclusively(str(temporary), output)
         except ValueError:
             # This volume cannot do that in one step. Take the name, then fill it.
-            os.close(os.open(output, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-            os.replace(temporary, output)
+            descriptor = os.open(output, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            try:
+                reserved = os.fstat(descriptor)
+            finally:
+                os.close(descriptor)
+            try:
+                if os.path.lexists(output) and os.lstat(output).st_size:
+                    raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(output))
+                os.replace(temporary, output)
+            except BaseException:
+                _drop_reservation(output, reserved)
+                raise
     except FileExistsError:
         raise ValueError("export destination appeared while the export was being prepared") from None
 
