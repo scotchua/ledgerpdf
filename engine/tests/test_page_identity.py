@@ -8,6 +8,7 @@ import pikepdf
 import pytest
 from pikepdf import Array
 
+from workpaper_engine import cli
 from workpaper_engine.binder import export_binder
 from workpaper_engine.session_store import WPT_PAGE, clean_copy, read_session
 
@@ -85,3 +86,46 @@ def test_page_names_never_leave_in_a_copy_to_send(tmp_path: Path):
                    "pages": [{"id": "x", "source": "b", "index": 1, "rotate": 0}]})
     with pikepdf.open(out) as pdf:
         assert all(WPT_PAGE not in page.obj for page in pdf.pages)
+
+
+def test_a_replaced_page_names_only_the_sheets_still_known(tmp_path: Path):
+    path = _binder(tmp_path)
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        del pdf.pages[1]
+        pdf.add_blank_page(page_size=(612, 792))
+        pdf.save(path)
+    with pikepdf.open(path) as pdf:
+        assert read_session(pdf)["page_ids"] == ["pg_0", "pg_2", None]
+
+
+def test_a_repeated_page_is_not_guessed(tmp_path: Path):
+    path = _binder(tmp_path)
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        pdf.pages.append(pdf.pages[0])
+        del pdf.pages[1]
+        pdf.save(path)
+    with pikepdf.open(path) as pdf:
+        assert read_session(pdf)["page_ids"] == [None, "pg_2", None]
+
+
+def test_page_ids_are_only_reported_when_pages_were_replaced(tmp_path: Path):
+    path = _binder(tmp_path)
+    _reorder(path, [2, 0, 1])
+    with pikepdf.open(path) as pdf:
+        assert "page_ids" not in read_session(pdf)
+
+
+def test_marks_and_pages_come_from_one_version_of_the_binder(tmp_path: Path):
+    path, working = _binder(tmp_path), tmp_path / "working.pdf"
+    opened = cli.handle({"cmd": "open_binder", "path": str(path)})["binder"]
+    _reorder(path, [2, 0, 1])
+    with pytest.raises(ValueError, match="changed this binder"):
+        clean_copy(str(path), str(working), opened["file_sha256"])
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["Binder.pdf", "source.pdf"]
+
+
+def test_the_working_copy_of_one_binder_is_always_the_same_bytes(tmp_path: Path):
+    path = _binder(tmp_path)
+    for name in ("one.pdf", "two.pdf"):
+        clean_copy(str(path), str(tmp_path / name))
+    assert (tmp_path / "one.pdf").read_bytes() == (tmp_path / "two.pdf").read_bytes()

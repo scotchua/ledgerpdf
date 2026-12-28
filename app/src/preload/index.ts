@@ -515,8 +515,9 @@ const api = {
   redactionBatchSave: (sourceId: string, batchId: string): Promise<ExtractSaved | null> =>
     ipcRenderer.invoke('redactionBatch:save', sourceId, batchId),
 
-  chooseBinderOutput: (suggested: string): Promise<string | null> =>
-    ipcRenderer.invoke('dialog:saveBinderAs', suggested),
+  /** `editable` marks a Save As of the binder itself, not a copy to send. */
+  chooseBinderOutput: (suggested: string, editable = false): Promise<string | null> =>
+    ipcRenderer.invoke('dialog:saveBinderAs', suggested, editable),
 
   exportBinder: (spec: unknown): Promise<{ ok: boolean; result?: unknown; error?: string }> =>
     ipcRenderer.invoke('engine:export', spec),
@@ -538,6 +539,8 @@ const api = {
         payloadIntact: boolean
         geometryMatches: boolean
         pagesReordered?: boolean
+        /** Set when pages were replaced: the saved page each page still is, or null. */
+        pageIds?: Array<string | null>
         changedEvidencePageIds: string[]
         /** Pages (0-based) the working copy shows whole although the binder crops them. */
         uncroppedPages: number[]
@@ -618,7 +621,7 @@ const api = {
   relinkSource: (sourceName: string): Promise<string | null> =>
     ipcRenderer.invoke('dialog:relinkSource', sourceName),
 
-  documentReplaced: (): void => ipcRenderer.send('session:documentReplaced'),
+  documentReplaced: (binder: string | null = null): void => ipcRenderer.send('session:documentReplaced', binder),
   setDirty: (dirty: boolean, workspaceDirty: boolean): void => ipcRenderer.send('session:setDirty', dirty, workspaceDirty),
 
   reveal: (filePath: string): Promise<void> => ipcRenderer.invoke('shell:reveal', filePath),

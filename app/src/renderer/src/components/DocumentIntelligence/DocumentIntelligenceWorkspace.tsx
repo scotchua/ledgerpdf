@@ -1707,7 +1707,7 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
             <strong style={{ fontSize: 13 }}>Source Page {pageIndex + 1}{pageTotal ? ` of ${pageTotal}` : ''}</strong>
             <div style={{ display: 'flex', gap: 4 }}>
               <button type="button" disabled={!filePath || pageIndex <= 0} onClick={() => setPageIndex((p) => Math.max(0, p - 1))}>Prev</button>
-              <button type="button" disabled={!filePath || (pageTotal !== null && pageIndex + 1 >= pageTotal)} onClick={() => setPageIndex((p) => p + 1)}>Next</button>
+              <button type="button" disabled={!filePath || pageTotal === null || pageIndex + 1 >= pageTotal} onClick={() => setPageIndex((p) => p + 1)}>Next</button>
               <button type="button" onClick={() => setZoom((z) => Math.max(0.5, Number((z - 0.15).toFixed(2))))}>-</button>
               <span style={{ fontSize: 12, padding: '2px 4px' }}>{Math.round(zoom * 100)}%</span>
               <button type="button" onClick={() => setZoom((z) => Math.min(2.5, Number((z + 0.15).toFixed(2))))}>+</button>

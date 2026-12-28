@@ -1,6 +1,7 @@
 """Figures survive every trip between a spreadsheet and a PDF."""
 
 import zipfile
+from datetime import datetime
 
 import pypdfium2
 import pytest
@@ -105,3 +106,21 @@ def test_the_first_row_of_a_continued_table_is_figures_not_a_heading(tmp_path, r
     source = _drawn(tmp_path, rows)
     table_export({"path": str(source), "page": 1, "output_path": str(tmp_path / "t.xlsx")})
     assert [cell.value for cell in load_workbook(tmp_path / "t.xlsx").active[1]] == first
+
+
+def test_a_long_percentage_is_never_rounded_without_a_warning(tmp_path):
+    source = _drawn(tmp_path, [["Item", "Rate"], ["Long", "100000000000000000000000000000.1%"], ["Short", "7.25%"]])
+    report = export_pdf_to_excel(source, tmp_path / "out.xlsx")
+    cells = [cell.value for row in load_workbook(tmp_path / "out.xlsx").worksheets[0].iter_rows() for cell in row]
+    assert "100000000000000000000000000000.1%" in cells and 0.0725 in cells
+    assert any("more digits than Excel can hold" in warning for warning in report.warnings)
+
+
+def test_a_time_prints_its_seconds(tmp_path):
+    book = Workbook()
+    book.active.append(["Posted", datetime(2026, 12, 31, 9, 5, 7)])
+    book.active.append(["Closed", datetime(2026, 12, 31, 17, 30)])
+    book.save(tmp_path / "log.xlsx")
+    convert_to_pdf(tmp_path / "log.xlsx", tmp_path / "log.pdf")
+    page = _pages(tmp_path / "log.pdf")[0]
+    assert "2026-12-31 09:05:07" in page and "2026-12-31 17:30" in page and "17:30:00" not in page

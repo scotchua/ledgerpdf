@@ -12,9 +12,37 @@ exported, rather than a separate preview that could drift from the binder.
 from __future__ import annotations
 
 import base64
+import contextlib
+import hashlib
 import io
+import tempfile
+from pathlib import Path
 
 from . import documents, images, sheets
+
+
+@contextlib.contextmanager
+def as_imported(path: str, sha256: str | None):
+    """A private copy of `path`, only if it still holds the bytes that were imported.
+
+    Checking the name and then opening it again could read another file. With no
+    recorded digest there is nothing to hold it to, so the path is used as it is.
+    """
+    if sha256 is None:
+        yield path
+        return
+    with tempfile.TemporaryDirectory(prefix="wpt-read-") as folder:
+        copy = Path(folder) / Path(path).name
+        digest = hashlib.sha256()
+        with open(path, "rb") as held, open(copy, "xb") as out:
+            while block := held.read(1024 * 1024):
+                digest.update(block)
+                out.write(block)
+        if digest.hexdigest() != sha256:
+            raise ValueError(
+                f"{Path(path).name} changed after it was added to this binder, so its figures are not shown. "
+                "Restore the original file, or add the changed file again and use its new pages.")
+        yield str(copy)
 
 
 def materialized_pdf_bytes(path: str) -> bytes:

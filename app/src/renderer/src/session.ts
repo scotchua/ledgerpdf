@@ -1169,6 +1169,36 @@ export function addSource(session: Session, probe: ProbeWire): Session {
 /** The single source id a reopened binder uses. */
 export const BINDER_SOURCE_ID = 'binder'
 
+/** Stands in for the source of a page another program put into a saved binder. */
+const FOREIGN_SOURCE_ID = 'not-from-this-binder'
+
+/**
+ * Line a saved session up with a file whose pages another program replaced.
+ *
+ * `pageIds` names, for each page of the file, the saved page it still is, or
+ * null. A page that cannot be told gets a new id, so nothing placed on the old
+ * sheet appears on it, and the known pages keep their own marks. A file with
+ * more or fewer pages is left for rebindToBinder to refuse.
+ */
+export function keepKnownPages(
+  session: Session,
+  pageIds?: ReadonlyArray<string | null>
+): { session: Session; replaced: number } {
+  if (!pageIds || pageIds.length !== session.pages.length) return { session, replaced: 0 }
+  const saved = new Map(session.pages.map((page) => [page.id, page]))
+  const known = new Set(pageIds)
+  const kept = deletePages(session, session.pages.filter((page) => !known.has(page.id)).map((page) => page.id))
+  let seq = sequenceHighWater(session)
+  const pages = pageIds.map((id, index): BinderPage => (id === null ? undefined : saved.get(id)) ??
+    { id: `pg_${++seq}`, source: FOREIGN_SOURCE_ID, index, rotate: 0, w: 612, h: 792 })
+  return { session: { ...kept, seq, pages }, replaced: pages.filter((page) => page.source === FOREIGN_SOURCE_ID).length }
+}
+
+export function replacedPagesMessage(replaced: number): string {
+  return `another program replaced ${replaced === 1 ? 'a page' : `${replaced} pages`} in this binder. ` +
+    'Marks and tapes on the old pages are not shown. The file still has them until you Save, so use Save As to keep both.'
+}
+
 /**
  * Re-point a session recovered from a binder at the binder's own pages.
  *
@@ -1311,6 +1341,82 @@ function sameRecoveryStructure(candidate: Session, baseline: Session): boolean {
 }
 
 /**
+ * Unsaved bookmark edits, put onto the outline the saved binder now carries.
+ *
+ * That outline was written from `embedded`, so the two trees have the same
+ * shape and each bookmark is found by its place in it. A rename or a new
+ * target is an override on that place. A bookmark that was deleted, or moved to
+ * another level, cannot be said that way and is reported instead.
+ */
+function carryBookmarkEdits(kept: Session, embedded: Session, rebound: Session):
+{ outline: Pick<Session, 'titles' | 'bookmarkPages' | 'bookmarks'>; incomplete: boolean } {
+  type Place = { title: string; page: string; at: string }
+  const places = (nodes: BookmarkNode[], prefix = ''): Array<[string, Place]> => nodes.flatMap((node, index) => [
+    [node.key, { title: node.title, page: node.page, at: `${prefix}${index}` }] as [string, Place],
+    ...places(node.children, `${prefix}${index}.`)
+  ])
+  const before = places(buildBookmarks(embedded))
+  const after = new Map(places(buildBookmarks(kept)))
+  const written = new Set(places(buildBookmarks(rebound)).map(([key]) => key))
+  const old = new Map((embedded.bookmarks ?? []).map((bookmark) => [bookmark.id, bookmark]))
+  const fresh = (kept.bookmarks ?? []).filter((bookmark) => !old.has(bookmark.id))
+  const live = new Set(kept.pages.map((page) => page.id))
+  const titles: Record<string, string> = {}
+  const bookmarkPages: Record<string, string> = {}
+  let incomplete = (kept.bookmarks ?? []).some((bookmark) => {
+    const saved = old.get(bookmark.id)
+    return !!saved && (saved.depth !== bookmark.depth || !!saved.section !== !!bookmark.section)
+  })
+  for (const [key, was] of before) {
+    const now = after.get(key)
+    if (!now) {
+      // Gone with its page is what the person did. Otherwise it was deleted.
+      if (live.has(was.page)) incomplete = true
+      continue
+    }
+    if (now.title === was.title && now.page === was.page) continue
+    const place = `o:${BINDER_SOURCE_ID}:${was.at}`
+    if (!written.has(place)) {
+      incomplete = true
+      continue
+    }
+    if (now.title !== was.title) titles[place] = now.title
+    if (now.page !== was.page) bookmarkPages[place] = now.page
+  }
+  return {
+    outline: {
+      ...(Object.keys(titles).length ? { titles } : {}),
+      ...(Object.keys(bookmarkPages).length ? { bookmarkPages } : {}),
+      ...(fresh.length ? { bookmarks: fresh } : {})
+    },
+    incomplete
+  }
+}
+
+/** Whether two records of a source name the same file contents. */
+function sameSourceFile(a: SourceDoc, b: SourceDoc): boolean {
+  return a.fingerprint || b.fingerprint
+    ? a.fingerprint?.sha256 === b.fingerprint?.sha256
+    : a.name === b.name && a.nPages === b.nPages
+}
+
+/**
+ * Whether an autosave from before binder digests were recorded was made from
+ * this saved binder: every source the two share holds the same file.
+ */
+function sameRecoverySources(candidate: Session, embedded: Session, rebound: Session): boolean {
+  const reopened = candidate.sources.find((source) => source.id === BINDER_SOURCE_ID)
+  const shares = (baseline: Session): boolean => {
+    const pairs = candidate.sources.flatMap((source) => {
+      const own = baseline.sources.find((other) => other.id === source.id)
+      return own ? [sameSourceFile(source, own)] : []
+    })
+    return pairs.length > 0 && pairs.every(Boolean)
+  }
+  return shares(embedded) || (!!reopened && shares(rebound))
+}
+
+/**
  * Recover an autosave whose pages were turned, moved, cropped or removed.
  *
  * Every page is matched to the saved binder by its own id, source and index,
@@ -1328,7 +1434,7 @@ function rebaseRecovery(candidate: Session, embedded: Session, rebound: Session,
   const now = binderSource(candidate)
   const saved = binderSource(embedded)
   if (now && saved && (!now.fingerprint || !saved.fingerprint)) return unsafe
-  const reopened = !!now && (!saved || now.fingerprint!.sha256 !== saved.fingerprint!.sha256)
+  const reopened = !!now && (!saved || now.fingerprint?.sha256 !== saved.fingerprint?.sha256)
   const baseline = reopened ? rebound : embedded
 
   const samePlace = (a: BinderPage, b: BinderPage): boolean => a.source === b.source && a.index === b.index
@@ -1370,15 +1476,9 @@ function rebaseRecovery(candidate: Session, embedded: Session, rebound: Session,
   }
   if (!reopened) {
     // The saved binder's own outline already holds every bookmark up to that save.
-    const old = new Map((embedded.bookmarks ?? []).map((bookmark) => [bookmark.id, JSON.stringify(bookmark)]))
-    const fresh = (bookmarks ?? []).filter((bookmark) => !old.has(bookmark.id))
-    const untouched = (bookmarks ?? []).filter((bookmark) => old.get(bookmark.id) === JSON.stringify(bookmark))
-    if (untouched.length !== old.size ||
-      JSON.stringify(sortedRecordEntries(titles)) !== JSON.stringify(sortedRecordEntries(embedded.titles)) ||
-      JSON.stringify(sortedRecordEntries(bookmarkPages)) !== JSON.stringify(sortedRecordEntries(embedded.bookmarkPages))) {
-      missing.push('changes to existing bookmarks')
-    }
-    outline = fresh.length ? { bookmarks: fresh } : {}
+    const carried = carryBookmarkEdits(kept, embedded, rebound)
+    if (carried.incomplete) missing.push('changes to existing bookmarks')
+    outline = carried.outline
   }
   return {
     session: { ...rest, ...outline, sources: rebound.sources, pages },
@@ -1416,6 +1516,15 @@ export function recoverBinderAutosave(
       error: `the recovery file cannot be read (${parsed.error})`,
       ...(savedAt ? { savedAt } : {})
     }
+  }
+
+  const refuse = (error: string): AutosaveRecovery => ({ error, ...(savedAt ? { savedAt } : {}) })
+  if (wrapper.binderMatches === false ||
+    (wrapper.binderMatches === undefined && !sameRecoverySources(parsed.session, embedded, rebound))) {
+    return refuse('it was made from a different version of this binder')
+  }
+  if (embedded.pages.some((page) => page.source === FOREIGN_SOURCE_ID)) {
+    return refuse('another program replaced pages in the saved binder')
   }
 
   if (

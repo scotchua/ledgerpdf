@@ -59,6 +59,7 @@ import {
   nudgeBookmarkDepth,
   parseAmount,
   parseSession,
+  keepKnownPages,
   recoverBinderAutosave,
   rotationTapeError,
   rebindToBinder,
@@ -1301,6 +1302,71 @@ async function main(): Promise<number> {
       movedThenTurned.session.pages.at(-1)!.index === s.pages.length - 1 && movedThenTurned.session.pages.at(-1)!.rotate === 90,
     JSON.stringify('error' in movedThenTurned ? movedThenTurned.error : movedThenTurned.session.pages)
   )
+
+  // --- an autosave from another binder is never laid over this one
+  check(
+    'an autosave made from other bytes of the binder is refused',
+    [false, true].map((binderMatches) => 'error' in recoverBinderAutosave({ session: autosavedMark, binderMatches }, s,
+      savedRebound, recoveryProbe, recoveryProbe.path, 'binder.pdf')).join() === 'true,false'
+  )
+  const otherFile = { ...stampPrint(autosavedMark, 'd'.repeat(64)) }
+  check(
+    'an older autosave of other source files is refused even when its page ids match',
+    'error' in recoverFrom(otherFile, stampPrint(s, 'e'.repeat(64))) && 'session' in recoverFrom(otherFile, stampPrint(s, 'd'.repeat(64)))
+  )
+  check(
+    'an older autosave of another reopened binder is refused',
+    'error' in recoverFrom(stampPrint(afterReopenMark, 'f'.repeat(64)))
+  )
+
+  // --- unsaved renames and new targets of bookmarks the binder already holds
+  {
+    const marked = addBookmark(addBookmark(s, first, 'Cash').session, second, 'Loans').session
+    type Node = { title: string; page: string; children: Node[] }
+    const outline = (nodes: Node[]): ProbeWire['outline'] => nodes.map((node) => ({ title: node.title,
+      dest_page: marked.pages.findIndex((page) => page.id === node.page), children: outline(node.children) }))
+    const writtenProbe = { ...recoveryProbe, outline: outline(buildBookmarks(marked) as Node[]) }
+    const back = rebindToBinder(marked, writtenProbe, writtenProbe.path, 'binder.pdf').session
+    const flat = (nodes: Node[]): string[] => nodes.flatMap((node) => [`${node.title}>${node.page}`, ...flat(node.children)])
+    const recover = (candidate: Session): ReturnType<typeof recoverBinderAutosave> =>
+      recoverBinderAutosave({ session: candidate }, marked, back, writtenProbe, writtenProbe.path, 'binder.pdf')
+    const [cash, loans] = marked.bookmarks!.map((bookmark) => `u:${bookmark.id}`)
+    const edited = assignBookmarkPage(setBookmarkTitle(marked, cash, 'Cash and equivalents'), loans, first)
+    const got = recover(edited)
+    check(
+      'autosave recovers renamed and re-pointed bookmarks',
+      'session' in got && !got.notRestored &&
+        flat(buildBookmarks(got.session) as Node[]).sort().join() === flat(buildBookmarks(edited) as Node[]).sort().join(),
+      JSON.stringify('error' in got ? got.error : [got.notRestored, flat(buildBookmarks(got.session) as Node[])])
+    )
+    const deleted = recover(removeBookmark(marked, cash))
+    check('a deleted bookmark that comes back is reported',
+      'session' in deleted && deleted.notRestored === 'changes to existing bookmarks',
+      JSON.stringify('error' in deleted ? deleted.error : deleted.notRestored))
+    const turned = recover(rotatePages(marked, [second], 90))
+    check('bookmarks nobody touched are not reported', 'session' in turned && !turned.notRestored)
+  }
+
+  // --- another program replaced a page: its marks never land on the new sheet
+  {
+    const ticked = [first, second].reduce((next, page) => addMark(next, { page, kind: 'tick', nx: 0.2, ny: 0.3, size: 14 }).session, s)
+    const ids = [...s.pages.slice(1).map((page) => page.id), null]
+    const known = keepKnownPages(ticked, ids)
+    const opened = rebindToBinder(known.session, recoveryProbe, recoveryProbe.path, 'binder.pdf')
+    check(
+      'marks stay off a replaced page and follow the pages still known',
+      known.replaced === 1 && !opened.error && opened.session.marks?.length === 1 && opened.session.marks[0].page === second &&
+        opened.session.pages[0].id === second && !s.pages.some((page) => page.id === opened.session.pages.at(-1)!.id) &&
+        opened.session.pages.every((page, index) => page.source === 'binder' && page.index === index),
+      JSON.stringify([known.replaced, opened.error, opened.session.pages])
+    )
+    check('a binder with every page known is left alone', keepKnownPages(ticked, undefined).session === ticked)
+    check(
+      'unsaved work is kept aside when pages were replaced',
+      'error' in recoverBinderAutosave({ session: ticked, binderMatches: true }, known.session, opened.session, recoveryProbe,
+        recoveryProbe.path, 'binder.pdf')
+    )
+  }
 
   // --- a tape stays upright when its page turns
   const wide = { ...s, pages: s.pages.map((page) => page.id === first ? { ...page, w: 600, h: 200, rotate: 0 } : page) }

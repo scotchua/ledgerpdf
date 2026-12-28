@@ -21,7 +21,7 @@ if (!process.versions.electron) {
     const result = require('node:child_process').spawnSync(electron, [__filename], {
       stdio: 'inherit', timeout: 90000, killSignal: 'SIGKILL',
       env: { ...process.env, GUARD_DIR: dir, WPT_DEV_SHOW_WINDOW: '0', WPT_DEV_OPEN: pdf,
-        WPT_DEV_BINDER_SAVE_SEQUENCE: JSON.stringify([binder, binder]),
+        WPT_DEV_BINDER_SAVE_SEQUENCE: JSON.stringify([binder, binder, binder]),
         WPT_DEV_USERDATA: path.join(dir, 'profile'),
         ELECTRON_RENDERER_URL: pathToFileURL(path.resolve('out/renderer/index.html')).href }
     })
@@ -83,6 +83,15 @@ async function run(win) {
   check('Save leaves the newer file alone and says why',
     fs.readFileSync(binder).equals(newer) && /Another program changed this binder/.test(await status()), await status())
 
+  // ---- choosing that name for a copy to send is refused, and is not a yes to replacing it
+  await js('window.wpt.chooseBinderOutput("Binder (copy to send).pdf")')
+  act('rotate-right')
+  await says('Rotated')
+  act('save')
+  await until('the second save to settle', async () => /Another program changed|Saved Binder/.test(await status()))
+  check('Save still leaves the newer file alone after the send-out window',
+    fs.readFileSync(binder).equals(newer) && /Another program changed this binder/.test(await status()), await status())
+
   // ---- picking the same name in the save window is a yes to replacing it
   act('save-as')
   await until('Save As', async () => !fs.readFileSync(binder).equals(newer), 120).catch(() => {})
@@ -104,14 +113,27 @@ async function run(win) {
 
   // ---- macOS stays open with no window, but the closed binder leaves nothing behind
   if (process.platform === 'darwin') {
-    const siblings = () => fs.readdirSync(dir).filter((name) => name.startsWith('.Binder.'))
+    const siblings = () => fs.readdirSync(dir).filter((name) => /^\.(Binder|Other|Third)\./.test(name))
     await until('the save to finish', async () => (await status()).includes('Saved Binder.pdf'))
     await js(`window.wpt.openBinder(${JSON.stringify(binder)})`)
     check('an open binder has its private working copy', siblings().some((name) => name.includes('wpt-working')), siblings())
+    // Two more binders are on their way in: one waiting in the window, one still being read.
+    const unsaved = JSON.stringify({ savedAt: new Date().toISOString(), session: {} })
+    for (const name of ['Other', 'Third']) {
+      fs.copyFileSync(binder, path.join(dir, `${name}.pdf`))
+      fs.writeFileSync(path.join(dir, `.${name}.wpt-recovery.json`), unsaved)
+    }
+    fs.writeFileSync(recovery, unsaved)
+    await js(`window.wpt.openBinder(${JSON.stringify(path.join(dir, 'Other.pdf'))})`)
+    js(`void window.wpt.openBinder(${JSON.stringify(path.join(dir, 'Third.pdf'))})`).catch(() => {})
+    await until('the third binder to be claimed', () => siblings().some((name) => /^\.Third\..*lock/.test(name)))
+    const kept = ['.Other.wpt-recovery.json', '.Third.wpt-recovery.json']
     electron.app.on('window-all-closed', () => {})
     win.close()
-    for (let i = 0; i < 100 && siblings().length; i++) await delay(50)
-    check('closing the window removes the working copy and lock', siblings().length === 0, siblings())
+    for (let i = 0; i < 100 && siblings().length !== kept.length; i++) await delay(50)
+    await delay(2000)
+    check('closing the window removes working copies and locks, and keeps work nobody has seen',
+      JSON.stringify(siblings().sort()) === JSON.stringify(kept), siblings())
   }
   assert.deepEqual(failures, [])
 }

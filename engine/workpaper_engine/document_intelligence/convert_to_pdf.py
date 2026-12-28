@@ -191,7 +191,7 @@ def _printed_cell(cell: Any) -> str:
     if value is None or isinstance(value, str):
         return value or ""
     if isinstance(value, dt.datetime) and value.time() != dt.time():
-        return value.strftime("%Y-%m-%d %H:%M")
+        return value.strftime("%Y-%m-%d %H:%M:%S" if value.second else "%Y-%m-%d %H:%M")
     return _clean(value, cell.number_format)
 
 

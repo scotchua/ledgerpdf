@@ -23,8 +23,9 @@ _AMOUNT_TOKEN_RE = re.compile(
       (?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)
       (?P<rparen>\s*\))?
       # Ledger exports write a negative as 1,234.50-. Only a minus touching the figure counts
-      # (a spaced dash is an empty column), and never one after a bare year.
-      (?P<trail>(?<!\b19\d\d)(?<!\b20\d\d)[-−](?=\s|$))?
+      # (a spaced dash is an empty column), and never one after a bare year. $2,024- and $2024-
+      # carry a currency sign, so they are not years.
+      (?P<trail>(?(curr)|(?<!\b19\d\d)(?<!\b20\d\d))[-−](?=\s|$))?
       (?:\s+(?P<dc>CR|DR))?
     )
     (?!\d)(?!\.\d)
@@ -407,7 +408,9 @@ def compare_financial_schedules(
                     "afterPeriod": a_periods[col] if col < len(a_periods) else None,
                     "beforeValue": bv,
                     "afterValue": av,
-                    "deltaCents": delta_cents,
+                    # A JavaScript number holds 2**53 - 1 exactly. The text is always exact.
+                    "deltaCents": delta_cents if delta_cents is None or abs(delta_cents) < 2 ** 53 else None,
+                    "deltaCentsExact": None if delta_cents is None else str(delta_cents),
                     "calculatedDiscrepancy": True,
                     "humanDisposition": None,
                     "priorWaiver": prior_w,

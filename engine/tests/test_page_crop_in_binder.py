@@ -231,3 +231,17 @@ def test_crop_and_uncrop_are_exact_inverses_on_an_offset_page():
         assert page_geom(page).crop != (-50, 25, 450, 775)
         uncrop_page_object(page, CROP, 0)
         assert page_geom(page).crop == pytest.approx((-50, 25, 450, 775), abs=1e-9)
+
+
+def test_a_cropped_page_moved_elsewhere_can_still_be_uncropped(tmp_path):
+    source = _source(tmp_path / "s.pdf", pages=3)
+    pages = [{"id": f"p{i}", "source": "s", "index": i, "rotate": 0, "w": 612, "h": 792,
+              **({"crop": CROP} if i == 0 else {})} for i in range(3)]
+    out = _export(tmp_path, source, pages, session=_session(pages))
+    with pikepdf.open(out, allow_overwriting_input=True) as pdf:
+        kids = list(pdf.Root.Pages.Kids)
+        pdf.Root.Pages.Kids = Array([kids[2], kids[0], kids[1]])
+        pdf.save(out)
+    result = session_store.clean_copy(str(out), str(tmp_path / "working.pdf"))
+    assert result["uncropped_pages"] == [1]
+    assert _geom(tmp_path / "working.pdf", 1).crop == pytest.approx((0, 0, 612, 792))

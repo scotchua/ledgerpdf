@@ -170,6 +170,13 @@ def _page_order_from_stamps(pdf: pikepdf.Pdf, session: dict) -> list[int] | None
     return [positions[stamp] for stamp in stamps]
 
 
+def _page_ids_in_file(pdf: pikepdf.Pdf, session: dict) -> list[str | None]:
+    """The saved page each page of the file still is, or None for one that cannot be told."""
+    stamps = [str(page.obj[WPT_PAGE]) if WPT_PAGE in page.obj else None for page in pdf.pages]
+    ids = [page.get("id") if isinstance(page, dict) else None for page in session.get("pages", [])]
+    return [stamp if stamps.count(stamp) == 1 and ids.count(stamp) == 1 else None for stamp in stamps]
+
+
 def page_geometry_fingerprint(pdf: pikepdf.Pdf, saved_order: list[int] | None = None) -> str:
     """Structural fingerprint of the page grid that marks are anchored to.
 
@@ -1619,6 +1626,14 @@ def read_session(pdf: pikepdf.Pdf) -> dict:
         saved_pages = best["session"]["pages"]
         best["session"] = {**best["session"], "pages": [saved_pages[index] for index in saved_order]}
     actual = page_geometry_fingerprint(pdf, saved_order)
+    # Pages were replaced or repeated: say which sheets are still known, so the
+    # caller keeps marks off the others.
+    page_ids = _page_ids_in_file(pdf, best["session"]) if saved_order == [] else None
+    in_file = best["session"]
+    if page_ids is not None:
+        saved_by_id = {page["id"]: page for page in in_file["pages"] if isinstance(page, dict) and "id" in page}
+        in_file = {**in_file, "pages": [saved_by_id[pid] if pid else {"id": f"unknown page {index}"}
+                                        for index, pid in enumerate(page_ids)]}
     changed_evidence_page_ids: list[str] = []
     changed_linked_page_ids: list[str] = []
     if best["payload_intact"]:
@@ -1644,7 +1659,7 @@ def read_session(pdf: pikepdf.Pdf) -> dict:
         text_targets = linked | (signed if envelope.get(EVIDENCE_SIGNED_KEY) is True else
                                  {pid for pid in signed if isinstance(expected, dict) and pid in expected})
         if pdf_bytes is not None:
-            measured = _evidence_text_fingerprints(pdf, best["session"], _pdf_bytes=pdf_bytes)
+            measured = _evidence_text_fingerprints(pdf, in_file, _pdf_bytes=pdf_bytes)
         else:
             measured = {}
         # Missing envelope evidence on a claimed linked page fails closed for
@@ -1668,7 +1683,7 @@ def read_session(pdf: pikepdf.Pdf) -> dict:
                 changed |= signed
             else:
                 measured_visual = _evidence_visual_fingerprints(
-                    pdf, best["session"], _pdf_bytes=pdf_bytes
+                    pdf, in_file, _pdf_bytes=pdf_bytes
                 )
                 for pid in signed:
                     want = expected_visual.get(pid)
@@ -1685,7 +1700,7 @@ def read_session(pdf: pikepdf.Pdf) -> dict:
             if not isinstance(expected_widgets, dict):
                 changed |= signed
             else:
-                measured_widgets = _evidence_widget_fingerprints(pdf, best["session"])
+                measured_widgets = _evidence_widget_fingerprints(pdf, in_file)
                 for pid in signed:
                     want = expected_widgets.get(pid)
                     got = measured_widgets.get(pid)
@@ -1722,6 +1737,7 @@ def read_session(pdf: pikepdf.Pdf) -> dict:
         "changed_evidence_page_ids": changed_evidence_page_ids,
         "changed_linked_evidence_page_ids": changed_linked_page_ids,
         "written_by": envelope.get("written_by"),
+        **({"page_ids": page_ids} if page_ids is not None else {}),
         **({"session": best["session"]} if best["payload_intact"] else {}),
     }
 
@@ -1868,12 +1884,28 @@ def strip_embedded_session(pdf: pikepdf.Pdf) -> None:
         pass
 
 
+def file_sha256(held) -> str:
+    """The digest of an open file, whatever happens to its name meanwhile."""
+    held.seek(0)
+    digest = hashlib.sha256()
+    while block := held.read(1024 * 1024):
+        digest.update(block)
+    held.seek(0)
+    return digest.hexdigest()
+
+
+def _expect_bytes(held, expected: str | None) -> None:
+    if expected is not None and file_sha256(held) != expected:
+        raise ValueError("Another program changed this binder while it was opening. Open it again.")
+
+
 def _restore_cropped_pages(pdf: pikepdf.Pdf) -> list[int]:
     """Show pages cropped inside the binder whole again, and say which (0-based).
 
     The app applies the crop itself from the session, so it can still be changed
     or removed after a reopen. Only an intact session whose page geometry nobody
     has changed can say what the whole page was; otherwise the page stays as it is.
+    Pages another program moved are followed to their new place first.
     """
     for raw in (_read_catalog_attachment(pdf), _read_page_attachment(pdf)):
         try:
@@ -1889,16 +1921,19 @@ def _restore_cropped_pages(pdf: pikepdf.Pdf) -> list[int]:
             _validate_page_crops(pages, session.get("formatVersion", 0))
         except (UnicodeDecodeError, ValueError, KeyError, TypeError, AttributeError):
             continue
-        cropped = [index for index, page in enumerate(pages) if page.get("crop") is not None]
-        if not cropped or recorded != page_geometry_fingerprint(pdf):
+        order = _page_order_from_stamps(pdf, session)
+        if order == [] or recorded != page_geometry_fingerprint(pdf, order):
             return []
+        if order:
+            pages = [pages[index] for index in order]
+        cropped = [index for index, page in enumerate(pages) if page.get("crop") is not None]
         for index in cropped:
             uncrop_page_object(pdf.pages[index].obj, pages[index]["crop"], int(pages[index].get("rotate") or 0))
         return cropped
     return []
 
 
-def clean_copy(source: str, destination: str) -> dict:
+def clean_copy(source: str, destination: str, expected_sha256: str | None = None) -> dict:
     """Write `source` to `destination` with our marks and session removed.
 
     This is what the app renders from after opening a binder. The saved binder
@@ -1911,6 +1946,10 @@ def clean_copy(source: str, destination: str) -> dict:
 
     Annotations from the client's original PDF are preserved and still render,
     which is the behaviour the app has always had for source files.
+
+    With `expected_sha256`, a file that no longer holds the bytes the session was
+    read from is refused, so marks and pages always come from one version. The
+    same binder always gives the same bytes, which is how recovery knows them.
     """
     absolute = os.path.abspath(destination)
     directory = os.path.dirname(absolute)
@@ -1926,11 +1965,14 @@ def clean_copy(source: str, destination: str) -> dict:
         os.chmod(temporary, 0o600)
         with os.fdopen(fd, "w+b") as output:
             fd = -1
-            with pikepdf.open(source) as pdf:
-                uncropped = _restore_cropped_pages(pdf)
-                removed = strip_wpt_annotations(pdf)
-                strip_embedded_session(pdf)
-                pdf.save(output)
+            with open(source, "rb") as held:
+                _expect_bytes(held, expected_sha256)
+                with pikepdf.open(held) as pdf:
+                    uncropped = _restore_cropped_pages(pdf)
+                    removed = strip_wpt_annotations(pdf)
+                    strip_embedded_session(pdf)
+                    pdf.save(output, deterministic_id=True)
+                _expect_bytes(held, expected_sha256)
             output.flush()
             os.fsync(output.fileno())
         os.replace(temporary, absolute)

@@ -151,7 +151,9 @@ import {
   parseSession,
   parseAmount,
   recoverBinderAutosave,
+  keepKnownPages,
   rebindToBinder,
+  replacedPagesMessage,
   rotationTapeError,
   tapeFitError,
   tapeKeyPress,
@@ -2778,7 +2780,7 @@ export default function App(): React.JSX.Element {
           const own = session.sources.some((source) =>
             baseName(source.path).replace(/\.[^.]+$/, '').toLowerCase() === binderStem.toLowerCase())
           const stem = binderPath ? baseName(binderPath).replace(/\.pdf$/i, '') : own ? `${binderStem} binder` : binderStem
-          out = await window.wpt.chooseBinderOutput(binderPath ? `${stem} (editable copy).pdf` : `${stem}.pdf`)
+          out = await window.wpt.chooseBinderOutput(binderPath ? `${stem} (editable copy).pdf` : `${stem}.pdf`, true)
           if (!out) return
           if (revision !== liveRevision.current || documentId !== liveDocumentId.current ||
               session !== liveRefs.current.session || binderPath !== liveRefs.current.binderPath ||
@@ -2913,7 +2915,7 @@ export default function App(): React.JSX.Element {
       const sourceIds = new Set([...liveRefs.current.session.sources, ...next.sources].map(source => source.id))
       for (const id of sourceIds) forgetDoc(id)
       liveDocumentId.current = crypto.randomUUID()
-      window.wpt.documentReplaced()
+      window.wpt.documentReplaced(path)
       liveRefs.current.documentId = liveDocumentId.current
       past.current = []
       future.current = []
@@ -3103,8 +3105,9 @@ export default function App(): React.JSX.Element {
         await releaseFailedNext(res.path)
         return setStatus(`Cannot read ${baseName(res.path)} — ${plainError(probed.error, 'the file could not be read. It may be damaged.')}`)
       }
+      const known = keepKnownPages(parsed.session, res.pageIds)
       const rebound = rebindToBinder(
-        parsed.session,
+        known.session,
         probed.probe as ProbeWire,
         res.workingPath,
         baseName(res.path),
@@ -3124,7 +3127,7 @@ export default function App(): React.JSX.Element {
         if (!unchanged()) return cancelChanged(res.path)
         const recovery = recoverBinderAutosave(
           res.pendingAutosave,
-          parsed.session,
+          known.session,
           rebound.session,
           probed.probe as ProbeWire,
           res.workingPath,
@@ -3170,12 +3173,13 @@ export default function App(): React.JSX.Element {
       // Only tape-linked pages disable source jumps. A changed signed page shows
       // as a changed sign-off in Review instead.
       const changedEvidenceCount = res.changedLinkedEvidencePageIds.length
+      const lost = known.replaced ? replacedPagesMessage(known.replaced) : ''
 
       return commitOpen(
         nextSession,
         res.path,
         moved
-          ? `${recoveredAutosave ? 'Recovered unsaved changes in' : 'Opened'} ${baseName(res.path)} — WARNING: another program changed the pages since this was saved, so marks may no longer line up. Check before relying on them${recoveredAutosave ? ', then Save.' : '.'}${changedEvidenceCount ? ` ${changedEvidenceCount} affected source jump(s) are disabled until relinked; footing exceptions remain open.` : ''}`
+          ? `${recoveredAutosave ? 'Recovered unsaved changes in' : 'Opened'} ${baseName(res.path)} — WARNING: ${lost || `another program changed the pages since this was saved, so marks may no longer line up. Check before relying on them${recoveredAutosave ? ', then Save.' : '.'}`}${changedEvidenceCount ? ` ${changedEvidenceCount} affected source jump(s) are disabled until relinked; footing exceptions remain open.` : ''}`
           : recoveredAutosave
             ? `Recovered unsaved changes in ${baseName(res.path)} — review them, then Save to make them permanent.${notRestored}${changedEvidenceCount ? ` ${changedEvidenceCount} affected source jump(s) are disabled until relinked; footing exceptions remain open.` : ''}`
             : `Opened ${baseName(res.path)} — ${nextSession.pages.length} pages.${res.pagesReordered ? ' Another program changed the page order. Marks and tapes followed their pages.' : ''}${changedEvidenceCount ? ` ${changedEvidenceCount} affected source jump(s) are disabled until relinked; footing exceptions remain open.` : ''}`,

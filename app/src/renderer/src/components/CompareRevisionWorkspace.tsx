@@ -712,7 +712,7 @@ export function CompareRevisionWorkspace({
                                 <td><bdi dir="auto">{escapeCompareBidi(String(f.label ?? ''))}</bdi></td>
                                 <td>{escapeCompareBidi(String((f.beforeValue as Record<string, unknown> | null)?.rawText ?? '—'))}</td>
                                 <td>{escapeCompareBidi(String((f.afterValue as Record<string, unknown> | null)?.rawText ?? '—'))}</td>
-                                <td>{f.deltaCents ?? '—'}</td>
+                                <td>{f.deltaCentsExact ?? f.deltaCents ?? '—'}</td>
                                 <td>{String(f.waiverStatus ?? 'none')}</td>
                               </tr>
                             ))}

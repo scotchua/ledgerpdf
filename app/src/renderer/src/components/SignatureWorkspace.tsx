@@ -293,7 +293,7 @@ export function SignatureWorkspace({
                 <label>
                   Later changes{' '}
                   <select
-                    aria-label="DocMDP level"
+                    data-field="later-changes"
                     value={(result?.signatureCount ?? 0) > 0 ? '' : docMdpP}
                     disabled={busy || (result?.signatureCount ?? 0) > 0}
                     onChange={(e) => setDocMdpP(e.target.value as '' | '1' | '2' | '3')}

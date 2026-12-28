@@ -7,6 +7,7 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 from typing import Any
@@ -331,7 +332,7 @@ def _build_pdf_bytes(payload: dict[str, Any]) -> tuple[bytes, dict[str, int]]:
     for f in fin:
         bv = (f.get("beforeValue") or {}).get("rawText", "")
         av = (f.get("afterValue") or {}).get("rawText", "")
-        _row(f"{f.get('kind','')} | {f.get('label','')} | {bv} -> {av} | deltaCents={f.get('deltaCents','')}")
+        _row(f"{f.get('kind','')} | {f.get('label','')} | {bv} -> {av} | deltaCents={f.get('deltaCentsExact') or f.get('deltaCents','')}")
         written["financialFindings"] += 1
 
     # RF-9: Possible Year / Ambiguous Number Checks (kept strictly separate from confirmed findings)
@@ -447,10 +448,13 @@ def _build_xlsx_bytes(payload: dict[str, Any]) -> bytes:
     ws_fin = wb.create_sheet("FinancialFindings")
     ws_fin.append(["Kind", "Label", "Before Exact", "After Exact", "Delta Cents", "Numeric Value", "Waiver Status"])
     for f in payload["financialFindings"]:
-        dc = f.get("deltaCents")
+        exact = f.get("deltaCentsExact")
+        dc = int(exact) if isinstance(exact, str) and re.fullmatch(r"-?\d{1,400}", exact) else f.get("deltaCents")
         num_val = None
         if isinstance(dc, int) and len(str(abs(dc))) <= _MAX_SAFE_EXCEL_DIGITS:
             num_val = dc / 100.0
+        elif isinstance(dc, int):
+            dc = str(dc)  # Excel would round it
         ws_fin.append([
             excel_safe_str(f.get("kind", "")),
             excel_safe_str(f.get("label", "")),

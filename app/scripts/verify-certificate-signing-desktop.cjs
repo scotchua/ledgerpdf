@@ -285,7 +285,7 @@ async function run(win) {
     )
     const state = await evaluate(`(() => {
       const dlg = document.querySelector('[role="dialog"][aria-label="Digital Signatures"]');
-      const sel = dlg.querySelector('select[aria-label="DocMDP level"]');
+      const sel = dlg.querySelector('select[data-field="later-changes"]');
       const li = dlg.querySelector('li');
       return {
         dlgText: dlg.innerText,

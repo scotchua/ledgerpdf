@@ -94,6 +94,8 @@ export const revisionFinancialFindingSchema = z.object({
   beforeValue: z.record(z.string(), z.unknown()).nullable().optional(),
   afterValue: z.record(z.string(), z.unknown()).nullable().optional(),
   deltaCents: z.number().int().nullable().optional(),
+  /** Every digit, for a difference too long for a JavaScript number. */
+  deltaCentsExact: z.string().nullable().optional(),
   calculatedDiscrepancy: z.boolean().optional(),
   humanDisposition: z.unknown().nullable().optional(),
   priorWaiver: z.unknown().nullable().optional(),

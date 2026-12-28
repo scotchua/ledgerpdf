@@ -16,7 +16,7 @@ import re
 import tempfile
 from dataclasses import dataclass, field
 from datetime import date
-from decimal import Decimal
+from decimal import MAX_PREC, Context, Decimal
 from pathlib import Path
 from typing import Any
 
@@ -323,7 +323,7 @@ def _write_table_to_sheet(
                 pa = parse_financial_amount(raw)
                 figure = pa.amount if pa.state in ("verified_positive", "verified_negative", "verified_zero") else None
                 if figure is not None and pa.is_percent:
-                    figure = figure.scaleb(-2)
+                    figure = figure.scaleb(-2, Context(prec=MAX_PREC))
                 # Excel keeps 15 significant digits. A longer figure stays text, with every digit.
                 if figure is not None and Decimal(format(float(figure), ".15g")) != figure:
                     figure = None
