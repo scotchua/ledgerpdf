@@ -20,7 +20,6 @@ swiftc ipad/LedgerPDFReader/CalculatorTape.swift ipad/Tests/TapeVerifier.swift -
 mkdir "$work/Second"
 swift ipad/Tests/make_tape_statement.swift "$work/Statement.pdf"
 swift ipad/Tests/make_tape_statement.swift "$work/Second/Statement.pdf" --replacement
-cp "$work/Statement.pdf" "$work/ledgerpdf-reader-test.pdf"
 build=(xcodebuild -project ipad/LedgerPDFReader.xcodeproj -scheme LedgerPDFReader
     -configuration Debug -destination "platform=iOS Simulator,id=$sim"
     -derivedDataPath "$work/dd" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO)
@@ -29,7 +28,7 @@ xcrun simctl install "$sim" "$work/dd/Build/Products/Debug-iphonesimulator/Ledge
 documents() {
     echo "$(xcrun simctl get_app_container "$sim" org.ledgerpdf.reader data)/Documents"
 }
-files=(Statement.pdf Second/Statement.pdf ledgerpdf-reader-test.pdf)
+files=(Statement.pdf Second/Statement.pdf)
 dest="$(documents)"
 for file in "${files[@]}"; do
     if [[ -e "$dest/$file" ]]; then

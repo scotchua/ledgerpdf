@@ -451,6 +451,10 @@ struct ReaderView: View {
                     message = "Only local PDF files can be opened."
                     return
                 }
+                guard !showingImporter, !confirmReplacement else {
+                    message = "Finish choosing a PDF, then open the file again."
+                    return
+                }
                 open(url)
             }
             .task {
@@ -498,7 +502,7 @@ struct ReaderView: View {
                     if !wide {
                         Capsule().fill(.secondary).frame(width: 48, height: 5)
                             .frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
-                            .gesture(DragGesture().updating($dragOffset) { value, state, _ in
+                            .gesture(DragGesture(coordinateSpace: .named("tapeViewport")).updating($dragOffset) { value, state, _ in
                                 state = value.translation.height
                             }.onEnded { value in
                                 drawerShare = min(0.78, max(0.35, drawerShare - value.translation.height / height))
@@ -519,6 +523,7 @@ struct ReaderView: View {
                 .overlay(alignment: .leading) { if wide { Divider() } }
             }
         }
+        .coordinateSpace(name: "tapeViewport")
     }
 
     private func canvas(page: PDFPage, in pdf: LocalPDF) -> some View {
@@ -1020,7 +1025,20 @@ struct ReaderView: View {
         message = nil
     }
 
+    // A sheet can appear while the coordinated snapshot is being read.
+    // Never replace its document or present a discard alert behind it.
+    private func canReplaceDocument() -> Bool {
+        guard !showingLabels, !showingFooting, !showingInk, !showingComments,
+              pageLinksRequest == nil, !outlineSheet, !showingNoteDraft,
+              highlightRequest == nil, !noteBusy, !noteChecking else {
+            message = "Finish the current reader task, then open the PDF again."
+            return false
+        }
+        return true
+    }
+
     private func open(_ url: URL) {
+        guard canReplaceDocument() else { return }
         guard url.isFileURL else {
             message = "Only local PDF files can be opened."
             return
@@ -1040,6 +1058,7 @@ struct ReaderView: View {
                 opening = false
                 switch result {
                 case .success(let opened):
+                    guard canReplaceDocument() else { return }
                     guard opened.pageCount > 0 else {
                         message = "This PDF has no pages to read."
                         return

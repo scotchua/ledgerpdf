@@ -99,12 +99,14 @@ final class TapeGateTests: XCTestCase {
             canvas.frame.height < initialHeight - 20
         }
         let expandedHeight = canvas.frame.height
+        XCTAssertEqual(initialHeight - expandedHeight, 130, accuracy: 20)
         capture("Portrait tape drawer expanded", in: app)
 
         drag(handle, verticallyBy: 130)
         waitUntil("Dragging the drawer down restores visible PDF height") {
             canvas.frame.height > expandedHeight + 20
         }
+        XCTAssertEqual(canvas.frame.height, initialHeight, accuracy: 20)
         capture("Portrait tape drawer shortened", in: app)
 
         tap(field)

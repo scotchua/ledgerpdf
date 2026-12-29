@@ -153,6 +153,10 @@ xcodebuild -project ipad/LedgerPDFReader.xcodeproj -scheme LedgerPDFReader \
 xcrun simctl install "$sim_id" "$build_dir/Build/Products/Debug-iphonesimulator/LedgerPDFReader.app"
 container="$(xcrun simctl get_app_container "$sim_id" org.ledgerpdf.reader data)"
 cp /tmp/ledgerpdf-reader-test.pdf "$container/Documents/ledgerpdf-reader-test.pdf"
+# Tape tests use their own pair on a fresh synthetic simulator.
+mkdir -p "$container/Documents/Second"
+swift ipad/Tests/make_tape_statement.swift "$container/Documents/Statement.pdf"
+swift ipad/Tests/make_tape_statement.swift "$container/Documents/Second/Statement.pdf" --replacement
 cp /tmp/ledgerpdf-outline-test.pdf "$container/Documents/ledgerpdf-outline-test.pdf"
 cp /tmp/ledgerpdf-find-test.pdf "$container/Documents/ledgerpdf-find-test.pdf"
 cp /tmp/ledgerpdf-highlight-test.pdf "$container/Documents/ledgerpdf-highlight-test.pdf"

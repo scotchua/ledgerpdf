@@ -76,6 +76,7 @@ struct TapePanel: View {
                 typing = true
             } label: {
                 compactFigure("Stated", tape.stated, id: "tape.stated.value")
+                    .contentShape(Rectangle())
             }
             .disabled(tape.editing)
             .accessibilityIdentifier("tape.stated")
@@ -92,6 +93,7 @@ struct TapePanel: View {
                     .accessibilityIdentifier("tape.delta")
             }
             .frame(maxWidth: .infinity)
+            undoButton
             Button(action: close) {
                 Image(systemName: "xmark.circle.fill").frame(width: 44, height: 44)
             }.accessibilityLabel("Hide tape").accessibilityIdentifier("tape.close")
@@ -114,6 +116,14 @@ struct TapePanel: View {
         .frame(maxWidth: .infinity, minHeight: 44)
     }
 
+    private var undoButton: some View {
+        Button { tape.undo() } label: {
+            Image(systemName: "arrow.uturn.backward").frame(width: 44, height: 44)
+        }
+        .disabled(!tape.canUndo || tape.editing)
+        .accessibilityLabel("Undo tape change").accessibilityIdentifier("tape.undo")
+    }
+
     private var header: some View {
         HStack(spacing: 4) {
             VStack(alignment: .leading) {
@@ -121,11 +131,7 @@ struct TapePanel: View {
                 Text("Session only · Synthetic use").font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
-            Button { tape.undo() } label: {
-                Image(systemName: "arrow.uturn.backward").frame(width: 44, height: 44)
-            }
-            .disabled(!tape.canUndo || tape.editing)
-            .accessibilityLabel("Undo tape change").accessibilityIdentifier("tape.undo")
+            undoButton
             Button(action: close) {
                 Image(systemName: "xmark.circle.fill").frame(width: 44, height: 44)
             }

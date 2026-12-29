@@ -1,6 +1,6 @@
 import XCTest
 
-/// Seed the isolated simulator with make_tape_statement.swift under the reader fixture name.
+/// Seed the isolated simulator with make_tape_statement.swift as Statement.pdf.
 final class TapeUITests: XCTestCase {
     func testContinuousEntryAndWidthBoundary() {
         continueAfterFailure = false
@@ -24,6 +24,20 @@ final class TapeUITests: XCTestCase {
         }
         XCTAssertEqual(delta.label, "-1.00")
         XCTAssertTrue(app.staticTexts["Calculated below stated"].exists)
+        app.buttons["gate.narrow"].tap()
+        XCTAssertTrue(app.staticTexts["Below"].waitForExistence(timeout: 5))
+        XCTAssertEqual(delta.label, "-1.00")
+        XCTAssertTrue(app.buttons["tape.stated"].isHittable)
+        for (status, amount) in [("Balanced", "0.00"), ("Above", "+1.00")] {
+            field.typeText("1")
+            add.tap()
+            XCTAssertTrue(app.staticTexts[status].exists)
+            XCTAssertEqual(delta.label, amount)
+        }
+        app.buttons["tape.undo"].tap()
+        app.buttons["tape.undo"].tap()
+        XCTAssertEqual(delta.label, "-1.00")
+        app.buttons["gate.wide"].tap()
         app.buttons["tape.done"].tap()
         // The simulator starts fingers ~14 pt apart. A 2x synthesis ended at
         // 28 pt without activating the recognizer. Use a larger physical span.
@@ -48,7 +62,7 @@ final class TapeUITests: XCTestCase {
         continueAfterFailure = false
         XCUIDevice.shared.orientation = .landscapeLeft
         let app = XCUIApplication()
-        app.launchArguments = ["--reader-ui-fixture"]
+        app.launchArguments = ["--reader-tape-fixture"]
         app.launch()
         let open = app.buttons["reader.tape"]
         XCTAssertTrue(open.waitForExistence(timeout: 20))
@@ -87,6 +101,13 @@ final class TapeUITests: XCTestCase {
         capture("Wide balanced")
         app.buttons["tape.undo"].tap()
         XCUIDevice.shared.orientation = .portrait
+        let handle = app.descendants(matching: .any)["reader.tape.handle"]
+        XCTAssertTrue(handle.waitForExistence(timeout: 8))
+        let settled = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            app.frame.height > app.frame.width && handle.isHittable &&
+                app.scrollViews["reader.scrollView"].frame.maxY <= field.frame.minY
+        }, object: app)
+        wait(for: [settled], timeout: 8)
         XCTAssertEqual(delta.label, "+1.00")
         XCTAssertGreaterThan(app.scrollViews["reader.scrollView"].frame.height, 100)
         capture("Drawer discrepancy")
