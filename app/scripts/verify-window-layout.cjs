@@ -105,16 +105,20 @@ async function run(win) {
   const fit = () => js(`(() => { const e = document.querySelector('.sheet-scroll'), v = e.getBoundingClientRect()
     const s = document.querySelector('.page-slot.is-current').getBoundingClientRect()
     return { left: Math.round(s.left - v.left), right: Math.round(v.left + e.clientWidth - s.right) } })()`)
+  // The page refits on the next drawn frame, which a slow machine can hold back.
+  const settled = async (ok) => {
+    let now = await fit()
+    for (let i = 0; i < 200 && !ok(now); i++) { await delay(50); now = await fit() }
+    return now
+  }
   const inside = (f) => f.left >= 0 && f.right >= 0 && Math.abs(f.left - f.right) <= 2
   await js(`[...document.querySelectorAll('.zoom button')].find((b) => b.innerText.trim() === 'Fit W').click()`)
-  await delay(400)
-  let f = await fit()
+  let f = await settled((now) => inside(now) && now.left >= 15)
   check('Fit W keeps the whole page and its margins in view', inside(f) && f.left >= 15, f)
   for (let i = 0; i < 2; i++) { await click('[title^="Next page"]'); await delay(300) }
   menu('find')
   await until('!!document.querySelector(".binder-find-panel")')
-  await delay(500)
-  f = await fit()
+  f = await settled(inside)
   check('the page is centered after Find opens', inside(f), f)
 
   // ---- Find stays open underneath: nothing it draws may sit on a dialog
