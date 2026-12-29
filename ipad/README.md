@@ -126,6 +126,12 @@ pilot. LedgerPDF uses the installed Apple frameworks. Physical iPad, Apple
 Pencil, and third-party Files provider behavior await device testing.
 Ink copies use the same eligible source format and also decline output-intent PDFs.
 
+## Calculator Tape
+
+Choose **Calculator Tape** in an open PDF or use Shift–Command–T.
+The [synthetic tape prototype](CalculatorTape.md) is session-only.
+See the [iPad build roadmap and acceptance gates](ROADMAP.md).
+
 ## Reproduce the synthetic Simulator check
 
 The fixture generator uses the already installed Python test environment
@@ -155,7 +161,8 @@ cp "$note_fixtures/private.pdf" "$container/Documents/ledgerpdf-note-protected-t
 cp "$note_fixtures/ordinary.pdf" "$container/Documents/ledgerpdf-note-change-test.pdf"
 xcodebuild -project ipad/LedgerPDFReader.xcodeproj -scheme LedgerPDFReader \
   -configuration Debug -destination "id=$sim_id" -derivedDataPath "$build_dir" \
-  -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO test
+  -parallel-testing-enabled NO -skip-testing:ReaderUITests/TapeGateTests \
+  -skip-testing:ReaderUITests/TapeUITests CODE_SIGNING_ALLOWED=NO test
 ```
 
 The Debug-only `--reader-ui-fixture` launch opens that Documents file.

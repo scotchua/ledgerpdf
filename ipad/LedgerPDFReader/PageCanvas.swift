@@ -386,9 +386,11 @@ final class PDFPageCanvasView: UIView, UIScrollViewDelegate {
         scroll.frame = bounds
         if resetZoom || lastViewport != bounds.size {
             let oldMinimum = scroll.minimumZoomScale
-            let relativeZoom = oldMinimum > 0 ? scroll.zoomScale / oldMinimum : 1
+            let widthZoom = oldZoom * pageSize.width / max(lastViewport.width, 1)
             let heightOnlyResize = !resetZoom && lastViewport != .zero &&
                 abs(lastViewport.width - bounds.width) <= 1
+            // A docked inspector changes page width. Keep width-fit pages readable
+            // without discarding a user's manually zoomed position.
             let fittedToPage = abs(oldZoom - oldMinimum) <= max(0.001, oldMinimum * 0.001)
             let fitPage = min(bounds.width / pageSize.width, bounds.height / pageSize.height)
             let fitWidth = bounds.width / pageSize.width
@@ -396,8 +398,8 @@ final class PDFPageCanvasView: UIView, UIScrollViewDelegate {
             scroll.maximumZoomScale = max(8, fitWidth * 6)
             scroll.zoomScale = resetZoom ? min(fitWidth, scroll.maximumZoomScale)
                 : min(scroll.maximumZoomScale, max(scroll.minimumZoomScale,
-                                                   heightOnlyResize && !fittedToPage ? oldZoom :
-                                                   relativeZoom * scroll.minimumZoomScale))
+                                                   fittedToPage ? scroll.minimumZoomScale :
+                                                   heightOnlyResize ? oldZoom : widthZoom * fitWidth))
             resetZoom = false
             lastViewport = bounds.size
         }
@@ -439,6 +441,11 @@ final class PDFPageCanvasView: UIView, UIScrollViewDelegate {
 
     private func publishViewport() {
         viewportStore?.current = captureViewport()
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("--reader-tape-gates") {
+            scroll.accessibilityValue = viewportStore?.current.map { String(describing: $0.relativeZoom) }
+        }
+        #endif
     }
 
     private func pagePoint(_ point: CGPoint) -> CGPoint {
