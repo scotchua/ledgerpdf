@@ -155,7 +155,7 @@ function mockAdapter(behavior = async () => ({ status: 'submitted' })) {
 }
 
 /** The exact registration index.ts performs, with spies on the binder side. */
-function wire(app, print, { binders = [], timeoutMs = 3000, releaseBinder, cleanupPrint } = {}) {
+function wire(app, print, { binders = [], timeoutMs = 3000, saves = [], saveTimeoutMs, releaseBinder, cleanupPrint } = {}) {
   const quit = loadModule(quitTsPath)
   const calls = { release: [], cleanupPrint: 0 }
   quit.registerQuitCleanup(app, {
@@ -169,7 +169,9 @@ function wire(app, print, { binders = [], timeoutMs = 3000, releaseBinder, clean
       calls.cleanupPrint += 1
       await (cleanupPrint ?? print.mod.cleanupPendingPrintSpools)()
     },
-    timeoutMs
+    savesInProgress: () => saves,
+    timeoutMs,
+    ...(saveTimeoutMs ? { saveTimeoutMs } : {})
   })
   return calls
 }
@@ -371,6 +373,28 @@ async function main() {
     rmSync(print.exported[0] ? path.dirname(print.exported[0]) : workDir, { recursive: true, force: true })
   }
 
+  check('a save being written finishes first, even past the cleanup deadline')
+  {
+    let finishSave = () => {}
+    const save = new Promise((resolve) => { finishSave = resolve })
+    const app = makeApp()
+    let released = false
+    const calls = wire(app, makePrint(), { binders: ['/tmp/a.binder'], timeoutMs: 80, saves: [save],
+      releaseBinder: async () => { await save; released = true } })
+    app.quit()
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    assert.equal(app.exited, false, 'held while the save is written')
+    finishSave(true)
+    await waitExit(app, 'save finished')
+    assert.equal(released, true, 'the private copy and lock go after the save, before the exit')
+    assert.deepEqual(calls.release, ['/tmp/a.binder'])
+    const alone = makeApp()
+    wire(alone, makePrint(), { saves: [new Promise(() => {})], saveTimeoutMs: 80 })
+    alone.quit()
+    assert.equal(alone.exited, false, 'a save with no open binder holds the quit too')
+    await waitExit(alone, 'a save that never ends does not trap the person')
+  }
+
   check('a replaced spool folder is never removed, never reported cleaned up, and never wipes unrelated files')
   {
     let removals = 0
@@ -461,6 +485,7 @@ async function main() {
     assert.ok(/registerQuitCleanup\(app,/.test(indexSrc), 'index.ts registers the shared handler')
     assert.ok(/cleanupPrint:\s*cleanupPendingPrintSpools/.test(indexSrc), 'the handler runs the print cleanup')
     assert.ok(/hasPrintWork:/.test(indexSrc))
+    assert.ok(/savesInProgress:\s*\(\)\s*=>\s*\[\.\.\.exportsInProgress\]/.test(indexSrc), 'the quit waits for files being written')
     assert.equal(/app\.on\(\s*'will-quit',\s*\(event\)/.test(indexSrc), false, 'no second inline will-quit cleanup in index.ts')
     assert.equal(/quitCleanupDone/.test(indexSrc), false)
     assert.equal(/before-quit|will-quit|app\.on\(|app\.quit\(/.test(printSrc), false, 'print.ts has no quit hook')

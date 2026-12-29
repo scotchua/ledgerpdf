@@ -14,6 +14,8 @@
  */
 
 export const QUIT_CLEANUP_TIMEOUT_MS = 3000
+/** A save the person asked for gets to finish. The engine gives up on one after five minutes. */
+export const QUIT_SAVE_TIMEOUT_MS = 6 * 60_000
 
 export interface QuitEventLike {
   preventDefault(): void
@@ -29,12 +31,16 @@ export interface QuitCleanupDeps {
   /** Binders with a working copy or lease still held. Read when the quit commits. */
   openBinders: () => Iterable<string>
   releaseBinder: (binder: string) => Promise<unknown>
+  /** Files still being written. The quit waits for them before its short cleanup wait starts. */
+  savesInProgress?: () => Promise<unknown>[]
   /** True when a temporary print file (spool or private copy) is still tracked. */
   hasPrintWork: () => boolean
   /** Removes print files that are no longer in use. Must never touch one still in use. */
   cleanupPrint: () => Promise<unknown>
-  /** Longest total wait for all of the above. */
+  /** Longest wait for the cleanup, once nothing is being written. */
   timeoutMs?: number
+  /** Longest wait for files still being written. */
+  saveTimeoutMs?: number
 }
 
 /** Runs `work`, turning a synchronous throw or a rejection into a settled promise. */
@@ -48,15 +54,22 @@ const settle = (work: () => Promise<unknown>): Promise<void> =>
 
 /**
  * The `will-quit` listener. With nothing pending it does not touch the quit.
- * Otherwise it holds the quit once, runs every cleanup concurrently under one
- * deadline, then asks to quit again. A later `will-quit` (for example the one
- * that follows the quit request below) passes straight through.
+ * Otherwise it holds the quit once, lets files being written finish, runs every
+ * cleanup concurrently under one deadline, then asks to quit again. A later
+ * `will-quit` (for example the one that follows the quit request below) passes
+ * straight through.
  */
 export function createQuitCleanupHandler(
   app: Pick<QuitAppLike, 'quit'>,
   deps: QuitCleanupDeps
 ): (event: QuitEventLike) => void {
   const timeoutMs = deps.timeoutMs ?? QUIT_CLEANUP_TIMEOUT_MS
+  const saveTimeoutMs = deps.saveTimeoutMs ?? QUIT_SAVE_TIMEOUT_MS
+  const within = (work: Promise<unknown>, ms: number): Promise<void> => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const deadline = new Promise<void>((resolve) => { timer = setTimeout(resolve, ms) })
+    return Promise.race([work.then(() => undefined), deadline]).finally(() => clearTimeout(timer))
+  }
   let done = false
   let running = false
   return (event) => {
@@ -68,14 +81,16 @@ export function createQuitCleanupHandler(
     }
     let binders: string[] = []
     let printPending = false
+    let saves: Promise<unknown>[] = []
     try {
       binders = [...deps.openBinders()]
+      saves = deps.savesInProgress?.() ?? []
       printPending = deps.hasPrintWork()
     } catch {
       // An unreadable state must not trap the person in an app that will not quit.
       return
     }
-    if (binders.length === 0 && !printPending) return
+    if (binders.length === 0 && !printPending && saves.length === 0) return
     running = true
     // Hold the quit just long enough for the deletes to land; a sibling or a
     // print file left behind by a slow disk is what this handler exists to prevent.
@@ -84,12 +99,8 @@ export function createQuitCleanupHandler(
       ...binders.map((binder) => settle(() => deps.releaseBinder(binder))),
       printPending ? settle(() => deps.cleanupPrint()) : Promise.resolve()
     ])
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const deadline = new Promise<void>((resolve) => {
-      timer = setTimeout(resolve, timeoutMs)
-    })
-    void Promise.race([work, deadline]).then(() => {
-      if (timer) clearTimeout(timer)
+    const written = saves.length ? within(Promise.all(saves.map((save) => settle(() => save))), saveTimeoutMs) : undefined
+    void (written ? written.then(() => within(work, timeoutMs)) : within(work, timeoutMs)).then(() => {
       done = true
       running = false
       app.quit()

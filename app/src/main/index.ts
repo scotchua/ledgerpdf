@@ -360,10 +360,13 @@ const openWorkingCopies = new Map<string, string>()
  */
 const knownBinderBytes = new Map<string, string>()
 /**
- * The version on disk the person agreed to replace in the latest Save As
- * window. Only the save that window was opened for may use it.
+ * One Save As: the window that asked and the ticket that window made for it.
+ * Only the export carrying the same ticket may use the answer, once.
  */
-let agreedReplacement: { output: string; sha256: string } | undefined
+interface SaveAsAsk { ticket: string; windowId: number }
+let latestAsk: SaveAsAsk | undefined
+/** The version on disk the person agreed to replace in that Save As. */
+let agreedReplacement: (SaveAsAsk & { output: string; sha256: string }) | undefined
 const BINDER_CHANGED =
   'Another program changed this binder after you opened it, so LedgerPDF did not save over it. ' +
   'Use Save As with a new name to keep both versions.'
@@ -380,8 +383,54 @@ async function sha256OfFile(file: string): Promise<string | undefined> {
 /** binder path -> the cross-process lease held for as long as it is open. */
 const binderLocks = new Map<string, BinderLease>()
 const closingBinders = new Map<string, Promise<void>>()
-/** Working binders being written now. Closing one waits, so nobody opens the version about to be replaced. */
-const savesInProgress = new Map<string, Promise<unknown>>()
+/**
+ * An export from the moment it is asked for, before it has a lock, until its
+ * lock is settled. Closing or opening a binder waits for the ones that write it
+ * or read its working copy.
+ */
+interface ExportInProgress {
+  output: string
+  sources: Set<string>
+  /** Writes a working binder, not a copy to send. */
+  editable: boolean
+  windowId: number
+  windowClosed: boolean
+  /** Whether the file was written. Never rejects. */
+  done: Promise<boolean>
+  finish: (written: boolean) => void
+}
+const exportsInProgress = new Set<ExportInProgress>()
+
+/**
+ * Register an export. Call it before anything is awaited. `earlier` is what it
+ * must wait for: only work that began before it, so two can never wait for
+ * each other.
+ */
+function beginExport(output: string, sources: string[], editable: boolean, windowId: number):
+{ mine: ExportInProgress; earlier: Promise<unknown> } {
+  const earlier = Promise.all([
+    closingBinders.get(output)?.catch(() => {}),
+    ...[...exportsInProgress].filter((other) => other.output === output).map((other) => other.done)
+  ])
+  let settle = (_written: boolean): void => {}
+  const done = new Promise<boolean>((resolve) => { settle = resolve })
+  const mine: ExportInProgress = {
+    output, sources: new Set(sources), editable, windowId, windowClosed: false, done,
+    finish: (written) => { exportsInProgress.delete(mine); settle(written) }
+  }
+  exportsInProgress.add(mine)
+  return { mine, earlier }
+}
+
+/** Wait until nothing is writing or closing this binder, so opening it reads the version that stays. */
+async function binderSettled(absolute: string): Promise<void> {
+  for (;;) {
+    const busy = closingBinders.get(absolute) ??
+      [...exportsInProgress].find((other) => other.output === absolute)?.done
+    if (!busy) return
+    await busy
+  }
+}
 
 // Only an editable Save to the exact leased path can reuse its lease.
 // A different name for that file would acquire an independent lock.
@@ -412,8 +461,6 @@ async function assertBinderDestination(output: string, editable: boolean, source
 
 async function claimBinder(binder: string): Promise<{ lease: BinderLease; acquired: boolean }> {
   const absolute = path.resolve(binder)
-  const closing = closingBinders.get(absolute)
-  if (closing) await closing
   const existing = binderLocks.get(absolute)
   if (existing) return { lease: existing, acquired: false }
   const lease = await acquireBinderLock(absolute)
@@ -450,22 +497,29 @@ async function releaseBinder(binder: string, preserveAutosave = false): Promise<
   if (!openWorkingCopies.has(absolute) && !binderLocks.has(absolute)) return
   const working = openWorkingCopies.get(absolute)
   const copying = copiesInProgress.get(absolute)
-  const writing = savesInProgress.get(absolute)
   const lease = binderLocks.get(absolute)
+  const copy = working ?? workingCopyPathFor(absolute)
+  // These still need the working copy, the lock or the version this binder was opened from.
+  const writing = [...exportsInProgress].filter((other) => other.output === absolute || other.sources.has(copy))
   const keepAutosave = preserveAutosave || unfinishedOpens.has(absolute)
   openWorkingCopies.delete(absolute)
   unfinishedOpens.delete(absolute)
-  knownBinderBytes.delete(absolute)
   if (agreedReplacement?.output === absolute) agreedReplacement = undefined
-  const removeCopy = (file: string): Promise<void> => rm(file, { force: true }).catch(() => {})
-  const cleanup = Promise.all([
-    writing?.catch(() => {}),
-    copying ? copying.catch(() => {}).then(() => removeCopy(workingCopyPathFor(absolute)))
-      : working ? removeCopy(working) : Promise.resolve(),
-    orderRecovery(absolute, async () => {
-      if (!keepAutosave) await rm(binderRecoveryPathFor(absolute), { force: true }).catch(() => {})
-    })
-  ]).then(() => lease && releaseBinderLease(lease))
+  const cleanup = (async () => {
+    // A save that failed with no window left to say so leaves its autosave, so the next open offers the work.
+    const written = await Promise.all(writing.map((other) => other.done))
+    const lost = writing.some((other, i) => other.editable && !written[i])
+    await Promise.all([
+      copying || working
+        ? Promise.resolve(copying).catch(() => {}).then(() => rm(copy, { force: true })).catch(() => {})
+        : undefined,
+      orderRecovery(absolute, async () => {
+        if (!keepAutosave && !lost) await rm(binderRecoveryPathFor(absolute), { force: true }).catch(() => {})
+      })
+    ])
+    knownBinderBytes.delete(absolute)
+    if (lease) await releaseBinderLease(lease)
+  })()
   closingBinders.set(absolute, cleanup)
   try {
     await cleanup
@@ -893,6 +947,7 @@ async function openBinderAt(target: string, window: WebContents): Promise<unknow
 
     let claimed: { lease: BinderLease; acquired: boolean }
     try {
+      await binderSettled(target)
       claimed = await claimBinder(target)
     } catch (error) {
       return { kind: 'error' as const, path: target, error: String((error as Error).message) }
@@ -1481,25 +1536,28 @@ function registerIpc(): void {
   })
 
   let testSaveIndex = 0
-  const chosen = async (abs: string, editable: boolean): Promise<string> => {
+  const chosen = async (abs: string, ask: SaveAsAsk | undefined): Promise<string> => {
     allowedOutputs.add(abs)
     // Picking the open binder's own name in the Save As window is the person's
     // yes to replacing the version that is on disk now. A copy to send is
     // refused at that name, so choosing it says nothing about the binder.
-    if (editable && knownBinderBytes.has(abs)) {
+    if (ask && knownBinderBytes.has(abs)) {
       const current = await sha256OfFile(abs)
-      if (current) agreedReplacement = { output: abs, sha256: current }
+      // Reading the file takes time. A later Save As, or this window closing, ends this one.
+      if (current && latestAsk === ask) agreedReplacement = { ...ask, output: abs, sha256: current }
     }
     return abs
   }
-  ipcMain.handle('dialog:saveBinderAs', async (_e, suggested: unknown, editable: unknown) => {
+  ipcMain.handle('dialog:saveBinderAs', async (_e, suggested: unknown, ticket: unknown) => {
     assertTrustedIpc(_e)
+    const ask = typeof ticket === 'string' && ticket ? { ticket, windowId: _e.sender.id } : undefined
+    latestAsk = ask
     agreedReplacement = undefined
     if (isDev && backgroundTest && process.env.WPT_DEV_BINDER_SAVE_SEQUENCE) {
       const choices: unknown = JSON.parse(process.env.WPT_DEV_BINDER_SAVE_SEQUENCE)
       const next = Array.isArray(choices) ? choices[testSaveIndex++] : null
       if (typeof next !== 'string' || !next) return null
-      return chosen(path.resolve(next), editable === true)
+      return chosen(path.resolve(next), ask)
     }
     if (isDev && backgroundTest && process.env.WPT_DEV_BOOKMARK_INDEX_SAVE) {
       const scripted = path.resolve(process.env.WPT_DEV_BOOKMARK_INDEX_SAVE)
@@ -1522,10 +1580,10 @@ function registerIpc(): void {
       filters: [{ name: 'PDF', extensions: ['pdf'] }]
     })
     if (res.canceled || !res.filePath) return null
-    return chosen(path.resolve(res.filePath), editable === true)
+    return chosen(path.resolve(res.filePath), ask)
   })
 
-  ipcMain.handle('engine:export', async (_e, spec: unknown, justChosen: unknown) => {
+  ipcMain.handle('engine:export', async (_e, spec: unknown, ticket: unknown) => {
     assertTrustedIpc(_e)
     // The yes ends with this attempt, whether or not it gets as far as writing.
     const agreed = agreedReplacement
@@ -1543,21 +1601,22 @@ function registerIpc(): void {
       return { ok: false, error: 'Invalid flatten setting.' }
     }
     const retain = s.session != null && !s.flatten
+    // Nothing above waits, so the window cannot close or reopen this binder unseen.
+    const { mine, earlier } = beginExport(output, sourcePaths, retain, _e.sender.id)
     let claimed: { lease: BinderLease; acquired: boolean }
     try {
+      await earlier
       await assertBinderDestination(output, retain, sourcePaths)
       claimed = await claimBinder(output)
     } catch (error) {
+      mine.finish(false)
       return { ok: false, error: String((error as Error).message) }
     }
     let result: Awaited<ReturnType<typeof runEngine>>
     let succeeded = false
-    let finished = (): void => {}
-    const saving = new Promise<void>((resolve) => { finished = resolve })
-    if (retain) savesInProgress.set(output, saving)
     try {
-      const known = !retain ? undefined
-        : justChosen === true && agreed?.output === output ? agreed.sha256 : knownBinderBytes.get(output)
+      const agreedHere = agreed && agreed.ticket === ticket && agreed.windowId === mine.windowId && agreed.output === output
+      const known = !retain ? undefined : agreedHere ? agreed.sha256 : knownBinderBytes.get(output)
       // A binder that was moved or deleted is written again, unless another
       // file takes its name while this one is being made.
       const guard = known && (existsSync(output) ? { sha256: known } : { must_not_exist: true })
@@ -1577,9 +1636,8 @@ function registerIpc(): void {
     } finally {
       // A working binder keeps its lease until it is closed. Flattened copies
       // and failed Save As attempts need only a write-duration lock.
-      if (claimed.acquired && (!retain || !succeeded || _e.sender.isDestroyed())) await releaseBinderLease(claimed.lease)
-      if (savesInProgress.get(output) === saving) savesInProgress.delete(output)
-      finished()
+      if (claimed.acquired && (!retain || !succeeded || mine.windowClosed)) await releaseBinderLease(claimed.lease)
+      mine.finish(succeeded)
     }
     // A binder you just saved is one you will want back. A flattened copy is
     // not — it cannot be reopened for editing, so offering it later would be
@@ -2371,6 +2429,8 @@ function createWindow(): void {
 
   win.on('closed', () => {
     app.removeListener('before-quit', noteQuit)
+    if (latestAsk?.windowId === windowContentsId) latestAsk = undefined
+    for (const other of exportsInProgress) if (other.windowId === windowContentsId) other.windowClosed = true
     if (liveWindow !== win) return
     agentSessionCanonical.clear()
     // macOS keeps running with no window. The binder is closed either way, so
@@ -2520,7 +2580,8 @@ app.on('window-all-closed', () => {
 // same single bounded wait, so a print file is gone before the process exits
 // and a quit the person cancels leaves them alone. See quit-cleanup.ts.
 registerQuitCleanup(app, {
-  openBinders: () => new Set([...openWorkingCopies.keys(), ...binderLocks.keys()]),
+  openBinders: () => new Set([...openWorkingCopies.keys(), ...binderLocks.keys(), ...closingBinders.keys()]),
+  savesInProgress: () => [...exportsInProgress].map((one) => one.done),
   releaseBinder: (binder) => releaseBinder(binder),
   hasPrintWork: () => pendingPrintSpoolCount() > 0 || pendingPrivateCopyCount() > 0,
   cleanupPrint: cleanupPendingPrintSpools

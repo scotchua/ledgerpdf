@@ -19,9 +19,10 @@ if (!process.versions.electron) {
     fs.copyFileSync('../spike/fixtures/fixture_b.pdf', pdf)
     const binder = path.join(dir, 'Binder.pdf')
     const result = require('node:child_process').spawnSync(electron, [__filename], {
-      stdio: 'inherit', timeout: 150000, killSignal: 'SIGKILL',
+      stdio: 'inherit', timeout: 240000, killSignal: 'SIGKILL',
       env: { ...process.env, GUARD_DIR: dir, WPT_DEV_SHOW_WINDOW: '0', WPT_DEV_OPEN: pdf,
-        WPT_DEV_BINDER_SAVE_SEQUENCE: JSON.stringify([binder, binder, binder, binder, binder, path.join(dir, 'Slow.pdf')]),
+        WPT_DEV_BINDER_SAVE_SEQUENCE: JSON.stringify([binder, binder, binder, binder, binder,
+          ...['Slow', 'New', 'Yes', 'Yes', 'Yes'].map((name) => path.join(dir, `${name}.pdf`))]),
         WPT_DEV_USERDATA: path.join(dir, 'profile'),
         ELECTRON_RENDERER_URL: pathToFileURL(path.resolve('out/renderer/index.html')).href }
     })
@@ -61,17 +62,127 @@ function holdSaves() {
   }
 }
 
+const wait = async (condition, tries = 200) => {
+  for (let i = 0; i < tries && !(await condition()); i++) await delay(50)
+}
+const nextWindow = async () => {
+  electron.app.emit('activate')
+  const [win] = electron.BrowserWindow.getAllWindows()
+  await wait(() => win.webContents.executeJavaScript('document.querySelectorAll(".page-slot").length === 3').catch(() => false))
+  return win
+}
+/** Call the app's bridge in a window, and keep the answer even if that window goes. */
+const ask = (win, call, ...args) =>
+  win.webContents.executeJavaScript(`window.wpt.${call}(...${JSON.stringify(args)})`)
+/** What a window sends to save the binder it has open, reading the binder's private copy. */
+const saveOf = (output, opened) => ({ output, sources: { s: opened.workingPath }, bookmarks: [], annotations: [],
+  pages: [{ id: 'only', source: 's', index: 0, rotate: 90 }], session: opened.session })
+
+/** A window closes while its Save As is still taking its lock, and a new window opens that name. */
+async function closedBeforeItsLock(dir, binder, check) {
+  const file = path.join(dir, 'New.pdf')
+  const lock = path.join(dir, '.New.wpt-lock')
+  fs.copyFileSync(binder, file)
+  const old = fs.readFileSync(file)
+  const first = await nextWindow()
+  const chmod = fs.promises.chmod
+  let locking = false
+  let unlock = () => {}
+  const gate = new Promise((resolve) => { unlock = resolve })
+  fs.promises.chmod = async (name, mode) => {
+    if (!locking && String(name).includes('.New.')) { locking = true; await gate }
+    return chmod(name, mode)
+  }
+  first.webContents.send('menu:action', 'save-as')
+  await wait(() => locking)
+  first.destroy()
+  const second = await nextWindow()
+  let opened
+  let read
+  ask(second, 'openBinder', file).then((got) => { read = fs.readFileSync(file); opened = got },
+    (error) => { opened = { error: String(error) } })
+  await delay(1500)
+  const early = opened
+  fs.promises.chmod = chmod
+  unlock()
+  await wait(() => opened && !fs.readFileSync(file).equals(old), 400)
+  await delay(500)
+  check('a binder whose Save As was still taking its lock opens as the version that was saved',
+    locking && !early && opened?.kind === 'binder' && !!read && !read.equals(old) && read.equals(fs.readFileSync(file)),
+    [locking, early?.kind, early?.error, opened?.kind, opened?.error])
+  check('and keeps its lock', fs.existsSync(lock))
+  await ask(second, 'releaseBinderPreservingAutosave', file).catch(() => {})
+  second.destroy()
+}
+
+/** A window closes just after Save. The save still needs the binder's private copy. */
+async function closedJustAfterSave(dir, binder, check) {
+  const file = path.join(dir, 'Private.pdf')
+  const sibling = (kind) => fs.readdirSync(dir).filter((name) => name.startsWith('.Private.') && name.includes(kind))
+  for (const stopped of [false, true]) {
+    fs.copyFileSync(binder, file)
+    const old = fs.readFileSync(file)
+    const win = await nextWindow()
+    const opened = await ask(win, 'openBinder', file)
+    await ask(win, 'documentReplaced', file)
+    fs.writeFileSync(path.join(dir, '.Private.wpt-recovery.json'), JSON.stringify({ session: {} }))
+    Object.assign(held, { on: true, pid: 0, done: false })
+    ask(win, 'exportBinder', saveOf(file, opened)).catch(() => {})
+    await wait(() => held.pid)
+    win.destroy()
+    await delay(1000)
+    if (held.pid) process.kill(held.pid, stopped ? 'SIGKILL' : 'SIGCONT')
+    await wait(() => held.done && !sibling('lock').length, 400)
+    await delay(300)
+    const changed = !fs.readFileSync(file).equals(old)
+    if (stopped) {
+      check('a save that fails after its window closed keeps the autosave', !changed && sibling('recovery').length === 1, sibling(''))
+    } else {
+      check('a save finishes when its window closes just after it', changed && !sibling('recovery').length, sibling(''))
+    }
+    check('and leaves no private copy or lock', !sibling('working').length && !sibling('lock').length, sibling(''))
+  }
+}
+
+/** A yes to replacing a file belongs to the window and the save it was given for. */
+async function lateYes(dir, binder, check) {
+  const file = path.join(dir, 'Yes.pdf')
+  fs.copyFileSync(binder, file)
+  const first = await nextWindow()
+  await ask(first, 'openBinder', file)
+  const stream = fs.createReadStream
+  let reading = false
+  let answer = () => {}
+  const gate = new Promise((resolve) => { answer = resolve })
+  fs.createReadStream = (name, ...rest) => {
+    if (reading || String(name) !== file) return stream(name, ...rest)
+    reading = true
+    const bytes = fs.readFileSync(file)
+    return (async function * () { await gate; yield bytes })()
+  }
+  ask(first, 'chooseBinderOutput', 'Yes.pdf', 'first').catch(() => {})
+  await wait(() => reading)
+  first.destroy()
+  const second = await nextWindow()
+  const opened = await ask(second, 'openBinder', file)
+  const outside = () => fs.appendFileSync(file, '\n% a newer version from another program\n')
+  outside()
+  await ask(second, 'chooseBinderOutput', 'Yes.pdf', 'second')
+  answer()
+  await delay(300)
+  const saved = await ask(second, 'exportBinder', saveOf(file, opened), 'second')
+  check('a closed window\'s late answer does not replace the yes given since', reading && saved.ok, saved.error)
+  outside()
+  await ask(second, 'chooseBinderOutput', 'Yes.pdf', 'third')
+  const other = await ask(second, 'exportBinder', saveOf(file, opened), 'second')
+  check('a yes counts only for the save it was given for', !other.ok && /Another program changed/.test(other.error), other)
+  fs.createReadStream = stream
+  await ask(second, 'releaseBinderPreservingAutosave', file)
+  second.destroy()
+}
+
 /** A window closes while its save is still being written, and a new window opens that binder. */
 async function saveOutlivesItsWindow(dir, binder, check) {
-  const wait = async (condition, tries = 200) => {
-    for (let i = 0; i < tries && !(await condition()); i++) await delay(50)
-  }
-  const nextWindow = async () => {
-    electron.app.emit('activate')
-    const [win] = electron.BrowserWindow.getAllWindows()
-    await wait(() => win.webContents.executeJavaScript('document.querySelectorAll(".page-slot").length === 3').catch(() => false))
-    return win
-  }
   const slow = path.join(dir, 'Slow.pdf')
   const lock = path.join(dir, '.Slow.wpt-lock')
   fs.copyFileSync(binder, slow)
@@ -156,7 +267,7 @@ async function run(win) {
   const digest = (bytes) => require('node:crypto').createHash('sha256').update(bytes).digest('hex')
   const autosaved = () => { try { return JSON.parse(fs.readFileSync(recovery, 'utf8')) } catch { return {} } }
   await until('an autosave', () => autosaved().session)
-  await js('window.wpt.chooseBinderOutput("Binder.pdf", true)')
+  await js('window.wpt.chooseBinderOutput("Binder.pdf", "a ticket")')
   const refused = await js(`window.wpt.exportBinder({ output: ${JSON.stringify(binder)}, sources: {}, pages: [], session: {} })`)
   const written = autosaved().savedAt
   act('rotate-right')
@@ -169,7 +280,7 @@ async function run(win) {
     fs.readFileSync(binder).equals(newer) && /Another program changed this binder/.test(await status()), await status())
 
   // ---- a yes whose save never starts, because the work changed meanwhile, is not kept for a later one
-  await js('window.wpt.chooseBinderOutput("Binder.pdf", true)')
+  await js('window.wpt.chooseBinderOutput("Binder.pdf", "another ticket")')
   act('rotate-right')
   await says('Rotated')
   act('save')
@@ -272,6 +383,9 @@ async function run(win) {
     check('closing the window removes working copies and locks, and keeps work nobody has seen',
       JSON.stringify(siblings().sort()) === JSON.stringify(kept), siblings())
     await saveOutlivesItsWindow(dir, binder, check)
+    await closedBeforeItsLock(dir, binder, check)
+    await closedJustAfterSave(dir, binder, check)
+    await lateYes(dir, binder, check)
   }
   assert.deepEqual(failures, [])
 }

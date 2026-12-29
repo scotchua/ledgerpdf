@@ -515,13 +515,13 @@ const api = {
   redactionBatchSave: (sourceId: string, batchId: string): Promise<ExtractSaved | null> =>
     ipcRenderer.invoke('redactionBatch:save', sourceId, batchId),
 
-  /** `editable` marks a Save As of the binder itself, not a copy to send. */
-  chooseBinderOutput: (suggested: string, editable = false): Promise<string | null> =>
-    ipcRenderer.invoke('dialog:saveBinderAs', suggested, editable),
+  /** A `ticket` marks a Save As of the binder itself, not a copy to send. Make a new one each time. */
+  chooseBinderOutput: (suggested: string, ticket?: string): Promise<string | null> =>
+    ipcRenderer.invoke('dialog:saveBinderAs', suggested, ticket),
 
-  /** `justChosen` says the person picked this name in the save window for this very save. */
-  exportBinder: (spec: unknown, justChosen = false): Promise<{ ok: boolean; result?: unknown; error?: string }> =>
-    ipcRenderer.invoke('engine:export', spec, justChosen),
+  /** The `ticket` of the Save As that picked this name for this very save, if one did. */
+  exportBinder: (spec: unknown, ticket?: string): Promise<{ ok: boolean; result?: unknown; error?: string }> =>
+    ipcRenderer.invoke('engine:export', spec, ticket),
 
   /**
    * Open a saved binder, or an older `.wptsession.json` so it can be converted.

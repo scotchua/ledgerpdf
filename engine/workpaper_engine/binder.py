@@ -675,8 +675,11 @@ def _publish_new(temporary: Path, output: Path) -> None:
             finally:
                 os.close(descriptor)
             try:
-                if os.path.lexists(output) and os.lstat(output).st_size:
-                    raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(output))
+                # An empty file can be another program's too, so its size alone proves nothing.
+                if os.path.lexists(output):
+                    found = os.lstat(output)
+                    if found.st_size or not os.path.samestat(found, reserved):
+                        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(output))
                 os.replace(temporary, output)
             except BaseException:
                 _drop_reservation(output, reserved)
