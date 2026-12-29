@@ -6,6 +6,8 @@ struct LedgerPDFReaderApp: App {
         WindowGroup {
             #if DEBUG
             let fixtures = [
+                ("--reader-tape-gates", "Statement.pdf"),
+                ("--reader-tape-fixture", "Statement.pdf"),
                 ("--reader-ui-fixture", "ledgerpdf-reader-test.pdf"),
                 ("--reader-page-links-fixture", "ledgerpdf-page-links-test.pdf"),
                 ("--reader-tape-links-fixture", "ledgerpdf-tape-links-test.pdf"),
