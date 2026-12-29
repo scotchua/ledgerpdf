@@ -22,7 +22,7 @@ if (!process.versions.electron) {
       stdio: 'inherit', timeout: 240000, killSignal: 'SIGKILL',
       env: { ...process.env, GUARD_DIR: dir, WPT_DEV_SHOW_WINDOW: '0', WPT_DEV_OPEN: pdf,
         WPT_DEV_BINDER_SAVE_SEQUENCE: JSON.stringify([binder, binder, binder, binder, binder,
-          ...['Slow', 'New', 'Yes', 'Yes', 'Yes'].map((name) => path.join(dir, `${name}.pdf`))]),
+          ...['Slow', 'New', 'Yes', 'Yes', 'Yes', 'Copy', 'Copy', 'Copy'].map((name) => path.join(dir, `${name}.pdf`))]),
         WPT_DEV_USERDATA: path.join(dir, 'profile'),
         ELECTRON_RENDERER_URL: pathToFileURL(path.resolve('out/renderer/index.html')).href }
     })
@@ -178,6 +178,40 @@ async function lateYes(dir, binder, check) {
   check('a yes counts only for the save it was given for', !other.ok && /Another program changed/.test(other.error), other)
   fs.createReadStream = stream
   await ask(second, 'releaseBinderPreservingAutosave', file)
+  second.destroy()
+}
+
+/** A copy to send never replaces a binder saved at its name after the name was picked. */
+async function copyMeetsBinder(dir, binder, check) {
+  const file = path.join(dir, 'Copy.pdf')
+  const source = path.join(dir, 'CopySource.pdf')
+  fs.copyFileSync(binder, source)
+  const first = await nextWindow()
+  const mine = saveOf(file, await ask(first, 'openBinder', source))
+  await ask(first, 'chooseBinderOutput', 'Copy.pdf', 'a ticket')
+  Object.assign(held, { on: true, pid: 0, done: false })
+  ask(first, 'exportBinder', mine, 'a ticket').catch(() => {})
+  await wait(() => held.pid)
+  first.destroy()
+  const second = await nextWindow()
+  const other = path.join(dir, 'Another.pdf')
+  fs.copyFileSync(binder, other)
+  const opened = await ask(second, 'openBinder', other)
+  const { session: _none, ...flat } = saveOf(file, opened)
+  const copy = { ...flat, flatten: true }
+  await ask(second, 'chooseBinderOutput', 'Copy.pdf')
+  const sending = ask(second, 'exportBinder', copy)
+  await delay(500)
+  process.kill(held.pid, 'SIGCONT')
+  const refused = await sending
+  const kept = await ask(second, 'openBinder', file)
+  check('a copy to send does not replace the binder saved at that name meanwhile',
+    !refused.ok && /after you chose it/.test(refused.error) && kept?.kind === 'binder', [refused.error, kept?.kind])
+  await ask(second, 'releaseBinderPreservingAutosave', file).catch(() => {})
+  await ask(second, 'chooseBinderOutput', 'Copy.pdf')
+  const agreed = await ask(second, 'exportBinder', copy)
+  check('a copy still replaces the file the person agreed to replace', agreed.ok, agreed.error)
+  await ask(second, 'releaseBinderPreservingAutosave', other)
   second.destroy()
 }
 
@@ -386,6 +420,7 @@ async function run(win) {
     await closedBeforeItsLock(dir, binder, check)
     await closedJustAfterSave(dir, binder, check)
     await lateYes(dir, binder, check)
+    await copyMeetsBinder(dir, binder, check)
   }
   assert.deepEqual(failures, [])
 }

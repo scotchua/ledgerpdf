@@ -675,11 +675,14 @@ def _publish_new(temporary: Path, output: Path) -> None:
             finally:
                 os.close(descriptor)
             try:
-                # An empty file can be another program's too, so its size alone proves nothing.
-                if os.path.lexists(output):
+                # Fill only the reservation itself. If it is gone, or another program's
+                # file (even an empty one) is there, the name is no longer ours.
+                try:
                     found = os.lstat(output)
-                    if found.st_size or not os.path.samestat(found, reserved):
-                        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(output))
+                except FileNotFoundError:
+                    found = None
+                if found is None or found.st_size or not os.path.samestat(found, reserved):
+                    raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(output))
                 os.replace(temporary, output)
             except BaseException:
                 _drop_reservation(output, reserved)

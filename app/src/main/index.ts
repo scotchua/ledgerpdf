@@ -228,8 +228,12 @@ function requestOpen(target: string): void {
 
 app.on('open-file', (event, filePath) => {
   event.preventDefault()
-  requestOpen(path.resolve(filePath))
+  const target = path.resolve(filePath)
+  if (!quitCleanup.reopenLater(target)) requestOpen(target)
 })
+
+/** Marks a start this app asked for itself, so macOS reads the file to open from argv too. */
+const STARTED_AGAIN = '--started-again'
 
 /**
  * Windows and Linux hand a double-clicked file to a COLD launch in argv —
@@ -239,7 +243,7 @@ app.on('open-file', (event, filePath) => {
  * the app already running and takes the warm path, which worked.
  * (Same class as the two bugs commented further down at the recents fix.)
  */
-if (process.platform !== 'darwin' && !packageSmoke) {
+if ((process.platform !== 'darwin' || process.argv.includes(STARTED_AGAIN)) && !packageSmoke) {
   const coldOpen = argvOpenTarget(process.argv)
   if (coldOpen) requestOpen(path.resolve(coldOpen))
 }
@@ -285,7 +289,8 @@ if (!packageSmoke) {
     app.on('second-instance', (_e, argv, workingDirectory) => {
       const target = argvOpenTarget(argv)
       // A relative path belongs to the SECOND launch's directory, not ours.
-      if (target) requestOpen(path.resolve(workingDirectory || process.cwd(), target))
+      const file = target ? path.resolve(workingDirectory || process.cwd(), target) : undefined
+      if (!quitCleanup.reopenLater(file) && file) requestOpen(file)
     })
   }
 }
@@ -367,6 +372,13 @@ interface SaveAsAsk { ticket: string; windowId: number }
 let latestAsk: SaveAsAsk | undefined
 /** The version on disk the person agreed to replace in that Save As. */
 let agreedReplacement: (SaveAsAsk & { output: string; sha256: string }) | undefined
+/**
+ * What was at the name picked for a copy to send: the bytes the person agreed
+ * to replace, or null for nothing. A binder saved there since is never replaced.
+ */
+const copyDestinations = new Map<string, string | null>()
+const DESTINATION_TAKEN =
+  'Another file was saved with this name after you chose it, so LedgerPDF did not replace it. Choose a different name.'
 const BINDER_CHANGED =
   'Another program changed this binder after you opened it, so LedgerPDF did not save over it. ' +
   'Use Save As with a new name to keep both versions.'
@@ -1538,10 +1550,16 @@ function registerIpc(): void {
   let testSaveIndex = 0
   const chosen = async (abs: string, ask: SaveAsAsk | undefined): Promise<string> => {
     allowedOutputs.add(abs)
+    if (!ask) {
+      copyDestinations.delete(abs)
+      const found = existsSync(abs) ? await sha256OfFile(abs) : null
+      if (found !== undefined) copyDestinations.set(abs, found)
+      return abs
+    }
     // Picking the open binder's own name in the Save As window is the person's
     // yes to replacing the version that is on disk now. A copy to send is
     // refused at that name, so choosing it says nothing about the binder.
-    if (ask && knownBinderBytes.has(abs)) {
+    if (knownBinderBytes.has(abs)) {
       const current = await sha256OfFile(abs)
       // Reading the file takes time. A later Save As, or this window closing, ends this one.
       if (current && latestAsk === ask) agreedReplacement = { ...ask, output: abs, sha256: current }
@@ -1603,6 +1621,8 @@ function registerIpc(): void {
     const retain = s.session != null && !s.flatten
     // Nothing above waits, so the window cannot close or reopen this binder unseen.
     const { mine, earlier } = beginExport(output, sourcePaths, retain, _e.sender.id)
+    const picked = retain ? undefined : copyDestinations.get(output)
+    if (!retain) copyDestinations.delete(output)
     let claimed: { lease: BinderLease; acquired: boolean }
     try {
       await earlier
@@ -1619,7 +1639,9 @@ function registerIpc(): void {
       const known = !retain ? undefined : agreedHere ? agreed.sha256 : knownBinderBytes.get(output)
       // A binder that was moved or deleted is written again, unless another
       // file takes its name while this one is being made.
-      const guard = known && (existsSync(output) ? { sha256: known } : { must_not_exist: true })
+      const guard = !retain
+        ? picked === undefined ? undefined : picked === null ? { must_not_exist: true } : { sha256: picked }
+        : known && (existsSync(output) ? { sha256: known } : { must_not_exist: true })
       const { output_guard: _notFromTheWindow, ...binder } = s
       result = await runEngine({ cmd: 'export', binder: { ...binder, output,
         ...(guard ? { output_guard: guard } : {}) } })
@@ -1630,8 +1652,8 @@ function registerIpc(): void {
         const written = (result as { result?: { output_sha256?: unknown } }).result?.output_sha256
         if (typeof written === 'string') knownBinderBytes.set(output, written)
         else knownBinderBytes.delete(output)
-      } else if (!result.ok && known && /export destination (changed|appeared)/.test((result as EngineErr).error)) {
-        result = { ok: false, error: BINDER_CHANGED }
+      } else if (!result.ok && guard && /export destination (changed|appeared)/.test((result as EngineErr).error)) {
+        result = { ok: false, error: retain ? BINDER_CHANGED : DESTINATION_TAKEN }
       }
     } finally {
       // A working binder keeps its lease until it is closed. Flattened copies
@@ -2537,6 +2559,8 @@ app.whenReady().then(async () => {
     }
   }
   app.on('activate', () => {
+    // The app is only waiting for a save before it quits. It opens again after that.
+    if (quitCleanup.reopenLater()) return
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
   })
 })
@@ -2579,8 +2603,12 @@ app.on('window-all-closed', () => {
 // Temporary print files (the spool and the adapter's private copy) ride the
 // same single bounded wait, so a print file is gone before the process exits
 // and a quit the person cancels leaves them alone. See quit-cleanup.ts.
-registerQuitCleanup(app, {
+const quitCleanup = registerQuitCleanup(app, {
   openBinders: () => new Set([...openWorkingCopies.keys(), ...binderLocks.keys(), ...closingBinders.keys()]),
+  startAgain: (file) => app.relaunch({
+    args: [...(app.isPackaged ? [] : process.argv.slice(1).filter((arg) => arg !== STARTED_AGAIN && !argvOpenTarget(['', arg]))),
+      STARTED_AGAIN, ...(file ? [file] : [])]
+  }),
   savesInProgress: () => [...exportsInProgress].map((one) => one.done),
   releaseBinder: (binder) => releaseBinder(binder),
   hasPrintWork: () => pendingPrintSpoolCount() > 0 || pendingPrivateCopyCount() > 0,

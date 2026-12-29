@@ -276,6 +276,34 @@ def test_another_programs_empty_file_is_not_filled(tmp_path: Path, monkeypatch):
     assert not [p.name for p in tmp_path.iterdir() if p.name not in ("Binder.pdf", "source.pdf")]
 
 
+def test_a_reservation_that_is_gone_is_not_filled(tmp_path: Path, monkeypatch):
+    out = tmp_path / "Binder.pdf"
+    real_close, real_replace = os.close, os.replace
+    gone = []
+
+    def unsupported(_temporary, _output):
+        raise ValueError("this volume cannot do that")
+
+    def closed(descriptor):
+        real_close(descriptor)
+        if not gone and out.exists() and out.stat().st_size == 0:
+            out.unlink()
+            gone.append(True)
+
+    def replace(source, target):
+        if gone and Path(target) == out:
+            out.write_bytes(b"someone else's file")
+        real_replace(source, target)
+
+    monkeypatch.setattr(binder, "_publish_exclusively", unsupported)
+    monkeypatch.setattr(binder.os, "close", closed)
+    monkeypatch.setattr(binder.os, "replace", replace)
+    with pytest.raises(ValueError, match="export destination appeared"):
+        _binder(tmp_path, output_guard={"must_not_exist": True})
+    monkeypatch.undo()
+    assert gone and not out.exists()
+
+
 def test_a_volume_without_a_one_step_rename_still_saves(tmp_path: Path, monkeypatch):
     def unsupported(_temporary, _output):
         raise ValueError("this volume cannot do that")

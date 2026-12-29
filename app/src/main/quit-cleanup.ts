@@ -31,6 +31,8 @@ export interface QuitCleanupDeps {
   /** Binders with a working copy or lease still held. Read when the quit commits. */
   openBinders: () => Iterable<string>
   releaseBinder: (binder: string) => Promise<unknown>
+  /** Start the app again after this quit, because the person asked for it meanwhile. */
+  startAgain?: (file: string | undefined) => void
   /** Files still being written. The quit waits for them before its short cleanup wait starts. */
   savesInProgress?: () => Promise<unknown>[]
   /** True when a temporary print file (spool or private copy) is still tracked. */
@@ -41,6 +43,16 @@ export interface QuitCleanupDeps {
   timeoutMs?: number
   /** Longest wait for files still being written. */
   saveTimeoutMs?: number
+}
+
+export interface QuitCleanupHandler {
+  (event: QuitEventLike): void
+  /**
+   * Call before opening a window or a file. True means the quit is already
+   * committed, so open nothing: work started now would be cut off. The app
+   * starts again, with that file, once the quit is done.
+   */
+  reopenLater: (file?: string) => boolean
 }
 
 /** Runs `work`, turning a synchronous throw or a rejection into a settled promise. */
@@ -62,7 +74,7 @@ const settle = (work: () => Promise<unknown>): Promise<void> =>
 export function createQuitCleanupHandler(
   app: Pick<QuitAppLike, 'quit'>,
   deps: QuitCleanupDeps
-): (event: QuitEventLike) => void {
+): QuitCleanupHandler {
   const timeoutMs = deps.timeoutMs ?? QUIT_CLEANUP_TIMEOUT_MS
   const saveTimeoutMs = deps.saveTimeoutMs ?? QUIT_SAVE_TIMEOUT_MS
   const within = (work: Promise<unknown>, ms: number): Promise<void> => {
@@ -72,7 +84,9 @@ export function createQuitCleanupHandler(
   }
   let done = false
   let running = false
-  return (event) => {
+  let reopen = false
+  let reopenWith: string | undefined
+  const handler = (event: QuitEventLike): void => {
     if (done) return
     if (running) {
       // A second quit request while the one wait is open: keep waiting, never start a second cleanup.
@@ -103,13 +117,23 @@ export function createQuitCleanupHandler(
     void (written ? written.then(() => within(work, timeoutMs)) : within(work, timeoutMs)).then(() => {
       done = true
       running = false
+      if (reopen) deps.startAgain?.(reopenWith)
       app.quit()
     })
   }
+  return Object.assign(handler, {
+    reopenLater: (file?: string): boolean => {
+      if (running) {
+        reopen = true
+        reopenWith = file ?? reopenWith
+      }
+      return running || done
+    }
+  })
 }
 
 /** Registers the one committed-quit cleanup on the app. Returns the listener so tests can detach it. */
-export function registerQuitCleanup(app: QuitAppLike, deps: QuitCleanupDeps): (event: QuitEventLike) => void {
+export function registerQuitCleanup(app: QuitAppLike, deps: QuitCleanupDeps): QuitCleanupHandler {
   const handler = createQuitCleanupHandler(app, deps)
   app.on('will-quit', handler)
   return handler
