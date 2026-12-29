@@ -5,7 +5,16 @@ cd "$(dirname "$0")/../.."
 sim="${1:?Pass a dedicated booted iPad simulator UUID}"
 work="$(mktemp -d "${TMPDIR:-/tmp}/ledger-tape.XXXXXX")"
 echo "Evidence in $work"
-xcrun simctl list devices booted | grep -F "($sim) (Booted)" | grep -F iPad
+xcrun simctl list devices booted -j > "$work/devices.json"
+python3 - "$work/devices.json" "$sim" <<'PY'
+import json, sys
+with open(sys.argv[1]) as stream:
+    devices = json.load(stream)["devices"]
+if not any(d["udid"] == sys.argv[2] and d["state"] == "Booted"
+           and d.get("deviceTypeIdentifier", "").startswith("com.apple.CoreSimulator.SimDeviceType.iPad-")
+           for group in devices.values() for d in group):
+    sys.exit("Expected the UUID of a booted iPad simulator")
+PY
 swiftc ipad/LedgerPDFReader/CalculatorTape.swift ipad/Tests/TapeVerifier.swift -o "$work/check"
 "$work/check"
 mkdir "$work/Second"
