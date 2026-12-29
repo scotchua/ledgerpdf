@@ -26,7 +26,9 @@ struct TapePanel: View {
 
     var body: some View {
         GeometryReader { bounds in
-            let short = bounds.size.height < 300
+            // Keep ordinary entry stable during keyboard transitions. Only
+            // reserve extra space when the validation message needs it.
+            let short = bounds.size.height < (tape.problem == nil ? 234 : 300)
             VStack(spacing: 0) {
                 if !short {
                     header
@@ -231,7 +233,9 @@ struct TapePanel: View {
                 TextField("0.00", text: $tape.input)
                     .textFieldStyle(.roundedBorder).multilineTextAlignment(.trailing)
                     .font(.title3.monospacedDigit()).frame(minHeight: 44)
-                    .keyboardType(.decimalPad).focused($typing)
+                    // The iPad decimal popover intercepts Add after a
+                    // hardware shortcut. Use the signed numeric keyboard.
+                    .keyboardType(.numbersAndPunctuation).focused($typing)
                     .onSubmit(submit)
                     .accessibilityLabel("Amount").accessibilityIdentifier("tape.input")
                 if Locale.current.decimalSeparator != "." {
