@@ -32,15 +32,7 @@ struct TapePanel: View {
                     header
                     comparison
                 } else {
-                    HStack {
-                        Text("Calculated").font(.subheadline)
-                        Spacer()
-                        Text(tape.calculated.map { CalculatorTape.amount($0) } ?? "—")
-                            .monospacedDigit().accessibilityIdentifier("tape.total")
-                        Button(action: close) {
-                            Image(systemName: "xmark.circle.fill").frame(width: 44, height: 44)
-                        }.accessibilityLabel("Hide tape").accessibilityIdentifier("tape.close")
-                    }.padding(.horizontal, 8)
+                    compactComparison
                 }
                 ScrollViewReader { proxy in
                     ScrollView {
@@ -72,6 +64,54 @@ struct TapePanel: View {
         }
         .background(Color(uiColor: .secondarySystemGroupedBackground))
         .onChange(of: typing) { _, active in if active { onEntry() } }
+    }
+
+    // Keep all three figures together above the keyboard even when there is
+    // only room for one line of controls and the editor.
+    private var compactComparison: some View {
+        HStack(spacing: 4) {
+            compactFigure("Calculated", tape.calculated, id: "tape.total")
+            Button {
+                tape.begin(.stated)
+                typing = true
+            } label: {
+                compactFigure("Stated", tape.stated, id: "tape.stated.value")
+            }
+            .disabled(tape.editing)
+            .accessibilityIdentifier("tape.stated")
+            VStack(spacing: 1) {
+                HStack(spacing: 3) {
+                    if let difference = tape.difference {
+                        Image(systemName: difference == 0 ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                            .foregroundStyle(accent).accessibilityHidden(true)
+                    }
+                    Text(compactStatus).font(.caption)
+                }
+                Text(tape.difference.map { CalculatorTape.amount($0, signed: true) } ?? "—")
+                    .font(.subheadline.bold().monospacedDigit())
+                    .accessibilityIdentifier("tape.delta")
+            }
+            .frame(maxWidth: .infinity)
+            Button(action: close) {
+                Image(systemName: "xmark.circle.fill").frame(width: 44, height: 44)
+            }.accessibilityLabel("Hide tape").accessibilityIdentifier("tape.close")
+        }
+        .padding(.horizontal, 6)
+        .background(accent.opacity(0.12))
+    }
+
+    private var compactStatus: String {
+        guard let delta = tape.difference else { return "Difference" }
+        return delta == 0 ? "Balanced" : delta > 0 ? "Above" : "Below"
+    }
+
+    private func compactFigure(_ title: String, _ cents: Int64?, id: String) -> some View {
+        VStack(spacing: 1) {
+            Text(title).font(.caption)
+            Text(cents.map { CalculatorTape.amount($0) } ?? (id == "tape.total" ? "—" : "Unset"))
+                .font(.subheadline.bold().monospacedDigit()).accessibilityIdentifier(id)
+        }
+        .frame(maxWidth: .infinity, minHeight: 44)
     }
 
     private var header: some View {

@@ -125,6 +125,11 @@ final class TapeGateTests: XCTestCase {
                 && field.isHittable && submit.isHittable
         }
         XCTAssertEqual(field.value as? String, "4.75")
+        for item in [app.staticTexts["tape.total"], app.buttons["tape.stated"], app.staticTexts["tape.delta"]] {
+            XCTAssertTrue(item.exists)
+            XCTAssertTrue(app.frame.contains(item.frame))
+            XCTAssertLessThanOrEqual(item.frame.maxY, field.frame.minY)
+        }
         capture("Narrow reader with pending input", in: app)
 
         tap(app.buttons["gate.wide"])
