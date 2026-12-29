@@ -22,7 +22,7 @@ if (!process.versions.electron) {
       stdio: 'inherit', timeout: 240000, killSignal: 'SIGKILL',
       env: { ...process.env, GUARD_DIR: dir, WPT_DEV_SHOW_WINDOW: '0', WPT_DEV_OPEN: pdf,
         WPT_DEV_BINDER_SAVE_SEQUENCE: JSON.stringify([binder, binder, binder, binder, binder,
-          ...['Slow', 'New', 'Yes', 'Yes', 'Yes', 'Copy', 'Copy', 'Copy'].map((name) => path.join(dir, `${name}.pdf`))]),
+          ...['Slow', 'New', 'Yes', 'Yes', 'Yes', 'Copy', 'Copy', 'Copy', 'Copy', 'Copy'].map((name) => path.join(dir, `${name}.pdf`))]),
         WPT_DEV_USERDATA: path.join(dir, 'profile'),
         ELECTRON_RENDERER_URL: pathToFileURL(path.resolve('out/renderer/index.html')).href }
     })
@@ -211,6 +211,19 @@ async function copyMeetsBinder(dir, binder, check) {
   await ask(second, 'chooseBinderOutput', 'Copy.pdf')
   const agreed = await ask(second, 'exportBinder', copy)
   check('a copy still replaces the file the person agreed to replace', agreed.ok, agreed.error)
+  const read = fs.createReadStream
+  fs.createReadStream = (target, ...rest) => {
+    if (path.resolve(String(target)) === file) throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' })
+    return read(target, ...rest)
+  }
+  try { await ask(second, 'chooseBinderOutput', 'Copy.pdf') } finally { fs.createReadStream = read }
+  fs.copyFileSync(binder, file)
+  const unread = await ask(second, 'exportBinder', copy)
+  check('a copy is refused when the file picked for it could not be read',
+    !unread.ok && /could not check/.test(unread.error) && fs.readFileSync(file).equals(fs.readFileSync(binder)), unread.error)
+  await ask(second, 'chooseBinderOutput', 'Copy.pdf')
+  const again = await ask(second, 'exportBinder', copy)
+  check('picking the name again once it can be read works', again.ok, again.error)
   await ask(second, 'releaseBinderPreservingAutosave', other)
   second.destroy()
 }

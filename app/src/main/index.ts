@@ -375,10 +375,13 @@ let agreedReplacement: (SaveAsAsk & { output: string; sha256: string }) | undefi
 /**
  * What was at the name picked for a copy to send: the bytes the person agreed
  * to replace, or null for nothing. A binder saved there since is never replaced.
+ * A file that could not be read has no entry, and a copy without one is refused.
  */
 const copyDestinations = new Map<string, string | null>()
 const DESTINATION_TAKEN =
   'Another file was saved with this name after you chose it, so LedgerPDF did not replace it. Choose a different name.'
+const DESTINATION_UNREAD =
+  'LedgerPDF could not check the file that already has this name, so it did not replace it. Choose a different name.'
 const BINDER_CHANGED =
   'Another program changed this binder after you opened it, so LedgerPDF did not save over it. ' +
   'Use Save As with a new name to keep both versions.'
@@ -1583,8 +1586,7 @@ function registerIpc(): void {
       if (Number.isInteger(delay) && delay > 0 && delay <= 2_000) {
         await new Promise<void>(resolve => setTimeout(resolve, delay))
       }
-      allowedOutputs.add(scripted)
-      return scripted
+      return chosen(scripted, ask)
     }
     const name = typeof suggested === 'string' ? suggested : 'binder.pdf'
     const already = path.dirname(name)
@@ -1619,9 +1621,10 @@ function registerIpc(): void {
       return { ok: false, error: 'Invalid flatten setting.' }
     }
     const retain = s.session != null && !s.flatten
+    const picked = retain ? undefined : copyDestinations.get(output)
+    if (!retain && picked === undefined) return { ok: false, error: DESTINATION_UNREAD }
     // Nothing above waits, so the window cannot close or reopen this binder unseen.
     const { mine, earlier } = beginExport(output, sourcePaths, retain, _e.sender.id)
-    const picked = retain ? undefined : copyDestinations.get(output)
     if (!retain) copyDestinations.delete(output)
     let claimed: { lease: BinderLease; acquired: boolean }
     try {
@@ -1640,7 +1643,7 @@ function registerIpc(): void {
       // A binder that was moved or deleted is written again, unless another
       // file takes its name while this one is being made.
       const guard = !retain
-        ? picked === undefined ? undefined : picked === null ? { must_not_exist: true } : { sha256: picked }
+        ? typeof picked === 'string' ? { sha256: picked } : { must_not_exist: true }
         : known && (existsSync(output) ? { sha256: known } : { must_not_exist: true })
       const { output_guard: _notFromTheWindow, ...binder } = s
       result = await runEngine({ cmd: 'export', binder: { ...binder, output,
