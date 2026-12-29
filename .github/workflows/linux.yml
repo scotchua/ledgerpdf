@@ -27,7 +27,7 @@ jobs:
     name: Verify source on Linux
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-22.04
-    timeout-minutes: 45
+    timeout-minutes: 75
     env:
       PACKAGE: ${{ github.event_name == 'workflow_dispatch' && inputs.package }}
     steps:

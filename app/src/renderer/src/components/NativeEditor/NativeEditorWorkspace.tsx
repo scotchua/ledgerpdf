@@ -380,7 +380,6 @@ export function NativeEditorWorkspace({ binderPage = null, onClose, onUnsavedCha
           releaseSource(opened.sourceId)
         }
         if (seq === chooseSeqRef.current) {
-          openingBinderPageRef.current = false
           if (mountedRef.current) setInspectBusy(false)
         }
       }
@@ -389,6 +388,12 @@ export function NativeEditorWorkspace({ binderPage = null, onClose, onUnsavedCha
       chooseSeqRef.current += 1
     }
   }, [replaceSource, openAgain])
+
+  // Close works while the first page opens. It has to keep working until the
+  // finished page is on screen, or a click just before that is lost.
+  useLayoutEffect(() => {
+    if (!inspectBusy) openingBinderPageRef.current = false
+  })
 
   const choosePdf = async (): Promise<void> => {
     // A page still being read belongs to the open file, so it finishes before another can replace it.
