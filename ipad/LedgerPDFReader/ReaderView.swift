@@ -139,6 +139,7 @@ struct ReaderView: View {
                 #endif
                 if let pdf {
                     controls(for: pdf)
+                        .disabled(presentationBusy)
                     Divider()
                     if let page = pdf.document.page(at: currentPageIndex) {
                         GeometryReader { geometry in
@@ -178,7 +179,8 @@ struct ReaderView: View {
                     } description: {
                         Text("Choose a saved PDF on this iPad or in Files.")
                     } actions: {
-                        Button("Open PDF") { showingImporter = true }
+                        Button("Open PDF", action: choosePDF)
+                            .disabled(presentationBusy)
                             .buttonStyle(.borderedProminent)
                             .frame(minHeight: 44)
                             .accessibilityIdentifier("reader.openEmpty")
@@ -213,7 +215,7 @@ struct ReaderView: View {
                         Label("Outline", systemImage: "list.bullet.indent")
                             .frame(minWidth: 44, minHeight: 44)
                     }
-                    .disabled(pdf == nil)
+                    .disabled(pdf == nil || presentationBusy)
                     .keyboardShortcut("b", modifiers: .command)
                     .accessibilityFocused($outlineButtonFocused)
                     .accessibilityIdentifier("reader.outline.open")
@@ -225,7 +227,7 @@ struct ReaderView: View {
                         Label("Add note", systemImage: "note.text.badge.plus")
                             .frame(minWidth: 44, minHeight: 44)
                     }
-                    .disabled(pdf == nil || noteChecking || noteBusy || showingNoteDraft)
+                    .disabled(pdf == nil || presentationBusy)
                     .accessibilityIdentifier("reader.note.arm")
                 }
                 ToolbarItem(placement: .topBarTrailing) {
@@ -237,16 +239,15 @@ struct ReaderView: View {
                     } label: {
                         Label("Find", systemImage: "magnifyingglass")
                     }
-                    .disabled(pdf == nil)
+                    .disabled(pdf == nil || presentationBusy)
                     .keyboardShortcut("f", modifiers: .command)
                     .accessibilityIdentifier("reader.find.open")
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        showingImporter = true
-                    } label: {
+                    Button(action: choosePDF) {
                         Label("Open PDF", systemImage: "folder")
                     }
+                    .disabled(presentationBusy)
                     .keyboardShortcut("o", modifiers: .command)
                     .accessibilityIdentifier("reader.open")
                 }
@@ -266,6 +267,7 @@ struct ReaderView: View {
             .fileImporter(isPresented: $showingImporter, allowedContentTypes: [.pdf]) { result in
                 switch result {
                 case .success(let url):
+                    showingImporter = false
                     open(url)
                 case .failure(let error):
                     if (error as? CocoaError)?.code != .userCancelled {
@@ -451,10 +453,6 @@ struct ReaderView: View {
                     message = "Only local PDF files can be opened."
                     return
                 }
-                guard !showingImporter, !confirmReplacement else {
-                    message = "Finish choosing a PDF, then open the file again."
-                    return
-                }
                 open(url)
             }
             .task {
@@ -567,7 +565,7 @@ struct ReaderView: View {
                         onCancel: cancelFind, onSelect: selectFindMatch,
                         onPrevious: { stepFind(-1) }, onNext: { stepFind(1) },
                         onHighlight: {
-                            guard let pdf, let match = selectedFindMatch,
+                            guard !presentationBusy, let pdf, let match = selectedFindMatch,
                                   match.sourceSHA256 == pdf.sourceSHA256,
                                   match.physicalPageNumber == currentPageIndex + 1 else { return }
                             highlightRequest = HighlightRequest(match: match)
@@ -597,7 +595,7 @@ struct ReaderView: View {
     }
 
     private func openOutline() {
-        guard let pdf, !noteBusy, !showingNoteDraft else { return }
+        guard let pdf, !presentationBusy else { return }
         cancelNote()
         showingFind = false
         showingTape = false
@@ -742,8 +740,7 @@ struct ReaderView: View {
 
             Spacer(minLength: 4)
             Button {
-                guard !showingLabels, !showingComments, !showingImporter,
-                      !showingNoteDraft, highlightRequest == nil, !outlineSheet else { return }
+                guard !presentationBusy else { return }
                 pageEntryFocused = false
                 cancelNote()
                 showingFind = false
@@ -756,8 +753,7 @@ struct ReaderView: View {
             .buttonStyle(.plain)
             .accessibilityIdentifier("reader.ink.open")
             Button {
-                guard !showingInk, !showingLabels, !showingImporter, !showingNoteDraft,
-                      highlightRequest == nil, !outlineSheet else { return }
+                guard !presentationBusy else { return }
                 pageEntryFocused = false
                 showingFind = false
                 closeOutline(restoreFocus: false)
@@ -774,6 +770,7 @@ struct ReaderView: View {
             .accessibilityFocused($commentsButtonFocused)
             .accessibilityIdentifier("reader.comments.open")
             Button {
+                guard !presentationBusy else { return }
                 pageEntryFocused = false
                 showingFind = false
                 closeOutline(restoreFocus: false)
@@ -883,8 +880,7 @@ struct ReaderView: View {
                         .keyboardShortcut("r", modifiers: [.command, .shift])
                         .accessibilityIdentifier("reader.ruler.toggle")
                         Button {
-                            guard !showingInk, !showingLabels, !showingComments, !showingImporter,
-                                  !showingNoteDraft, highlightRequest == nil, !outlineSheet else { return }
+                            guard !presentationBusy else { return }
                             pageEntryFocused = false
                             showingFind = false
                             closeOutline(restoreFocus: false)
@@ -904,9 +900,7 @@ struct ReaderView: View {
                         .accessibilityFocused($pageLinksButtonFocused)
                         .accessibilityIdentifier("reader.links.open")
                         Button {
-                            guard !showingInk, !showingLabels, !showingComments, !showingImporter,
-                                  !showingNoteDraft, highlightRequest == nil, !outlineSheet,
-                                  pageLinksRequest == nil else { return }
+                            guard !presentationBusy else { return }
                             pageEntryFocused = false
                             showingFind = false
                             closeOutline(restoreFocus: false)
@@ -1025,12 +1019,23 @@ struct ReaderView: View {
         message = nil
     }
 
+    // One presenter per reader window, including hardware-keyboard commands.
+    private var presentationBusy: Bool {
+        opening || showingImporter || confirmReplacement || pendingReplacement != nil ||
+            showingLabels || showingFooting || showingInk || showingComments ||
+            pageLinksRequest != nil || outlineSheet || showingNoteDraft ||
+            highlightRequest != nil || noteBusy || noteChecking
+    }
+
+    private func choosePDF() {
+        guard !presentationBusy else { return }
+        showingImporter = true
+    }
+
     // A sheet can appear while the coordinated snapshot is being read.
     // Never replace its document or present a discard alert behind it.
     private func canReplaceDocument() -> Bool {
-        guard !showingLabels, !showingFooting, !showingInk, !showingComments,
-              pageLinksRequest == nil, !outlineSheet, !showingNoteDraft,
-              highlightRequest == nil, !noteBusy, !noteChecking else {
+        guard !presentationBusy else {
             message = "Finish the current reader task, then open the PDF again."
             return false
         }
@@ -1232,7 +1237,7 @@ struct ReaderView: View {
     }
 
     private func beginNote() {
-        guard let pdf, !noteChecking, !noteBusy else { return }
+        guard let pdf, !presentationBusy else { return }
         closeOutline(restoreFocus: false)
         cancelNote()
         noteChecking = true

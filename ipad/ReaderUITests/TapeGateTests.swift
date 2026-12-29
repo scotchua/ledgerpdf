@@ -41,6 +41,10 @@ final class TapeGateTests: XCTestCase {
         let discard = app.buttons["Discard and open"]
         tap(replace)
         XCTAssertTrue(keep.waitForExistence(timeout: 10))
+        // Reader shortcuts must never stack another presentation over this alert.
+        app.typeKey("l", modifierFlags: .command)
+        XCTAssertTrue(keep.isHittable)
+        XCTAssertTrue(discard.isHittable)
         capture("Same-name replacement asks before discarding", in: app)
         tap(keep)
         waitUntil("The replacement prompt closes") { !keep.exists }
@@ -65,7 +69,8 @@ final class TapeGateTests: XCTestCase {
         let fieldValue = field.value as? String
         XCTAssertTrue(fieldValue == nil || fieldValue == "" || fieldValue == field.placeholderValue)
         let undo = app.buttons["tape.undo"]
-        XCTAssertFalse(undo.exists && undo.isEnabled)
+        XCTAssertTrue(undo.exists)
+        XCTAssertFalse(undo.isEnabled)
         capture("Same-name replacement started with an empty tape", in: app)
     }
 

@@ -26,7 +26,7 @@ struct TapePanel: View {
 
     var body: some View {
         GeometryReader { bounds in
-            let short = bounds.size.height < 234
+            let short = bounds.size.height < 300
             VStack(spacing: 0) {
                 if !short {
                     header

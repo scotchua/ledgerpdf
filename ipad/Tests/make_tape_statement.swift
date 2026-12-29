@@ -1,4 +1,4 @@
-// swift ipad/Tests/make_tape_statement.swift /tmp/ledgerpdf-reader-test.pdf
+// swift ipad/Tests/make_tape_statement.swift /tmp/Statement.pdf
 import AppKit
 
 var paper = CGRect(x: 0, y: 0, width: 612, height: 792)
