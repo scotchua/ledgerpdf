@@ -59,7 +59,9 @@ import {
   nudgeBookmarkDepth,
   parseAmount,
   parseSession,
+  keepKnownPages,
   recoverBinderAutosave,
+  rotationTapeError,
   rebindToBinder,
   popTapeEntry,
   pushTapeEntry,
@@ -1212,8 +1214,10 @@ async function main(): Promise<number> {
     'error' in recoveredFromOriginalSources ? recoveredFromOriginalSources.error : ''
   )
 
-  const afterReopenMark = addMark(savedRebound, {
-    page: savedRebound.pages[1].id,
+  const reopenedOnce: Session = { ...savedRebound, sources: savedRebound.sources.map((source) => ({ ...source,
+    fingerprint: { sha256: 'a'.repeat(64), size: 1, mtime_ns: 1 } })) }
+  const afterReopenMark = addMark(reopenedOnce, {
+    page: reopenedOnce.pages[1].id,
     kind: 'tick',
     nx: 0.6,
     ny: 0.4,
@@ -1222,7 +1226,7 @@ async function main(): Promise<number> {
   const recoveredAfterReopen = recoverBinderAutosave(
     { session: afterReopenMark },
     s,
-    savedRebound,
+    reopenedOnce,
     recoveryProbe,
     recoveryProbe.path,
     'binder.pdf'
@@ -1233,27 +1237,187 @@ async function main(): Promise<number> {
     'error' in recoveredAfterReopen ? recoveredAfterReopen.error : ''
   )
 
-  const unsafeRecoveries: Array<[string, Session]> = [
-    ['reorder', movePages(s, [s.pages[0].id], s.pages.length)],
-    ['rotation', rotatePages(s, [s.pages[0].id], 90)],
-    ['page deletion', deletePages(s, [s.pages[0].id])],
-    ['bookmark change', addBookmark(s, s.pages[0].id, 'Unsaved bookmark').session]
-  ]
-  for (const [change, candidate] of unsafeRecoveries) {
-    const refused = recoverBinderAutosave(
-      { session: candidate },
-      s,
-      savedRebound,
-      recoveryProbe,
-      recoveryProbe.path,
-      'binder.pdf'
-    )
+  // --- recovery after the pages themselves changed. Page 1 carries a mark in
+  //     every case, and it must come back on page 1's own sheet.
+  const print = (sha256: string): Session['sources'][number]['fingerprint'] => ({ sha256, size: 1, mtime_ns: 1 })
+  const stampPrint = (session: Session, sha256: string): Session => ({ ...session,
+    sources: session.sources.map((source) => ({ ...source, fingerprint: print(sha256) })) })
+  const reopenedBinder = stampPrint(savedRebound, 'a'.repeat(64))
+  const recoverFrom = (candidate: Session, embedded = s): ReturnType<typeof recoverBinderAutosave> =>
+    recoverBinderAutosave({ session: candidate }, embedded, reopenedBinder, recoveryProbe, recoveryProbe.path, 'binder.pdf')
+  const [first, second] = s.pages.map((page) => page.id)
+  for (const [lineage, base] of [['first save', s], ['reopened', reopenedBinder]] as const) {
+    const ticked = addMark(base, { page: first, kind: 'tick', nx: 0.2, ny: 0.3, size: 14 }).session
+    const changes: Array<[string, Session, (next: Session) => boolean]> = [
+      ['a page turned', rotatePages(ticked, [second], 90), (next) => next.pages[1].rotate === 90 && next.pages[0].rotate === 0],
+      ['pages moved', movePages(ticked, [first], ticked.pages.length), (next) => next.pages.at(-1)!.id === first],
+      ['a page removed', deletePages(ticked, [second]), (next) => !next.pages.some((page) => page.id === second)],
+      ['a page cropped', { ...ticked, formatVersion: 16, pages: ticked.pages.map((page) => page.id === second
+        ? { ...page, crop: [0.1, 0.1, 0.9, 0.9] as [number, number, number, number] } : page) },
+        (next) => JSON.stringify(next.pages[1].crop) === '[0.1,0.1,0.9,0.9]'],
+      ['a bookmark added', addBookmark(ticked, first, 'Unsaved bookmark').session,
+        (next) => next.bookmarks?.some((bookmark) => bookmark.title === 'Unsaved bookmark') === true]
+    ]
+    for (const [change, candidate, holds] of changes) {
+      const got = recoverFrom(candidate)
+      check(
+        `autosave recovers everything after ${change} (${lineage})`,
+        'session' in got && !got.notRestored && holds(got.session) && got.session.marks?.[0].page === first &&
+          got.session.sources.length === 1 &&
+          got.session.pages.every((page) => page.source === 'binder' && page.index === s.pages.findIndex((own) => own.id === page.id)),
+        JSON.stringify('error' in got ? got.error : got.session.pages)
+      )
+    }
+  }
+  const turnedBeforeSave = rotatePages(s, [second], 90)
+  const turnedAgain = recoverFrom(rotatePages(turnedBeforeSave, [second], 90), turnedBeforeSave)
+  check(
+    'a turn already saved into the binder is not applied twice',
+    'session' in turnedAgain && turnedAgain.session.pages[1].rotate === 90,
+    JSON.stringify(turnedAgain)
+  )
+  const withAdded = addMark(addSource(s, { ...recoveryProbe, path: '/engagement/Added.pdf', n_pages: 1, pages: [recoveryProbe.pages[0]] }),
+    { page: first, kind: 'tick', nx: 0.2, ny: 0.3, size: 14 }).session
+  const partly = recoverFrom(withAdded)
+  check(
+    'pages added from another file are named, and the rest still comes back',
+    'session' in partly && partly.notRestored === 'one added page' && partly.session.marks?.length === 1 &&
+      partly.session.pages.length === s.pages.length,
+    JSON.stringify('error' in partly ? partly.error : partly.notRestored)
+  )
+  const stranger = { ...reopenedBinder, pages: reopenedBinder.pages.map((page, index, all) => ({ ...page, index: all.length - 1 - index })) }
+  check(
+    'an autosave whose page ids name other sheets is refused',
+    'error' in recoverFrom(stranger),
+    JSON.stringify(recoverFrom(stranger)).slice(0, 200)
+  )
+  // An older binder revision: the saved session and the autosave both name the
+  // same earlier working copy, so indexes point into that one, not the new file.
+  const olderCopy = stampPrint(savedRebound, 'b'.repeat(64))
+  const savedMoved = movePages(olderCopy, [first], olderCopy.pages.length)
+  const reboundMoved = stampPrint(rebindToBinder(savedMoved, recoveryProbe, recoveryProbe.path, 'binder.pdf').session, 'c'.repeat(64))
+  const movedThenTurned = recoverBinderAutosave({ session: rotatePages(savedMoved, [first], 90) }, savedMoved, reboundMoved,
+    recoveryProbe, recoveryProbe.path, 'binder.pdf')
+  check(
+    'an autosave from before the reopen maps through the order that was saved',
+    'session' in movedThenTurned && movedThenTurned.session.pages.at(-1)!.id === first &&
+      movedThenTurned.session.pages.at(-1)!.index === s.pages.length - 1 && movedThenTurned.session.pages.at(-1)!.rotate === 90,
+    JSON.stringify('error' in movedThenTurned ? movedThenTurned.error : movedThenTurned.session.pages)
+  )
+
+  // --- an autosave from another binder is never laid over this one
+  check(
+    'an autosave made from other bytes of the binder is refused',
+    [false, true].map((binderMatches) => 'error' in recoverBinderAutosave({ session: autosavedMark, binderMatches }, s,
+      savedRebound, recoveryProbe, recoveryProbe.path, 'binder.pdf')).join() === 'true,false'
+  )
+  const otherFile = { ...stampPrint(autosavedMark, 'd'.repeat(64)) }
+  check(
+    'an older autosave of other source files is refused even when its page ids match',
+    'error' in recoverFrom(otherFile, stampPrint(s, 'e'.repeat(64))) && 'session' in recoverFrom(otherFile, stampPrint(s, 'd'.repeat(64)))
+  )
+  check(
+    'an older autosave of another reopened binder is refused',
+    'error' in recoverFrom(stampPrint(afterReopenMark, 'f'.repeat(64)))
+  )
+
+  // --- unsaved renames and new targets of bookmarks the binder already holds
+  {
+    const marked = addBookmark(addBookmark(s, first, 'Cash').session, second, 'Loans').session
+    type Node = { title: string; page: string; children: Node[] }
+    const outline = (nodes: Node[]): ProbeWire['outline'] => nodes.map((node) => ({ title: node.title,
+      dest_page: marked.pages.findIndex((page) => page.id === node.page), children: outline(node.children) }))
+    const writtenProbe = { ...recoveryProbe, outline: outline(buildBookmarks(marked) as Node[]) }
+    const back = rebindToBinder(marked, writtenProbe, writtenProbe.path, 'binder.pdf').session
+    const flat = (nodes: Node[]): string[] => nodes.flatMap((node) => [`${node.title}>${node.page}`, ...flat(node.children)])
+    const recover = (candidate: Session): ReturnType<typeof recoverBinderAutosave> =>
+      recoverBinderAutosave({ session: candidate }, marked, back, writtenProbe, writtenProbe.path, 'binder.pdf')
+    const [cash, loans] = marked.bookmarks!.map((bookmark) => `u:${bookmark.id}`)
+    const edited = assignBookmarkPage(setBookmarkTitle(marked, cash, 'Cash and equivalents'), loans, first)
+    const got = recover(edited)
     check(
-      `autosave refuses unsafe ${change} recovery`,
-      'error' in refused && refused.error.includes('page order'),
-      'error' in refused ? refused.error : 'accepted'
+      'autosave recovers renamed and re-pointed bookmarks',
+      'session' in got && !got.notRestored &&
+        flat(buildBookmarks(got.session) as Node[]).sort().join() === flat(buildBookmarks(edited) as Node[]).sort().join(),
+      JSON.stringify('error' in got ? got.error : [got.notRestored, flat(buildBookmarks(got.session) as Node[])])
+    )
+    const deleted = recover(removeBookmark(marked, cash))
+    check('a deleted bookmark that comes back is reported',
+      'session' in deleted && deleted.notRestored === 'changes to existing bookmarks',
+      JSON.stringify('error' in deleted ? deleted.error : deleted.notRestored))
+    // A section owns the bookmarks after its page, so a new target for it also moves them.
+    const sectioned: Session = { ...marked, bookmarks: [...marked.bookmarks!,
+      { ...marked.bookmarks![0], id: 'bk_section', title: 'Balance sheet', page: first, section: true }] }
+    const sectionProbe = { ...recoveryProbe, outline: outline(buildBookmarks(sectioned) as Node[]) }
+    const sectionBack = rebindToBinder(sectioned, sectionProbe, sectionProbe.path, 'binder.pdf').session
+    const recoverSection = (candidate: Session): ReturnType<typeof recoverBinderAutosave> => recoverBinderAutosave(
+      { binderMatches: true, session: candidate }, sectioned, sectionBack, sectionProbe, sectionProbe.path, 'binder.pdf')
+    const movedSection = recoverSection(assignBookmarkPage(sectioned, 'u:bk_section', second))
+    check('a section whose bookmarks moved with it is reported',
+      'session' in movedSection && movedSection.notRestored === 'changes to existing bookmarks',
+      JSON.stringify('error' in movedSection ? movedSection.error : [movedSection.notRestored, buildBookmarks(movedSection.session)]))
+    const renamedSection = recoverSection(setBookmarkTitle(sectioned, 'u:bk_section', 'Assets'))
+    check('a renamed section comes back without a warning',
+      'session' in renamedSection && !renamedSection.notRestored &&
+        flat(buildBookmarks(renamedSection.session) as Node[]).some((entry) => entry.startsWith('Assets>')),
+      JSON.stringify('error' in renamedSection ? renamedSection.error : [renamedSection.notRestored, buildBookmarks(renamedSection.session)]))
+    const nameless = (session: Session, folder: string): Session => ({ ...session, sources: session.sources.map((source) => {
+      const { fingerprint: _none, ...rest } = source
+      return { ...rest, name: 'Cash.pdf', path: `/${folder}/Cash.pdf` }
+    }) })
+    check('an older autosave that shares only a file name with the binder is refused',
+      'error' in recoverBinderAutosave({ session: nameless(marked, 'a') }, nameless(marked, 'b'), nameless(back, 'b'),
+        writtenProbe, writtenProbe.path, 'binder.pdf'))
+    // Same level, other order: two bookmarks swap places when their pages or targets do.
+    const order = (session: Session): string => (buildBookmarks(session) as Node[]).flatMap(function walk(node): string[] {
+      return [node.title, ...node.children.flatMap(walk)]
+    }).filter((title) => title === 'Cash' || title === 'Loans').join()
+    for (const [how, candidate] of [
+      ['re-pointed past each other', assignBookmarkPage(assignBookmarkPage(marked, cash, second), loans, first)],
+      ['moved with their pages', movePages(marked, [first], marked.pages.length)]
+    ] as const) {
+      const swapped = recover(candidate)
+      check(`bookmarks that lose their new order are reported when ${how}`,
+        order(marked) === 'Cash,Loans' && order(candidate) === 'Loans,Cash' && 'session' in swapped &&
+          (order(swapped.session) === 'Loans,Cash' || swapped.notRestored === 'changes to existing bookmarks'),
+        JSON.stringify('error' in swapped ? swapped.error : [order(candidate), order(swapped.session), swapped.notRestored]))
+    }
+    const turned = recover(rotatePages(marked, [second], 90))
+    check('bookmarks nobody touched are not reported', 'session' in turned && !turned.notRestored)
+  }
+
+  // --- another program replaced a page: its marks never land on the new sheet
+  {
+    const ticked = [first, second].reduce((next, page) => addMark(next, { page, kind: 'tick', nx: 0.2, ny: 0.3, size: 14 }).session, s)
+    const ids = [...s.pages.slice(1).map((page) => page.id), null]
+    const known = keepKnownPages(ticked, ids)
+    const opened = rebindToBinder(known.session, recoveryProbe, recoveryProbe.path, 'binder.pdf')
+    check(
+      'marks stay off a replaced page and follow the pages still known',
+      known.replaced === 1 && !opened.error && opened.session.marks?.length === 1 && opened.session.marks[0].page === second &&
+        opened.session.pages[0].id === second && !s.pages.some((page) => page.id === opened.session.pages.at(-1)!.id) &&
+        opened.session.pages.every((page, index) => page.source === 'binder' && page.index === index),
+      JSON.stringify([known.replaced, opened.error, opened.session.pages])
+    )
+    check('a binder with every page known is left alone', keepKnownPages(ticked, undefined).session === ticked)
+    check(
+      'unsaved work is kept aside when pages were replaced',
+      'error' in recoverBinderAutosave({ session: ticked, binderMatches: true }, known.session, opened.session, recoveryProbe,
+        recoveryProbe.path, 'binder.pdf')
     )
   }
+
+  // --- a tape stays upright when its page turns
+  const wide = { ...s, pages: s.pages.map((page) => page.id === first ? { ...page, w: 600, h: 200, rotate: 0 } : page) }
+  const longNote = addTape(wide, { page: first, nx: 0.5, ny: 0.5,
+    entries: [{ value: 12, op: '+', note: 'Synthetic entry with a longer explanation' }] }).session
+  check(
+    'turning a page is refused when it would cut off a calculator tape',
+    /page 1 would be cut off/.test(rotationTapeError(longNote, [first], 90) ?? '') &&
+      rotationTapeError(longNote, [first], 180) === null && rotationTapeError(longNote, [second], 90) === null &&
+      rotationTapeError(rotatePages(longNote, [first], 90), [first], 90) === null,
+    String(rotationTapeError(longNote, [first], 90))
+  )
   const incompleteRecovery = recoverBinderAutosave(
     { savedAt: '2026-08-16T12:00:00.000Z' },
     s,
@@ -1676,6 +1840,31 @@ async function main(): Promise<number> {
   check(
     'x stays armed until = closes it, and shows in the pending operator',
     keys(['5', '*']).op === '×' && keys(['5', '*', '5', '=']).op === '+'
+  )
+  const total = (seq: string): number => tapeTotal(keys([...seq]).entries)
+  check(
+    'a figure always belongs to the operator armed before it, whichever key ends it',
+    total('12/3*2=') === 8 && total('12*3/2=') === 18 && total('5*3+') === 15 && total('5*3+2+') === 17 &&
+      total('12/3-2=') === 2 && total('100*2*3=') === 600 && keys([...'5*3+']).op === '+',
+    JSON.stringify([total('12/3*2='), total('5*3+'), total('12/3-2='), keys([...'12/3*2=']).entries])
+  )
+  check(
+    'dividing by zero is refused at every key that would commit it',
+    ['=', '+', '-', '*', '/'].every((k) => keys([...'8/0', k]).entries.length === 1 && keys([...'8/0', k]).buffer === '0')
+  )
+  check(
+    'every printed tape figure is the one the arithmetic used',
+    (() => {
+      const lines = (seq: string): string[] =>
+        tapeLines({ id: 't', page: 'p', nx: 0, ny: 0, section: 1, entries: keys([...seq]).entries })
+      const cents = lines('0.045+')
+      const rate = lines('1000*0.1049=')
+      const minus = lines('1+0.045-')
+      return / 0\.05 \| \+/.test(cents[1]) && / 0\.05 \| \*/.test(cents[2]) &&
+        / 0\.1049 \| × \|\s+104\.90$/.test(rate[2]) &&
+        / 0\.05 \| -/.test(minus[2]) && / 0\.95 \| \*/.test(minus[3]) &&
+        new Set(rate.map((l) => l.length)).size === 1
+    })()
   )
   check(
     'numeric keys, the decimal point and 00 all reach the buffer',

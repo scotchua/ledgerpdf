@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { plainError } from '../../../../shared/plain-errors'
 import {
   NativeEditorUndoStack,
   nativeEditorFontQuestionText,
@@ -100,8 +101,7 @@ export function isNativeEditorPreviewMismatch(error: unknown): boolean {
 }
 
 function cleanNativeEditorError(error: unknown): string {
-  const raw = error instanceof Error ? error.message : String(error)
-  return raw.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '').trim() || 'Could not open this PDF.'
+  return plainError(error, 'Could not open this PDF.')
 }
 
 export function queueNativeEditorOperation(
@@ -340,7 +340,7 @@ export function NativeEditorWorkspace({ binderPage = null, onClose, onUnsavedCha
     try {
       await task()
     } catch (err) {
-      if (mountedRef.current) setError(err instanceof Error ? err.message : String(err))
+      if (mountedRef.current) setError(plainError(err, 'LedgerPDF could not finish that step. Try again.'))
     } finally {
       inspectInFlightRef.current = false
       if (mountedRef.current) setInspectBusy(false)
@@ -380,7 +380,6 @@ export function NativeEditorWorkspace({ binderPage = null, onClose, onUnsavedCha
           releaseSource(opened.sourceId)
         }
         if (seq === chooseSeqRef.current) {
-          openingBinderPageRef.current = false
           if (mountedRef.current) setInspectBusy(false)
         }
       }
@@ -389,6 +388,12 @@ export function NativeEditorWorkspace({ binderPage = null, onClose, onUnsavedCha
       chooseSeqRef.current += 1
     }
   }, [replaceSource, openAgain])
+
+  // Close works while the first page opens. It has to keep working until the
+  // finished page is on screen, or a click just before that is lost.
+  useLayoutEffect(() => {
+    if (!inspectBusy) openingBinderPageRef.current = false
+  })
 
   const choosePdf = async (): Promise<void> => {
     // A page still being read belongs to the open file, so it finishes before another can replace it.
@@ -446,7 +451,7 @@ export function NativeEditorWorkspace({ binderPage = null, onClose, onUnsavedCha
       setPendingImageAlt('')
       setTool('image')
     } catch (err) {
-      if (mountedRef.current && sourceRef.current === source) setError(err instanceof Error ? err.message : String(err))
+      if (mountedRef.current && sourceRef.current === source) setError(plainError(err, 'LedgerPDF could not finish that step. Try again.'))
     }
   }
 
@@ -1097,7 +1102,7 @@ export function NativeEditorWorkspace({ binderPage = null, onClose, onUnsavedCha
                   try {
                     setHandoffs(await window.wpt.nativeEditorHandoffList())
                   } catch (e) {
-                    setHandoffError((e as Error).message)
+                    setHandoffError(plainError(e, 'The agent requests could not be loaded.'))
                   }
                 }
               }}
@@ -1284,6 +1289,9 @@ export function NativeEditorWorkspace({ binderPage = null, onClose, onUnsavedCha
         )}
 
         <div className="ne-queue-status" role="status">
+          {page && operations.length === 0 && !savedResult && (
+            <div className="ne-queue-empty">No changes yet. Click text or an object on the page to edit it.</div>
+          )}
           {operations.length > 0 && !savedResult && (
             <div className="ne-banner ne-banner-info">
               <span>
@@ -1355,7 +1363,7 @@ export function NativeEditorWorkspace({ binderPage = null, onClose, onUnsavedCha
                             if (!res.ok) setHandoffError(res.error || 'Dismiss failed')
                             setHandoffs(await window.wpt.nativeEditorHandoffList())
                           } catch (err) {
-                            setHandoffError(err instanceof Error ? err.message : String(err))
+                            setHandoffError(plainError(err, 'That request could not be answered. Try again.'))
                           }
                         }}
                       >
@@ -1386,7 +1394,7 @@ export function NativeEditorWorkspace({ binderPage = null, onClose, onUnsavedCha
                             if (!res.ok) setHandoffError(res.error || 'Approval failed')
                             setHandoffs(await window.wpt.nativeEditorHandoffList())
                           } catch (err) {
-                            setHandoffError(err instanceof Error ? err.message : String(err))
+                            setHandoffError(plainError(err, 'That request could not be answered. Try again.'))
                           }
                         }}
                       >
@@ -1402,7 +1410,7 @@ export function NativeEditorWorkspace({ binderPage = null, onClose, onUnsavedCha
                             if (!res.ok) setHandoffError(res.error || 'Reject failed')
                             setHandoffs(await window.wpt.nativeEditorHandoffList())
                           } catch (err) {
-                            setHandoffError(err instanceof Error ? err.message : String(err))
+                            setHandoffError(plainError(err, 'That request could not be answered. Try again.'))
                           }
                         }}
                       >

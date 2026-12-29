@@ -361,8 +361,10 @@ with pikepdf.open(sys.argv[1]) as pdf:
 os.replace(sys.argv[1] + '.shortened', sys.argv[1])
 `, mixedSource], { encoding: 'utf8' })
   assert.equal(shortened.status, 0, shortened.stderr)
-  assert.match(await call('binder_find', { query: 'matching', limit: 1 }), /1 hit\(s\)/)
-  assert.match(await call('binder_find', { query: 'absent', limit: 1 }, true), /page is unavailable/)
+  // A file changed since it was added is refused, whether or not the words are still there.
+  for (const query of ['matching', 'absent']) {
+    assert.match(await call('binder_find', { query, limit: 1 }, true), /changed after it was added to this binder/)
+  }
 
   console.log(`Passed 500-page MCP inventory, scoped row search, and scanned OCR rotation; ` +
     `full-binder last-page ${fullMs.toFixed(1)} ms, no-hit ${absentMs.toFixed(1)} ms, ` +

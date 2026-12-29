@@ -18,12 +18,14 @@ Strict security & privacy hardening:
 from __future__ import annotations
 
 import csv
+import datetime as dt
 import io
 import os
 import re
 import shutil
 import subprocess
 import tempfile
+import warnings as python_warnings
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -181,9 +183,35 @@ def _convert_via_libreoffice(src: Path, tmp_dir: str) -> Path | None:
     return None
 
 
+def _printed_cell(cell: Any) -> str:
+    """The cell as Excel shows it: 7.25%, (1,234.50), 2026-12-31."""
+    from ..sheets import _clean
+
+    value = cell.value
+    if value is None or isinstance(value, str):
+        return value or ""
+    if isinstance(value, dt.datetime) and value.time() != dt.time():
+        return value.strftime("%Y-%m-%d %H:%M:%S" if value.second else "%Y-%m-%d %H:%M")
+    return _clean(value, cell.number_format)
+
+
+def _print_ranges(ws: Any) -> list[tuple[int, int, int, int]]:
+    """Every configured print area as (first row, last row, first column, last column)."""
+    areas = ws._print_area.ranges if ws.print_area else []
+    return [(a.min_row, min(a.max_row, ws.max_row), a.min_col, min(a.max_col, ws.max_column)) for a in areas]
+
+
 def _build_xlsx_pdf(src: Path, tmp_pdf: str, excel_opts: ExcelToPdfOptions) -> list[str]:
-    wb = openpyxl.load_workbook(str(src), data_only=True)
+    with python_warnings.catch_warnings(record=True) as reading:
+        python_warnings.simplefilter("always")
+        wb = openpyxl.load_workbook(str(src), data_only=True)
+    # A workbook no spreadsheet program has calculated holds formulas and no
+    # results. Those print as the formula, never as a blank where a total belongs.
+    formulas = openpyxl.load_workbook(str(src))
+    uncalculated = 0
     warnings: list[str] = []
+    if excel_opts.respect_print_areas and any("Print area cannot be set" in str(w.message) for w in reading):
+        warnings.append("A print area made of whole rows or columns could not be read, so that sheet was printed in full.")
 
     selected_sheets = []
     for ws in wb.worksheets:
@@ -233,46 +261,60 @@ def _build_xlsx_pdf(src: Path, tmp_pdf: str, excel_opts: ExcelToPdfOptions) -> l
         story.append(Paragraph(f"<b>{_xml_escape(ws.title)}</b>", styles["Heading2"]))
         story.append(Spacer(1, 6))
 
-        # Honor print area when configured
-        if excel_opts.respect_print_areas and ws.print_area:
-            pa_ref = ws.print_area[0] if isinstance(ws.print_area, list) else str(ws.print_area)
-            pa_clean = pa_ref.split("!")[-1].replace("$", "")
-            try:
-                cell_range = ws[pa_clean]
-                rows_raw = [[c.value for c in row] for row in cell_range]
-            except Exception:
-                rows_raw = [list(r) for r in ws.iter_rows(values_only=True)]
-        else:
-            rows_raw = [list(r) for r in ws.iter_rows(values_only=True)]
+        # Honor print areas when configured. Excel prints each one on its own page.
+        whole = [(1, ws.max_row, 1, ws.max_column)]
+        ranges = (_print_ranges(ws) if excel_opts.respect_print_areas else []) or whole
+        fsheet = formulas[ws.title]
+        printed = 0
+        for min_row, max_row, min_col, max_col in ranges:
+            rows_str: list[list[str]] = []
+            for r in range(min_row, max_row + 1):
+                line = []
+                for c in range(min_col, max_col + 1):
+                    cell = ws.cell(row=r, column=c)
+                    shown = _printed_cell(cell)
+                    if cell.value is None:
+                        raw = fsheet.cell(row=r, column=c).value
+                        raw = getattr(raw, "text", raw)  # an array formula is an object
+                        if isinstance(raw, str) and raw.startswith("="):
+                            shown = raw
+                            uncalculated += 1
+                    line.append(shown)
+                rows_str.append(line)
+            # Drop completely empty trailing rows
+            while rows_str and not any(v.strip() for v in rows_str[-1]):
+                rows_str.pop()
+            if not rows_str:
+                continue
+            if printed:
+                story.append(PageBreak())
+            printed += 1
 
-        # Drop completely empty trailing rows
-        while rows_raw and all(v is None or str(v).strip() == "" for v in rows_raw[-1]):
-            rows_raw.pop()
-        if not rows_raw:
+            ncols = len(rows_str[0])
+            col_w = [usable_w / max(1, ncols)] * ncols if excel_opts.fit_to_page_width else None
+            repeat = min(excel_opts.repeat_header_rows, max(0, len(rows_str) - 1))
+
+            t = Table(rows_str, colWidths=col_w, repeatRows=repeat)
+            t_style = [
+                ("FONTNAME", (0, 0), (-1, -1), "Helvetica"),
+                ("FONTSIZE", (0, 0), (-1, -1), 8 if ncols >= 6 else 9),
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1E293B")),
+                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+                ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ]
+            if excel_opts.show_gridlines:
+                t_style.append(("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")))
+            t.setStyle(TableStyle(t_style))
+            story.append(t)
+        if not printed:
             story.append(Paragraph("(Empty worksheet)", styles["Normal"]))
-            continue
 
-        ncols = max(len(r) for r in rows_raw)
-        rows_str = [
-            ["" if (c >= len(r) or r[c] is None) else str(r[c]) for c in range(ncols)]
-            for r in rows_raw
-        ]
-        col_w = [usable_w / max(1, ncols)] * ncols if excel_opts.fit_to_page_width else None
-        repeat = min(excel_opts.repeat_header_rows, max(0, len(rows_str) - 1))
-
-        t = Table(rows_str, colWidths=col_w, repeatRows=repeat)
-        t_style = [
-            ("FONTNAME", (0, 0), (-1, -1), "Helvetica"),
-            ("FONTSIZE", (0, 0), (-1, -1), 8 if ncols >= 6 else 9),
-            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1E293B")),
-            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-        ]
-        if excel_opts.show_gridlines:
-            t_style.append(("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")))
-        t.setStyle(TableStyle(t_style))
-        story.append(t)
+    if uncalculated:
+        warnings.append(
+            f"{uncalculated} formula cell(s) had no calculated value and are shown as formulas. "
+            "Open and save the workbook in Excel to fill them in."
+        )
 
     doc.build(story, onFirstPage=draw_hf, onLaterPages=draw_hf)
     return warnings

@@ -22,6 +22,10 @@ _AMOUNT_TOKEN_RE = re.compile(
       (?P<curr>[$€£]\s*)?
       (?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)
       (?P<rparen>\s*\))?
+      # Ledger exports write a negative as 1,234.50-. Only a minus touching the figure counts
+      # (a spaced dash is an empty column), and never one after a bare year. $2,024- and $2024-
+      # carry a currency sign, so they are not years.
+      (?P<trail>(?(curr)|(?<!\b19\d\d)(?<!\b20\d\d))[-−](?=\s|$))?
       (?:\s+(?P<dc>CR|DR))?
     )
     (?!\d)(?!\.\d)
@@ -140,6 +144,9 @@ def parse_exact_amount(raw: str) -> ParsedAmount:
 
     curr = (m.group("curr") or "").strip() or None
     sign_tok = (m.group("sign") or "").strip()
+    if m.group("trail") and (has_lp or sign_tok):
+        # Two signs on one figure: refuse to guess.
+        return ParsedAmount(raw, "uncertain_ocr", None, None, curr, 0, None, 0, True)
     dc = (m.group("dc") or "").upper() or None
     num_str = m.group("num").replace(",", "")
 
@@ -149,14 +156,16 @@ def parse_exact_amount(raw: str) -> ParsedAmount:
         return ParsedAmount(raw, "uncertain_ocr", None, None, curr, 0, dc, 0, True)
 
     prec = -dec.as_tuple().exponent if dec.as_tuple().exponent < 0 else 0
-    is_neg = has_lp or sign_tok in ("-", "−")
+    is_neg = has_lp or sign_tok in ("-", "−") or bool(m.group("trail"))
     if is_neg and dec != 0:
-        dec = -dec
+        dec = dec.copy_negate()  # unary minus would round a very long figure
     sign_val = 0 if dec == 0 else (-1 if dec < 0 else 1)
 
     cents: int | None = None
     if prec <= 2:
-        cents = int((dec * 100).to_integral_exact())
+        # Digits, not Decimal arithmetic: its 28-digit limit would round away a cent.
+        whole, _, frac = num_str.partition(".")
+        cents = sign_val * int(whole + frac.ljust(2, "0"))
     # Step 3 & 4: A bare 4-digit integer from 1900 to 2099 with NO currency sign,
     # comma, decimal point, parentheses, explicit sign, or CR/DR marker may be a year.
     possible_year = bool(_BARE_YEAR_RE.fullmatch(text))
@@ -399,7 +408,9 @@ def compare_financial_schedules(
                     "afterPeriod": a_periods[col] if col < len(a_periods) else None,
                     "beforeValue": bv,
                     "afterValue": av,
-                    "deltaCents": delta_cents,
+                    # A JavaScript number holds 2**53 - 1 exactly. The text is always exact.
+                    "deltaCents": delta_cents if delta_cents is None or abs(delta_cents) < 2 ** 53 else None,
+                    "deltaCentsExact": None if delta_cents is None else str(delta_cents),
                     "calculatedDiscrepancy": True,
                     "humanDisposition": None,
                     "priorWaiver": prior_w,

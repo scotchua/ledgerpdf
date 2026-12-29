@@ -285,7 +285,7 @@ async function run(win) {
     )
     const state = await evaluate(`(() => {
       const dlg = document.querySelector('[role="dialog"][aria-label="Digital Signatures"]');
-      const sel = dlg.querySelector('select[aria-label="DocMDP level"]');
+      const sel = dlg.querySelector('select[data-field="later-changes"]');
       const li = dlg.querySelector('li');
       return {
         dlgText: dlg.innerText,
@@ -298,7 +298,7 @@ async function run(win) {
     assert.match(state.liText, /Name typed by signer \(not verified\): Someone Else, CPA/, `SIGN-4 mismatch label missing: ${state.liText}`)
     assert.equal(state.docMdpDisabled, true, 'SIGN-5 DocMDP select must be disabled on already-signed PDF')
     assert.equal(state.docMdpValue, '', 'SIGN-5 DocMDP value must be blank on already-signed PDF')
-    assert.match(state.dlgText, /first signature of an unsigned PDF/i, 'SIGN-5 explanation missing')
+    assert.match(state.dlgText, /can only be set with the first signature/i, 'SIGN-5 explanation missing')
     return
   }
 
@@ -325,11 +325,12 @@ async function run(win) {
     btn.click();
   })()`)
   await until(
-    `document.querySelector('[role="dialog"] [role="alert"]')?.innerText.includes('INVALID_PASSWORD_OR_PKCS12')`,
+    `document.querySelector('[role="dialog"] [role="alert"]')?.innerText.includes('Could not unlock the certificate file')`,
     'wrong password alert'
   )
   const badAlert = await evaluate(`document.querySelector('[role="dialog"] [role="alert"]').innerText`)
   assert.equal(badAlert.includes(WRONG_PW), false, 'Wrong password leaked into alert')
+  assert.equal(/SIG_|PKCS12/.test(badAlert), false, 'The alert shows an error code instead of plain words')
   const clearedPw = await evaluate(`document.querySelector('input[aria-label="Certificate password"]').value`)
   assert.equal(clearedPw, '', 'Password input must clear after failure')
 

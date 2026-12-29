@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { plainError } from '../../../shared/plain-errors'
 import { escapeCompareBidi, type CompareSelection } from '../../../shared/compare-pages'
 import type {
   RevisionAlignment,
@@ -154,7 +155,7 @@ export function CompareRevisionWorkspace({
       setNotice(`Aligned ${res.alignment.summary.matchedCount} matched page(s), ${res.alignment.summary.unresolvedCount} unresolved, ${res.alignment.summary.groupCount} group(s) in ${res.alignment.alignElapsedMs} ms.`)
     } catch (err) {
       if (run === genRef.current) {
-        setError(err instanceof Error ? err.message : 'Alignment failed.')
+        setError(plainError(err, 'Alignment failed.'))
       }
     } finally {
       if (run === genRef.current) setBusy(false)
@@ -329,7 +330,7 @@ export function CompareRevisionWorkspace({
         setIncompletePairs((prev) => prev.filter((k) => k !== pairKey))
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not inspect page evidence.')
+      setError(plainError(err, 'Could not inspect page evidence.'))
     } finally {
       setDiffBusy(false)
     }
@@ -382,9 +383,9 @@ export function CompareRevisionWorkspace({
           alignment
         }
       })
-      if (saved) setNotice(`Saved comparison session (${saved.bytes} bytes).`)
+      if (saved) setNotice('Comparison session saved.')
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not save comparison session.')
+      setError(plainError(err, 'Could not save comparison session.'))
     }
   }
 
@@ -411,7 +412,7 @@ export function CompareRevisionWorkspace({
       if (Array.isArray(sess.decisions)) setDecisions(sess.decisions as RevisionDecisionEntry[])
       setNotice('Comparison session reopened.')
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not reopen comparison session.')
+      setError(plainError(err, 'Could not reopen comparison session.'))
     }
   }
 
@@ -430,7 +431,7 @@ export function CompareRevisionWorkspace({
       setRollSelected(new Set(prev.items.filter((i) => i.classification === 'transferable').map((i) => i.itemId)))
       setTab('rollforward')
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not preview rollforward.')
+      setError(plainError(err, 'Could not preview rollforward.'))
     }
   }
 
@@ -449,7 +450,7 @@ export function CompareRevisionWorkspace({
         setNotice(`Rollforward binder saved and reopen-verified (${applied.transferredCount} items, ${applied.preservedOpenExceptions} open exception(s) preserved).`)
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Rollforward failed.')
+      setError(plainError(err, 'Rollforward failed.'))
     }
   }
 
@@ -469,7 +470,7 @@ export function CompareRevisionWorkspace({
       setReportPreview(prev)
       setTab('reports')
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Report preview failed.')
+      setError(plainError(err, 'Report preview failed.'))
     }
   }
 
@@ -492,7 +493,7 @@ export function CompareRevisionWorkspace({
         setNotice('Exported reconciled accessible PDF, Excel (.xlsx), and JSON reports.')
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Report export failed.')
+      setError(plainError(err, 'Report export failed.'))
     }
   }
 
@@ -518,7 +519,7 @@ export function CompareRevisionWorkspace({
 
       {staleWarning && <p className="compare-error" role="alert">{staleWarning}</p>}
       {error && <p className="compare-error" role="alert">{error}</p>}
-      {notice && <p className="compare-limits" role="status">{notice}</p>}
+      {notice && <p className="compare-notice" role="status">{notice}</p>}
 
       {alignment && (
         <div className="compare-revision-summary" role="status">
@@ -711,7 +712,7 @@ export function CompareRevisionWorkspace({
                                 <td><bdi dir="auto">{escapeCompareBidi(String(f.label ?? ''))}</bdi></td>
                                 <td>{escapeCompareBidi(String((f.beforeValue as Record<string, unknown> | null)?.rawText ?? '—'))}</td>
                                 <td>{escapeCompareBidi(String((f.afterValue as Record<string, unknown> | null)?.rawText ?? '—'))}</td>
-                                <td>{f.deltaCents ?? '—'}</td>
+                                <td>{f.deltaCentsExact ?? f.deltaCents ?? '—'}</td>
                                 <td>{String(f.waiverStatus ?? 'none')}</td>
                               </tr>
                             ))}

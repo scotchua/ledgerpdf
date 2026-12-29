@@ -515,11 +515,13 @@ const api = {
   redactionBatchSave: (sourceId: string, batchId: string): Promise<ExtractSaved | null> =>
     ipcRenderer.invoke('redactionBatch:save', sourceId, batchId),
 
-  chooseBinderOutput: (suggested: string): Promise<string | null> =>
-    ipcRenderer.invoke('dialog:saveBinderAs', suggested),
+  /** A `ticket` marks a Save As of the binder itself, not a copy to send. Make a new one each time. */
+  chooseBinderOutput: (suggested: string, ticket?: string): Promise<string | null> =>
+    ipcRenderer.invoke('dialog:saveBinderAs', suggested, ticket),
 
-  exportBinder: (spec: unknown): Promise<{ ok: boolean; result?: unknown; error?: string }> =>
-    ipcRenderer.invoke('engine:export', spec),
+  /** The `ticket` of the Save As that picked this name for this very save, if one did. */
+  exportBinder: (spec: unknown, ticket?: string): Promise<{ ok: boolean; result?: unknown; error?: string }> =>
+    ipcRenderer.invoke('engine:export', spec, ticket),
 
   /**
    * Open a saved binder, or an older `.wptsession.json` so it can be converted.
@@ -537,6 +539,9 @@ const api = {
         session: unknown
         payloadIntact: boolean
         geometryMatches: boolean
+        pagesReordered?: boolean
+        /** Set when pages were replaced: the saved page each page still is, or null. */
+        pageIds?: Array<string | null>
         changedEvidencePageIds: string[]
         /** Pages (0-based) the working copy shows whole although the binder crops them. */
         uncroppedPages: number[]
@@ -609,14 +614,15 @@ const api = {
   chooseAutosave: (
     binderPath: string,
     savedAt: string | undefined,
-    recoverable: boolean
+    recoverable: boolean,
+    notRestored?: string
   ): Promise<'recover' | 'saved' | 'cancel'> =>
-    ipcRenderer.invoke('session:chooseAutosave', binderPath, savedAt, recoverable),
+    ipcRenderer.invoke('session:chooseAutosave', binderPath, savedAt, recoverable, notRestored),
 
   relinkSource: (sourceName: string): Promise<string | null> =>
     ipcRenderer.invoke('dialog:relinkSource', sourceName),
 
-  documentReplaced: (): void => ipcRenderer.send('session:documentReplaced'),
+  documentReplaced: (binder: string | null = null): void => ipcRenderer.send('session:documentReplaced', binder),
   setDirty: (dirty: boolean, workspaceDirty: boolean): void => ipcRenderer.send('session:setDirty', dirty, workspaceDirty),
 
   reveal: (filePath: string): Promise<void> => ipcRenderer.invoke('shell:reveal', filePath),

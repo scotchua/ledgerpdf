@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
+import { plainError } from '../../../shared/plain-errors'
 import { createPortal } from 'react-dom'
 import { IMAGE_MOVE_AFTER, IMAGE_MOVE_BEFORE, IMAGE_MOVE_MAX_PT, imageMoveProblem, isFinalDigitReplacement,
   boundedWordOccurrence, isOriginalWordReplacement, isPageRect, lengthChangeMatches, movedRectMatches, parseImageMoveDistance,
@@ -26,9 +27,7 @@ type FocusRequest =
   | { to: 'nearby'; id: string; list: string }
 
 function errorText(error: unknown): string {
-  return error instanceof Error
-    ? error.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '')
-    : 'The PDF could not be read. Choose it again.'
+  return plainError(error, 'LedgerPDF could not finish that step. Try again, or choose the PDF again.')
 }
 
 /** Drop Electron's IPC wrapper so the person reads only the explanation. */

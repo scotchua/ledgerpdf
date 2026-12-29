@@ -277,15 +277,15 @@ const STYLES = `
 .form-author-stage { align-self: start; min-width: 0; overflow: auto; max-height: 76dvh; border: 1px solid var(--border); padding: 6px; background: #e8ecee; }
 .form-author-page { position: relative; margin: 0 auto; background: #eee; border: 1px solid var(--border); box-shadow: 0 2px 8px rgb(0 0 0 / 0.12); touch-action: pan-y; }
 .form-author-page img { position: absolute; inset: 0; display: block; width: 100%; height: 100%; user-select: none; -webkit-user-drag: none; pointer-events: none; }
-.form-author-box { position: absolute; box-sizing: border-box; border: 1px solid #12687e; background: rgb(31 160 192 / 0.16); cursor: move; touch-action: none; overflow: hidden; font-size: 11px; line-height: 1.2; }
+.form-author-box { position: absolute; box-sizing: border-box; border: 1px solid #12687e; background: rgb(31 160 192 / 0.16); cursor: move; touch-action: none; font-size: 11px; line-height: 1.2; }
 .form-author-box.is-checkbox, .form-author-box.is-radio { border-style: dashed; }
 .form-author-box.is-signature { border-style: dotted; background: rgb(220 170 60 / 0.16); }
 .form-author-box.is-selected { border: 2px solid #b84e00; background: rgb(255 172 55 / 0.26); }
 .form-author-box.is-multi { outline: 2px dashed #0d5c6f; }
 .form-author-box:focus-visible { outline: 3px solid #1a1a1a; outline-offset: 1px; }
-.form-author-box > span { display: block; padding: 1px 3px; pointer-events: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.form-author-box > span { display: block; box-sizing: border-box; max-height: 100%; padding: 1px 3px; pointer-events: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .form-author-box > span.form-author-handle { pointer-events: auto; }
-.form-author-tab-badge { position: absolute; top: 0; right: 0; background: #0e4f60; color: #fff; font-size: 10px; padding: 0 4px; pointer-events: none; }
+.form-author-box > .form-author-tab-badge { position: absolute; z-index: 1; top: -7px; right: -7px; max-height: none; overflow: visible; background: #0e4f60; color: #fff; font-size: 10px; padding: 0 4px; pointer-events: none; }
 .form-author-handle { position: absolute; right: 0; bottom: 0; width: 14px; height: 14px; cursor: nwse-resize; touch-action: none; background: #b84e00; }
 .form-author-detail { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .form-author-add { display: flex; flex-wrap: wrap; gap: 6px; }

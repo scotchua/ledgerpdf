@@ -247,6 +247,21 @@ def _header_row(rows: list[list[str]]) -> int:
     return 0
 
 
+def _unique(headers: list[str]) -> list[str]:
+    """Number a repeated heading, so two Amount columns stay two columns."""
+    taken = set(headers)
+    seen: set[str] = set()
+    out = []
+    for header in headers:
+        name, n = header, 1
+        while name in seen or (n > 1 and name in taken):
+            n += 1
+            name = f"{header} ({n})"
+        seen.add(name)
+        out.append(name)
+    return out
+
+
 def read_cells(path: str | Path, max_rows: int = 2000) -> dict:
     """The sheet as DATA, not as a picture of a page.
 
@@ -268,7 +283,7 @@ def read_cells(path: str | Path, max_rows: int = 2000) -> dict:
             out_sheets.append({"name": name, "headers": [], "rows": [], "header_row": None})
             continue
         h = _header_row(rows)
-        headers = [c.strip() or f"col{i + 1}" for i, c in enumerate(rows[h])]
+        headers = _unique([c.strip() or f"col{i + 1}" for i, c in enumerate(rows[h])])
         body = []
         for r, row in enumerate(rows[h + 1 :][:max_rows], start=h + 2):
             if not any(c.strip() for c in row):

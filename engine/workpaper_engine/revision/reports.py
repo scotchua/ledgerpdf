@@ -6,6 +6,7 @@ from hashlib import sha256
 from io import BytesIO
 import json
 import os
+import re
 from pathlib import Path
 import sys
 import tempfile
@@ -24,6 +25,7 @@ from .descriptors import RevisionInputError
 
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 _MAX_SAFE_EXCEL_DIGITS = 15
+_MAX_EXCEL_TEXT = 32_767
 
 
 def excel_safe_str(value: Any) -> str:
@@ -207,6 +209,21 @@ def _ensure_embedded_fonts() -> tuple[str, str]:
     )
 
 
+def _wrapped(text: str, font: str, size: float, width: float) -> list[str]:
+    """The whole text in lines that fit, breaking inside a word only when the word is wider than a line."""
+    lines: list[str] = []
+    rest = " ".join(text.split())
+    while rest:
+        used, fits = 0.0, 0
+        while fits < len(rest) and (used := used + pdfmetrics.stringWidth(rest[fits], font, size)) <= width:
+            fits += 1
+        space = rest.rfind(" ", 0, fits + 1) if fits < len(rest) else -1
+        cut = space if space > 0 else max(fits, 1)
+        lines.append(rest[:cut])
+        rest = rest[cut:].lstrip()
+    return lines or [""]
+
+
 def _build_pdf_bytes(payload: dict[str, Any]) -> tuple[bytes, dict[str, int]]:
     font_regular, font_bold = _ensure_embedded_fonts()
     buf = BytesIO()
@@ -246,9 +263,10 @@ def _build_pdf_bytes(payload: dict[str, Any]) -> tuple[bytes, dict[str, int]]:
 
     def _row(text: str) -> None:
         nonlocal y
-        _ensure_space(13.0)
-        c.drawString(64, y, text[:115])
-        y -= 11
+        for line in _wrapped(text, font_regular, 8, 612 - 54 - 64):
+            _ensure_space(13.0)
+            c.drawString(64, y, line)
+            y -= 11
 
     c.setFont(font_bold, 15)
     c.drawString(54, y, "LedgerPDF Revision Comparison Report")
@@ -258,6 +276,7 @@ def _build_pdf_bytes(payload: dict[str, Any]) -> tuple[bytes, dict[str, int]]:
     y -= 13
     c.drawString(54, y, f"After SHA-256:  {payload['afterSha256']}")
     y -= 13
+    c.setFont(font_regular, 8)
     for lim in payload.get("limitations", []):
         _row(f"Limitation: {lim}")
     if payload.get("incompletePairs"):
@@ -331,7 +350,7 @@ def _build_pdf_bytes(payload: dict[str, Any]) -> tuple[bytes, dict[str, int]]:
     for f in fin:
         bv = (f.get("beforeValue") or {}).get("rawText", "")
         av = (f.get("afterValue") or {}).get("rawText", "")
-        _row(f"{f.get('kind','')} | {f.get('label','')} | {bv} -> {av} | deltaCents={f.get('deltaCents','')}")
+        _row(f"{f.get('kind','')} | {f.get('label','')} | {bv} -> {av} | deltaCents={f.get('deltaCentsExact') or f.get('deltaCents','')}")
         written["financialFindings"] += 1
 
     # RF-9: Possible Year / Ambiguous Number Checks (kept strictly separate from confirmed findings)
@@ -447,10 +466,19 @@ def _build_xlsx_bytes(payload: dict[str, Any]) -> bytes:
     ws_fin = wb.create_sheet("FinancialFindings")
     ws_fin.append(["Kind", "Label", "Before Exact", "After Exact", "Delta Cents", "Numeric Value", "Waiver Status"])
     for f in payload["financialFindings"]:
-        dc = f.get("deltaCents")
+        dc: Any = f.get("deltaCentsExact")
+        if dc is None:
+            dc = f.get("deltaCents")
         num_val = None
-        if isinstance(dc, int) and len(str(abs(dc))) <= _MAX_SAFE_EXCEL_DIGITS:
+        if dc is not None and not re.fullmatch(r"-?[0-9]+", str(dc)):
+            dc = excel_safe_str(dc)  # not a number of cents, so never a formula
+        elif dc is not None and len(str(dc).lstrip("-")) <= _MAX_SAFE_EXCEL_DIGITS:
+            dc = int(dc)
             num_val = dc / 100.0
+        elif dc is not None:
+            dc = str(dc)  # Excel would round it
+            if len(dc) > _MAX_EXCEL_TEXT:
+                dc = "Too long for a cell. See the PDF report."
         ws_fin.append([
             excel_safe_str(f.get("kind", "")),
             excel_safe_str(f.get("label", "")),
@@ -500,6 +528,13 @@ def _build_xlsx_bytes(payload: dict[str, Any]) -> bytes:
             excel_safe_str(d.get("reason", "")),
         ])
     ws_dec.auto_filter.ref = ws_dec.dimensions
+
+    # Text such as "#N/A" copied from a client's page is that text, not an error of ours.
+    for sheet in wb.worksheets:
+        for row in sheet.iter_rows():
+            for cell in row:
+                if cell.data_type == "e":
+                    cell.data_type = "s"
 
     buf = BytesIO()
     wb.save(buf)

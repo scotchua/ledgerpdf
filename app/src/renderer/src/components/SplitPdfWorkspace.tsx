@@ -12,8 +12,7 @@ import type {
 } from '../../../shared/split-pdf'
 
 function cleanError(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err)
-  return raw.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '').trim() || 'Could not open this PDF.'
+  return plainError(err, 'Could not open this PDF.')
 }
 
 export function SplitPdfWorkspace({ binderPage = null, onClose }: { binderPage?: BinderPageOriginal | null; onClose: () => void }): React.JSX.Element {
@@ -43,13 +42,13 @@ export function SplitPdfWorkspace({ binderPage = null, onClose }: { binderPage?:
     try {
       const res = await window.wpt.splitPdfHandoffList()
       if (!res.ok) {
-        setHandoffError(res.error ?? 'Could not load handoffs.')
+        setHandoffError(plainError(res.error, 'The agent requests could not be loaded.'))
       } else {
         setHandoffError('')
         setHandoffs(res.views)
       }
     } catch (err) {
-      setHandoffError(err instanceof Error ? err.message : String(err))
+      setHandoffError(plainError(err, 'The agent requests could not be loaded.'))
     }
   }, [])
 
@@ -228,10 +227,10 @@ export function SplitPdfWorkspace({ binderPage = null, onClose }: { binderPage?:
         view.freshDigest,
         Boolean(handoffConfirm[view.item.id])
       )
-      if (!res.ok) setHandoffError(res.error ?? 'Could not resolve proposal.')
+      if (!res.ok) setHandoffError(plainError(res.error, 'That request could not be answered. Try again.'))
       await loadHandoffs()
     } catch (err) {
-      setHandoffError(err instanceof Error ? err.message : String(err))
+      setHandoffError(plainError(err, 'That request could not be answered. Try again.'))
     } finally {
       setBusy(false)
     }

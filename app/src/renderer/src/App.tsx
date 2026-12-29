@@ -108,6 +108,7 @@ import {
   isUndoShortcut,
   resolvePageNavigationKey
 } from './keyboard-shortcuts'
+import { DELETE_KEY, MOD, SHIFT } from './key-labels'
 import { PageView } from './components/PageView'
 import { ThumbnailRail } from './components/ThumbnailRail'
 import { previewFindTapeComparison, saveFindTapeComparison, type FindTapeComparisonPreview } from './find-tape-comparison'
@@ -139,6 +140,7 @@ import {
   setLegend,
   baseName,
   formatAmount,
+  formatTapeAmount,
   tapeTotal,
   deletePages,
   movePages,
@@ -149,7 +151,10 @@ import {
   parseSession,
   parseAmount,
   recoverBinderAutosave,
+  keepKnownPages,
   rebindToBinder,
+  replacedPagesMessage,
+  rotationTapeError,
   tapeFitError,
   tapeKeyPress,
   toTapeEntry,
@@ -213,7 +218,6 @@ import {
   type MarkSizePreferences
 } from './mark-preferences'
 
-const MOD = window.wpt.platform === 'darwin' ? '⌘' : 'Ctrl'
 const REPAGINATION_TEMPLATES_KEY = 'ledgerpdf:repagination-templates:v1'
 
 /**
@@ -473,7 +477,7 @@ export default function App(): React.JSX.Element {
       const plan = bookmarkIndexPlan(session, { pageCounts })
       return { plan, key: JSON.stringify(plan), error: null as string | null }
     } catch (error) {
-      return { plan: null, key: '', error: error instanceof Error ? error.message : 'Could not prepare the index plan.' }
+      return { plan: null, key: '', error: plainError(error, 'Could not prepare the index plan.') }
     }
   }, [sendPreflightOpen, session, pageCounts])
   const indexPlanKey = indexPlanState?.key ?? ''
@@ -504,7 +508,7 @@ export default function App(): React.JSX.Element {
         setIndexPreview({ key, value })
     } catch (error) {
       if (run === indexPreviewGeneration.current && currentIndexPlanKey.current === key && preflightOpenRef.current)
-        setIndexPreviewError(error instanceof Error ? error.message : 'Could not preview this index.')
+        setIndexPreviewError(plainError(error, 'Could not preview this index.'))
     } finally {
       if (run === indexPreviewGeneration.current) setIndexPreviewBusy(false)
     }
@@ -883,7 +887,7 @@ export default function App(): React.JSX.Element {
       result.error === LIVE_PUSH_UNCONFIRMED
         ? 'The binder was slow to answer, so the agent change may or may not be in it. Check the page before going on.'
         : !result.ok
-        ? `The agent change was not applied. ${result.error ?? ''}`
+        ? `The agent change was not applied. ${plainError(result.error, 'Ask the agent to try again.')}`
         : decision === 'approve'
           ? 'Approved. The agent change is in the binder.'
           : 'Rejected. The binder was not changed.'
@@ -1191,7 +1195,7 @@ export default function App(): React.JSX.Element {
       const target = await window.wpt.writeLegendDoc(legendMarkdown(session))
       const res = await window.wpt.probe(target)
       if (!res.ok || !res.probe) {
-        return setStatus(`Could not build the legend page — ${res.error ?? 'unreadable'}`)
+        return setStatus(`Could not build the legend page — ${plainError(res.error, 'it could not be drawn. Try again.')}`)
       }
       // Ours by name, and it only ever lives in a folder we write. A file the
       // user named this themselves would be replaced too, which is why the
@@ -1240,6 +1244,8 @@ export default function App(): React.JSX.Element {
   const rotatePageIds = useCallback(
     (ids: string[], delta: number) => {
       if (!ids.length) return
+      const cutOff = rotationTapeError(session, ids, delta)
+      if (cutOff) return setStatus(cutOff)
       apply(rotatePages(session, ids, delta), `Rotated ${ids.length} page(s).`)
     },
     [session, apply]
@@ -1415,14 +1421,14 @@ export default function App(): React.JSX.Element {
       renderPagePngDataUrl: async (filePath, pageIndex, expectedSha256) => {
         const res = (await window.wpt.docIntelRenderPage(filePath, pageIndex, expectedSha256)) as {
           ok?: boolean
-          result?: { pngDataUrl?: string; fileSha256?: string; pageIndex?: number }
+          result?: { pngDataUrl?: string; fileSha256?: string; pageIndex?: number; pageCount?: number }
           pngDataUrl?: string
         }
         if (expectedSha256 !== undefined) {
           if (!res?.ok || res.result?.fileSha256 !== expectedSha256 || res.result.pageIndex !== pageIndex) return ''
-          return res.result.pngDataUrl ?? ''
+          return { png: res.result.pngDataUrl ?? '', pageCount: res.result.pageCount }
         }
-        return res?.result?.pngDataUrl ?? res?.pngDataUrl ?? ''
+        return { png: res?.result?.pngDataUrl ?? res?.pngDataUrl ?? '', pageCount: res?.result?.pageCount }
       },
       chooseFile: () => window.wpt.docIntelChooseFile(),
       openOriginal: (request) => window.wpt.docIntelOpenOriginal(request),
@@ -1479,7 +1485,7 @@ export default function App(): React.JSX.Element {
         const r = res.result as { pages?: unknown[]; skipped?: unknown[] }
         setStatus(`Saved a searchable copy to ${baseName(output)}: ${r.pages?.length ?? 0} pages recognized, ${r.skipped?.length ?? 0} skipped. OCR text is an estimate.`)
       }
-      else setStatus(`Saved page images to ${output}.`)
+      else setStatus(`Saved page images to the folder ${baseName(output)}.`)
     } catch (e) {
       setStatus(`Nothing was saved. ${plainError(e, 'This PDF could not be processed.')}`)
     }
@@ -1639,7 +1645,7 @@ export default function App(): React.JSX.Element {
       setFindTapeNotice({ message: `Added ${figure.source.text} to ${tape.title || tape.id}.`,
         tape: tape.id, line: tape.entries.length, source: figure.source })
     } catch (error) {
-      if (current()) setFindTapeNotice(error instanceof Error ? error.message : 'The selected figure could not be verified.')
+      if (current()) setFindTapeNotice(plainError(error, 'The selected figure could not be verified.'))
     } finally {
       if (current()) setFindChecking(false)
     }
@@ -1694,7 +1700,7 @@ export default function App(): React.JSX.Element {
     } catch (error) {
       if (request === findValidationSeq.current) {
         setFindComparison(null)
-        setFindTapeNotice(error instanceof Error ? error.message : 'The printed figures could not be checked.')
+        setFindTapeNotice(plainError(error, 'The printed figures could not be checked.'))
       }
     } finally {
       if (request === findValidationSeq.current) {
@@ -1820,7 +1826,7 @@ export default function App(): React.JSX.Element {
           setSelectedMarkId(id)
           if (!keepMark) setArmed(null)
         } catch (error) {
-          setStatus(`Could not place captured graphic stamp: ${(error as Error).message}`)
+          setStatus(`Could not place the stamp: ${plainError(error, 'its picture could not be used.')}`)
           setArmed(null)
         }
         return
@@ -2124,7 +2130,7 @@ export default function App(): React.JSX.Element {
       const after = tapeKeyPress(before, key)
       if (after === before) {
         // The one refusal worth explaining rather than ignoring.
-        if ((key === '=' || key === 'Enter') && tapeOp === '÷' && parseAmount(tapeBuffer) === 0) {
+        if (tapeOp === '÷' && parseAmount(tapeBuffer) === 0) {
           setStatus('Cannot divide by zero.')
         }
         return
@@ -2141,8 +2147,8 @@ export default function App(): React.JSX.Element {
         const note =
           after.entries.length < before.entries.length
             ? `Line removed — total ${total}`
-            : `${after.entries[after.entries.length - 1].op} ${formatAmount(
-                after.entries[after.entries.length - 1].value
+            : `${after.entries[after.entries.length - 1].op} ${formatTapeAmount(
+                after.entries[after.entries.length - 1], after.entries.length === 1
               )} — total ${total}`
         apply(updateTape(session, id, { entries: after.entries }), note)
       }
@@ -2673,9 +2679,20 @@ export default function App(): React.JSX.Element {
    * clean close, so its presence at open time means the app did not close
    * cleanly. This is the invisible scratch file, not a second document.
    */
+  const autosavedBinder = useRef<string | null>(null)
   useLayoutEffect(() => {
-    if (!binderPath || !dirty) return
+    if (!binderPath) return
+    if (!dirty) {
+      // Undo went back to the saved version, or a save just finished. A leftover
+      // autosave would offer the undone work again after a crash. Only one this
+      // window wrote is removed; main runs it after any write already started.
+      if (autosavedBinder.current !== binderPath) return
+      autosavedBinder.current = null
+      void window.wpt.discardBinderAutosave(binderPath).catch(() => {})
+      return
+    }
     const timer = window.setTimeout(() => {
+      autosavedBinder.current = binderPath
       void window.wpt.autosaveBinder(binderPath, session).catch(() => {
         // An autosave that cannot be written must not interrupt editing. The
         // binder on disk is still whatever was last saved.
@@ -2698,12 +2715,13 @@ export default function App(): React.JSX.Element {
       opts: {
         flatten?: boolean
         reveal?: boolean
+        ticket?: string
         bookmarkIndexPreviewId?: string
         accessible?: boolean
         accessibleMeta?: AccessibleExportChoice
       } = {}
     ) => {
-      const { flatten = false, reveal = false, bookmarkIndexPreviewId, accessible, accessibleMeta } = opts
+      const { flatten = false, reveal = false, ticket, bookmarkIndexPreviewId, accessible, accessibleMeta } = opts
       setBusy(true)
       setStatus(flatten ? 'Preparing copy…' : 'Saving…')
       try {
@@ -2711,7 +2729,8 @@ export default function App(): React.JSX.Element {
           toExportSpec(target, out, { pageCounts, flatten, embedSession: !flatten,
             includeVariance: includeTapeVariance,
             ...(flatten && bookmarkIndexPreviewId ? { bookmarkIndexPreviewId } : {}),
-            ...(accessible ? { accessible: true, ...(accessibleMeta ? { accessibleMeta } : {}) } : {}) })
+            ...(accessible ? { accessible: true, ...(accessibleMeta ? { accessibleMeta } : {}) } : {}) }),
+          ticket
         )
         if (res.ok) {
           const r = res.result as {
@@ -2724,10 +2743,10 @@ export default function App(): React.JSX.Element {
           const clean = r.check_problems.length === 0
           setStatus(
             flatten
-              ? `Copy for sending saved to ${baseName(out)} — ${r.pages} pages, ${r.marks} mark(s) printed on permanently${
+              ? `Copy for sending saved to ${baseName(out)} — ${r.pages} page${r.pages === 1 ? '' : 's'}, ${r.marks} mark(s) printed on permanently${
                   r.accessible ? ' · PDF/UA tags written (conformance pending independent veraPDF validation)' : ''
                 }`
-              : `Saved ${baseName(out)} — ${r.pages} pages${
+              : `Saved ${baseName(out)} — ${r.pages} page${r.pages === 1 ? '' : 's'}${
                   clean ? '' : ` · ${r.check_problems.length} validation warning(s)`
                 }`
           )
@@ -2757,13 +2776,14 @@ export default function App(): React.JSX.Element {
       saving.current = true
       try {
         let out = forceDialog ? null : binderPath
+        const ticket = out ? undefined : crypto.randomUUID()
         if (!out) {
           const revision = liveRevision.current
           const documentId = liveDocumentId.current
           const own = session.sources.some((source) =>
             baseName(source.path).replace(/\.[^.]+$/, '').toLowerCase() === binderStem.toLowerCase())
           const stem = binderPath ? baseName(binderPath).replace(/\.pdf$/i, '') : own ? `${binderStem} binder` : binderStem
-          out = await window.wpt.chooseBinderOutput(binderPath ? `${stem} (editable copy).pdf` : `${stem}.pdf`)
+          out = await window.wpt.chooseBinderOutput(binderPath ? `${stem} (editable copy).pdf` : `${stem}.pdf`, ticket)
           if (!out) return
           if (revision !== liveRevision.current || documentId !== liveDocumentId.current ||
               session !== liveRefs.current.session || binderPath !== liveRefs.current.binderPath ||
@@ -2774,7 +2794,7 @@ export default function App(): React.JSX.Element {
             return setStatus('This file is still the source of the active binder. Choose a different name.')
           }
         }
-        const res = await writeBinder(session, out)
+        const res = await writeBinder(session, out, { ticket })
         if (!res.ok) return
         // Only now is the file on disk the thing on screen.
         lastSaved.current = JSON.stringify(session)
@@ -2898,7 +2918,7 @@ export default function App(): React.JSX.Element {
       const sourceIds = new Set([...liveRefs.current.session.sources, ...next.sources].map(source => source.id))
       for (const id of sourceIds) forgetDoc(id)
       liveDocumentId.current = crypto.randomUUID()
-      window.wpt.documentReplaced()
+      window.wpt.documentReplaced(path)
       liveRefs.current.documentId = liveDocumentId.current
       past.current = []
       future.current = []
@@ -3035,7 +3055,7 @@ export default function App(): React.JSX.Element {
     if (!unchanged()) return cancelChanged(res.kind === 'binder' ? res.path : null)
 
     if (res.kind === 'error') {
-      return setStatus(`Cannot open ${baseName(res.path)} — ${res.error}`)
+      return setStatus(`Cannot open ${baseName(res.path)} — ${plainError(res.error, 'the file could not be read. It may be damaged.')}`)
     }
 
     // An ordinary PDF with nothing of ours inside. When someone tells the OS or
@@ -3049,7 +3069,7 @@ export default function App(): React.JSX.Element {
     if (res.kind === 'plain') {
       const probed = await window.wpt.probe(res.path)
       if (!probed.ok || !probed.probe) {
-        return setStatus(`Cannot open ${baseName(res.path)} — ${probed.error ?? 'unreadable'}`)
+        return setStatus(`Cannot open ${baseName(res.path)} — ${plainError(probed.error, 'the file could not be read. It may be damaged.')}`)
       }
       // A fresh binder, not appended to whatever was open: "Open" replaces, and
       // the unsaved-changes guard at the top of this function already protected
@@ -3086,10 +3106,11 @@ export default function App(): React.JSX.Element {
       const probed = await window.wpt.probe(res.workingPath)
       if (!probed.ok || !probed.probe) {
         await releaseFailedNext(res.path)
-        return setStatus(`Cannot read ${baseName(res.path)} — ${probed.error ?? 'unreadable'}`)
+        return setStatus(`Cannot read ${baseName(res.path)} — ${plainError(probed.error, 'the file could not be read. It may be damaged.')}`)
       }
+      const known = keepKnownPages(parsed.session, res.pageIds)
       const rebound = rebindToBinder(
-        parsed.session,
+        known.session,
         probed.probe as ProbeWire,
         res.workingPath,
         baseName(res.path),
@@ -3103,12 +3124,13 @@ export default function App(): React.JSX.Element {
 
       let nextSession = rebound.session
       let recoveredAutosave = false
+      let notRestored = ''
 
       if (res.pendingAutosave !== undefined) {
         if (!unchanged()) return cancelChanged(res.path)
         const recovery = recoverBinderAutosave(
           res.pendingAutosave,
-          parsed.session,
+          known.session,
           rebound.session,
           probed.probe as ProbeWire,
           res.workingPath,
@@ -3119,7 +3141,8 @@ export default function App(): React.JSX.Element {
         const choice = await window.wpt.chooseAutosave(
           res.path,
           recovery.savedAt,
-          !('error' in recovery)
+          !('error' in recovery),
+          'error' in recovery ? undefined : recovery.notRestored
         )
         if (!unchanged()) return cancelChanged(res.path)
         if (choice === 'cancel') {
@@ -3142,6 +3165,7 @@ export default function App(): React.JSX.Element {
         } else if (!('error' in recovery)) {
           nextSession = recovery.session
           recoveredAutosave = true
+          if (recovery.notRestored) notRestored = ` Not recovered: ${recovery.notRestored}.`
         }
       }
 
@@ -3152,22 +3176,23 @@ export default function App(): React.JSX.Element {
       // Only tape-linked pages disable source jumps. A changed signed page shows
       // as a changed sign-off in Review instead.
       const changedEvidenceCount = res.changedLinkedEvidencePageIds.length
+      const lost = known.replaced ? replacedPagesMessage(known.replaced) : ''
 
       return commitOpen(
         nextSession,
         res.path,
         moved
-          ? `${recoveredAutosave ? 'Recovered unsaved changes in' : 'Opened'} ${baseName(res.path)} — WARNING: another program changed the pages since this was saved, so marks may no longer line up. Check before relying on them${recoveredAutosave ? ', then Save.' : '.'}${changedEvidenceCount ? ` ${changedEvidenceCount} affected source jump(s) are disabled until relinked; footing exceptions remain open.` : ''}`
+          ? `${recoveredAutosave ? 'Recovered unsaved changes in' : 'Opened'} ${baseName(res.path)} — WARNING: ${lost || `another program changed the pages since this was saved, so marks may no longer line up. Check before relying on them${recoveredAutosave ? ', then Save.' : '.'}`}${changedEvidenceCount ? ` ${changedEvidenceCount} affected source jump(s) are disabled until relinked; footing exceptions remain open.` : ''}`
           : recoveredAutosave
-            ? `Recovered unsaved changes in ${baseName(res.path)} — review them, then Save to make them permanent.${changedEvidenceCount ? ` ${changedEvidenceCount} affected source jump(s) are disabled until relinked; footing exceptions remain open.` : ''}`
-            : `Opened ${baseName(res.path)} — ${nextSession.pages.length} pages.${changedEvidenceCount ? ` ${changedEvidenceCount} affected source jump(s) are disabled until relinked; footing exceptions remain open.` : ''}`,
+            ? `Recovered unsaved changes in ${baseName(res.path)} — review them, then Save to make them permanent.${notRestored}${changedEvidenceCount ? ` ${changedEvidenceCount} affected source jump(s) are disabled until relinked; footing exceptions remain open.` : ''}`
+            : `Opened ${baseName(res.path)} — ${nextSession.pages.length} pages.${res.pagesReordered ? ' Another program changed the page order. Marks and tapes followed their pages.' : ''}${changedEvidenceCount ? ` ${changedEvidenceCount} affected source jump(s) are disabled until relinked; footing exceptions remain open.` : ''}`,
         !moved && !recoveredAutosave
       )
     }
 
     // ---- the older two-file format, opened once so it can be converted
     if (res.session === undefined) {
-      return setStatus(`Cannot open session — ${res.error ?? 'unreadable file'}`)
+      return setStatus(`Cannot open session — ${plainError(res.error, 'the file could not be read. It may be damaged.')}`)
     }
     let parsed = parseSession(res.session)
     let recovered = !!res.recoveredFrom
@@ -3201,7 +3226,7 @@ export default function App(): React.JSX.Element {
         }
         const checked = await window.wpt.probe(replacement)
         if (!checked.ok || !checked.probe) {
-          return setStatus(`Cannot use ${baseName(replacement)} — ${checked.error ?? 'unreadable'}`)
+          return setStatus(`Cannot use ${baseName(replacement)} — ${plainError(checked.error, 'the file could not be read. It may be damaged.')}`)
         }
         candidate = replacement
         probe = checked.probe as ProbeWire
@@ -4502,7 +4527,7 @@ export default function App(): React.JSX.Element {
         >
           ↓
         </button>
-        <button onClick={remove} disabled={!count} title="Delete (undoable)  ⌫">
+        <button onClick={remove} disabled={!count} title={`Delete (undoable)  ${DELETE_KEY}`}>
           Delete
         </button>
         <StatusMenu
@@ -4671,7 +4696,7 @@ export default function App(): React.JSX.Element {
               style={{ color: kind === 'highlight' ? '#c9a800' : SHAPE_COLORS[shapeColor] }}
               onClick={() => setArmed({ kind })}
               title={`${label} — drag to draw  (${key})${
-                kind === 'rect' || kind === 'ellipse' ? '. Hold ⇧ for a square/circle.' : ''
+                kind === 'rect' || kind === 'ellipse' ? `. Hold ${SHIFT.replace('+', '')} for a square/circle.` : ''
               }`}
             >
               {kind === 'textbox' ? <span className="glyph-note">{glyph}</span> : glyph}
@@ -4709,12 +4734,12 @@ export default function App(): React.JSX.Element {
         <button onClick={undo} title={`Undo  ${MOD}Z`}>
           ↶
         </button>
-        <button onClick={redo} title={`Redo  ${MOD}⇧Z`}>
+        <button onClick={redo} title={`Redo  ${MOD}${SHIFT}Z`}>
           ↷
         </button>
-        <span className="spacer" />
-        {/* Add sits with Open and Save: they are the file verbs, and it was
-            stranded at the far left away from the two it belongs with. */}
+        {/* Add, Open and Save are the file verbs. They wrap as one group, so a
+            narrow window never leaves one of them alone on a second row. */}
+        <span className="toolbar-file">
         <button
           onClick={addViaDialog}
           disabled={busy}
@@ -4731,9 +4756,10 @@ export default function App(): React.JSX.Element {
           onSaveAs={() => void saveBinder(true)}
           onSendOut={() => void saveCopyToSendOut()}
           disabled={busy || !pages.length}
-          saveHint={`Save this binder  ${MOD}S    (${MOD}⇧S to save it under a new name)`}
+          saveHint={`Save this binder  ${MOD}S    (${MOD}${SHIFT}S to save it under a new name)`}
           sendHint={`Save a copy for a client or a file room. Marks are printed on permanently and it cannot be reopened for editing.  ${MOD}E`}
         />
+        </span>
         </div>
         <button type="button" className="touch-compare-menu" onClick={openCompare}>Compare pages…</button>
         <button type="button" className="touch-doc-intel-menu" onClick={openDocIntel}>Document Intelligence…</button>
@@ -4756,7 +4782,7 @@ export default function App(): React.JSX.Element {
           <button className="binder-find-trigger" type="button" onClick={openFind}
             title={`Find in binder  ${MOD}F`}>Find</button>
           <button type="button" className="edit-copy-trigger" onClick={openEditCopy}
-            title={`Edit a separate PDF copy  ${MOD}⇧E`}>Edit a copy…</button>
+            title={`Edit a separate PDF copy  ${MOD}${SHIFT}E`}>Edit a copy…</button>
           <PdfToolsMenu
             triggerAttributes={{ 'data-locate-original-trigger': '' }}
             items={[
@@ -4773,8 +4799,8 @@ export default function App(): React.JSX.Element {
               {
                 className: 'form-copy-trigger',
                 label: 'Fill a form…',
-                title: `Fill a native PDF form in a new copy  ${MOD}⇧U`,
-                shortcut: `${MOD}⇧U`,
+                title: `Fill a native PDF form in a new copy  ${MOD}${SHIFT}U`,
+                shortcut: `${MOD}${SHIFT}U`,
                 keyShortcuts: 'Control+Shift+U Meta+Shift+U',
                 onSelect: openFormCopy
               },
@@ -5173,7 +5199,6 @@ export default function App(): React.JSX.Element {
             />
           </>
         )}
-      </div>
 
       {findOpen && <BinderFindPanel session={session} query={findQuery} ocr={findOcr}
         state={findState} searchable={findSearchable} unsearchable={findUnsearchable} imageNeedsOcr={findImageNeedsOcr}
@@ -5193,6 +5218,7 @@ export default function App(): React.JSX.Element {
           setFindChecking(false); setFindTapeId(id); setFindTapeNotice('') }}
         onAddFigure={() => void addFindFigure()}
         onSelect={(hit) => void activateFindHit(hit)} onStep={stepFindHit} onStop={stopFind} onClose={closeFind} />}
+      </div>
 
       {compareOpen && <ComparePagesWorkspace binderPage={binderPageOriginal(session, current?.id)} onClose={() => setCompareOpen(false)} />}
       {docIntelOpen && (
@@ -5242,7 +5268,7 @@ export default function App(): React.JSX.Element {
                     : `Created native binder tape ${res.tapeId} (${res.addedEntries} entries).`
                 }
               } catch (err) {
-                return { ok: false, message: err instanceof Error ? err.message : String(err) }
+                return { ok: false, message: plainError(err, 'The tape could not be created.') }
               }
             }}
             onAppendNativeTape={({ tapeId, cells }) => {
@@ -5320,7 +5346,7 @@ export default function App(): React.JSX.Element {
                 revision: current.revision, documentId: current.documentId })
               setReviewOpen(false)
             } catch (error) {
-              const reason = error instanceof Error ? error.message : 'Could not prepare the internal register.'
+              const reason = plainError(error, 'Could not prepare the internal register.')
               setRegisterOpenError(reason)
               setStatus(reason)
             }
@@ -5486,7 +5512,7 @@ export default function App(): React.JSX.Element {
               setAgentWriteMode(await window.wpt.setAgentWriteMode(mode))
             } catch (error) {
               setAgentWriteMode(await window.wpt.agentWriteMode())
-              setStatus(`That choice was not saved. ${String((error as Error).message ?? error)}`)
+              setStatus(`That choice was not saved. ${plainError(error, 'Try again.')}`)
             }
           }}
           onToggleLive={async () => {
@@ -5555,7 +5581,7 @@ export default function App(): React.JSX.Element {
 
       <AgentApprovalCard
         view={approvals}
-        shortcut={window.wpt.platform === 'darwin' ? '⇧⌘A' : 'Ctrl+Shift+A'}
+        shortcut={`${MOD}${SHIFT}A`}
         pageNumber={(id) => {
           const at = pages.findIndex((page) => page.id === id)
           return at < 0 ? null : at + 1
@@ -5663,8 +5689,10 @@ export default function App(): React.JSX.Element {
         </button>
         <span className="muted">
           {binderPath ? baseName(binderPath) : 'unsaved binder'}
-          {dirty ? ' · unsaved changes' : binderPath ? ' · saved' : ''} · drag to reorder · [ ] rotate ·
-          ⌫ delete · {MOD}Z undo
+          {dirty ? ' · unsaved changes' : binderPath ? ' · saved' : ''}
+          <span className="key-hints">
+            {` · drag to reorder · [ ] to rotate · ${DELETE_KEY} to remove · ${MOD}Z to undo`}
+          </span>
         </span>
       </footer>
       {shortcutsOpen && <ShortcutsDialog isMac={window.wpt.platform === 'darwin'}

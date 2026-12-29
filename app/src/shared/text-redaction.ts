@@ -28,5 +28,7 @@ export interface TextRedactionApplyResult {
     verified: boolean
     rawBytesClean: boolean
     extractors: Record<string, { leaks: string[]; clean: boolean }>
+    /** Attached files that could not be searched, such as zip, Office or locked files. */
+    attachmentsNotChecked?: string[]
   }
 }

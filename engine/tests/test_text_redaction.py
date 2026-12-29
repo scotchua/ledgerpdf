@@ -475,3 +475,24 @@ def test_type0_cid_font_and_tc_preserve_trailing_glyph_x_positions(tmp_path: Pat
     assert res["verification"]["verified"] is True
     x_after = _suffix_x(out)
     assert abs(x_after - x_before) < 1.0, f"Suffix x shifted: before={x_before}, after={x_after}"
+
+
+def test_refusal_explains_itself_without_repeating_the_text(tmp_path: Path, monkeypatch):
+    """A refusal is read by a person: it says what to do and never prints the terms or check results."""
+    import workpaper_engine.text_redaction as tr
+    src = tmp_path / "short.pdf"
+    _make_sensitive_pdf(src)
+    monkeypatch.setattr(tr, "_verify_removed_independent", lambda *a, **kw: {"verified": False, "rawLeaks": ["x"]})
+    for terms, said in ((["12-"], "short"), (["Taxpayer"], "still be found")):
+        found = search_sensitive_text({"path": str(src), "terms": terms})
+        out = tmp_path / f"{len(terms[0])}.pdf"
+        with pytest.raises(TextRedactionRefusal, match="VERIFY_FAILED") as refused:
+            redact_sensitive_text({
+                "path": str(src), "output_path": str(out), "terms": terms,
+                "approved_match_ids": [m["matchId"] for m in found["matches"]],
+                "expected_sha256": found["source_sha256"],
+            }, mode="apply")
+        text = str(refused.value)
+        assert said in text and "no copy was saved" in text
+        assert terms[0] not in text and "{" not in text
+        assert not out.exists()

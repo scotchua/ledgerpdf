@@ -37,7 +37,7 @@ export function AgentAccessPanel({
     needsElectronRunAsNode: boolean
     unstableReason?: string
   } | null>(null)
-  const [copied, setCopied] = useState(false)
+  const [copied, setCopied] = useState<'' | 'yes' | 'no'>('')
   const [busy, setBusy] = useState(false)
   const dialog = useRef<HTMLDivElement>(null)
   const heading = useRef<HTMLParagraphElement>(null)
@@ -232,12 +232,14 @@ export function AgentAccessPanel({
               <button
                 className="ap-add"
                 onClick={() => {
-                  void navigator.clipboard.writeText(connect.command)
-                  setCopied(true)
-                  window.setTimeout(() => setCopied(false), 1600)
+                  const show = (result: 'yes' | 'no'): void => {
+                    setCopied(result)
+                    window.setTimeout(() => setCopied(''), result === 'yes' ? 1600 : 6000)
+                  }
+                  navigator.clipboard.writeText(connect.command).then(() => show('yes'), () => show('no'))
                 }}
               >
-                {copied ? 'Copied' : 'Copy command'}
+                {copied === 'yes' ? 'Copied' : copied === 'no' ? 'Not copied. Select the command above and copy it.' : 'Copy command'}
               </button>
             </div>
           </section>

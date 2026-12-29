@@ -19,6 +19,7 @@ Windows the default did not carry them.
 
 from __future__ import annotations
 
+import io
 import json
 import signal
 import sys
@@ -39,8 +40,9 @@ def _open_binder(path: str) -> dict:
     someone is importing, which is the normal case. The caller decides.
     """
     from . import session_store
-    with pikepdf.open(path) as pdf:
-        return session_store.read_session(pdf)
+    data, digest = session_store.read_version(path)
+    with pikepdf.open(io.BytesIO(data)) as pdf:
+        return {**session_store.read_session(pdf), "file_sha256": digest}
 
 
 def _handle_docintel_render_page(command: dict) -> dict:
@@ -412,7 +414,9 @@ def handle(command: dict) -> dict:
         # A spreadsheet as DATA. The rendered page loses which column a figure
         # sits in, which on a trial balance is the whole meaning.
         from .sheets import read_cells
-        return {"ok": True, "cells": read_cells(command["path"])}
+        from .sources import as_imported
+        with as_imported(command["path"], command.get("imported_sha256")) as path:
+            return {"ok": True, "cells": read_cells(path)}
     if cmd == "materialize":
         # The pages a non-PDF source BECOMES, as PDF bytes. The renderer shows a
         # spreadsheet by displaying exactly the pages that will be exported,
@@ -437,7 +441,8 @@ def handle(command: dict) -> dict:
         from . import session_store
         return {
             "ok": True,
-            "result": session_store.clean_copy(command["path"], command["output"]),
+            "result": session_store.clean_copy(
+                command["path"], command["output"], command.get("expected_sha256")),
         }
     if cmd == "compress_copy":
         from .compress_copy import compress_copy

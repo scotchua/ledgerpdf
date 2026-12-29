@@ -84,7 +84,7 @@ def preview_index(dialog):
     dialog.get_by_role('button', name='Preview index rows').click()
     summary = dialog.locator('.preflight-index-preview > p')
     summary.wait_for(timeout=30000)
-    values = re.search(r'(\d+) bookmark rows on (\d+) index pages?, after (\d+) binder pages', summary.inner_text())
+    values = re.search(r'(\d+) bookmark rows? on (\d+) index pages?, after (\d+) binder pages', summary.inner_text())
     assert values, summary.inner_text()
     rows, appendix, originals = map(int, values.groups())
     assert rows >= 65 and appendix >= 2 and originals == 4, (rows, appendix, originals)

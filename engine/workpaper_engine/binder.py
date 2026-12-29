@@ -28,6 +28,7 @@ Binder spec (JSON-friendly dict):
 
 from __future__ import annotations
 
+import errno
 import os
 import math
 import re
@@ -39,9 +40,12 @@ import pikepdf
 from pikepdf import Array, Dictionary, Name, OutlineItem
 
 from . import appearance, documents, graphic_stamps, images, native_links, outline_dest, session_store, sheets, shapes, status
+from .edit_copy_io import _publish_exclusively
 from .bookmark_index import append_bookmark_index, plan_index
+from .form_carry import FormSource, carry_form_settings
 from .page_labels import write_page_labels
-from .geometry import PageGeom, center_on_page, crop_page_object, is_page_crop, page_geom, visual_to_user
+from .geometry import (PageGeom, center_on_page, crop_page_object, drop_crop_off_the_paper, is_page_crop, page_geom,
+                       page_rotation, visual_to_user)
 from .probe import fingerprint_file, sanitize_text
 
 
@@ -648,6 +652,45 @@ def _build_outline_items(
     return items
 
 
+def _drop_reservation(output: Path, reserved: os.stat_result) -> None:
+    """Remove the empty file that held a name, unless another program has it now."""
+    try:
+        found = os.lstat(output)
+        if os.path.samestat(found, reserved) and found.st_size == 0:
+            os.unlink(output)
+    except OSError:
+        pass
+
+
+def _publish_new(temporary: Path, output: Path) -> None:
+    """Give a finished file its name only if nothing has that name yet."""
+    try:
+        try:
+            _publish_exclusively(str(temporary), output)
+        except ValueError:
+            # This volume cannot do that in one step. Take the name, then fill it.
+            descriptor = os.open(output, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            try:
+                reserved = os.fstat(descriptor)
+            finally:
+                os.close(descriptor)
+            try:
+                # Fill only the reservation itself. If it is gone, or another program's
+                # file (even an empty one) is there, the name is no longer ours.
+                try:
+                    found = os.lstat(output)
+                except FileNotFoundError:
+                    found = None
+                if found is None or found.st_size or not os.path.samestat(found, reserved):
+                    raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(output))
+                os.replace(temporary, output)
+            except BaseException:
+                _drop_reservation(output, reserved)
+                raise
+    except FileExistsError:
+        raise ValueError("export destination appeared while the export was being prepared") from None
+
+
 def export_binder(spec: dict) -> dict:
     """Materialize a binder spec to a single PDF. Returns a result summary.
 
@@ -754,6 +797,8 @@ def export_binder(spec: dict) -> dict:
             # Likewise record which source annotation sits in which /Annots
             # slot of each included page; assembly may copy them.
             annotation_graph = _capture_annotation_graph(sources, spec["pages"])
+            form_sources = {key: FormSource(pdf, Path(spec["sources"][key]).name)
+                            for key, pdf in sources.items()}
             for i, entry in enumerate(spec["pages"]):
                 src = sources[entry["source"]]
                 # add_pages_from, not pages.append: append alone drops the
@@ -763,6 +808,12 @@ def export_binder(spec: dict) -> dict:
                 # same source imported twice).
                 out.add_pages_from(src, [entry["index"]])
                 final_index[entry["id"]] = i
+            carry_form_settings(
+                out,
+                [(form_sources[entry["source"]], entry["index"], page)
+                 for entry, page in zip(spec["pages"], out.pages, strict=True)],
+                link_warnings,
+            )
 
             # Repeated imports can inherit mutations made to their first
             # imported occurrence. Apply crop and rotation once all copies exist.
@@ -770,14 +821,15 @@ def export_binder(spec: dict) -> dict:
             # comes before the turn. Everything placed below then sees the final
             # visible page.
             for page, entry in zip(out.pages, spec["pages"], strict=True):
+                if spec.get("accessible") is not True:  # that export refuses such a page and says why
+                    drop_crop_off_the_paper(page.obj)
                 if entry.get("crop") is not None:
                     if not is_page_crop(entry["crop"]):
                         raise ValueError("A page crop in this binder is not valid.")
                     crop_page_object(page.obj, entry["crop"])
                 delta = int(entry.get("rotate", 0)) % 360
                 if delta:
-                    current = int(page.obj.get(Name.Rotate, 0))
-                    page.obj.Rotate = (current + delta) % 360
+                    page.obj.Rotate = (page_rotation(page.obj) + delta) % 360
 
             # A page used more than once arrives with the same annotation
             # objects on every copy. Separate them before anything below
@@ -814,6 +866,7 @@ def export_binder(spec: dict) -> dict:
             #     session inside it. Step 6 re-embeds a fresh one when the save
             #     is a working save.
             session_store.strip_embedded_session(out)
+            session_store.stamp_page_ids(out, None)
 
             # 2b. Normalize pre-existing annotations on imported pages: repoint /P
             #    at the new page so no annotation references its old document.
@@ -1055,12 +1108,18 @@ def export_binder(spec: dict) -> dict:
             if actual["sha256"] != expected.get("sha256"):
                 raise ValueError(f"source changed during export: {spec['sources'][key]}")
 
+        # Windows requires a writable handle to fsync: _commit() on a
+        # read-only fd raises EBADF, where POSIX is happy to flush one.
+        with temp_output.open("rb+") as handle:
+            os.fsync(handle.fileno())
+        output_sha256 = fingerprint_file(str(temp_output))["sha256"]
         # MCP exports carry the destination state observed under their
         # cross-process lease. Recheck it at the last possible moment: another
         # program does not honor our lock and could save or create this path
         # while the new PDF is being materialized. The assertion turns that
         # race into a refusal rather than replacing a person's newer bytes.
         output_guard = spec.get("output_guard")
+        new_name = False
         if output_guard:
             expected_output_sha256 = output_guard.get("sha256")
             if expected_output_sha256 is not None:
@@ -1074,18 +1133,13 @@ def export_binder(spec: dict) -> dict:
                         "export destination changed while the replacement was being prepared"
                     )
             elif output_guard.get("must_not_exist"):
-                if output.exists():
-                    raise ValueError(
-                        "export destination appeared while the export was being prepared"
-                    )
+                new_name = True
             else:
                 raise ValueError("invalid export output guard")
-
-        # Windows requires a writable handle to fsync: _commit() on a
-        # read-only fd raises EBADF, where POSIX is happy to flush one.
-        with temp_output.open("rb+") as handle:
-            os.fsync(handle.fileno())
-        os.replace(temp_output, output)
+        if new_name:
+            _publish_new(temp_output, output)
+        else:
+            os.replace(temp_output, output)
         try:
             directory_fd = os.open(output.parent, os.O_RDONLY)
             try:
@@ -1099,6 +1153,7 @@ def export_binder(spec: dict) -> dict:
 
     return {
         "output": str(output),
+        "output_sha256": output_sha256,
         "pages": n_pages,
         "marks": n_marks,
         "flattened": flatten,

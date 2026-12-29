@@ -16,7 +16,7 @@ import re
 import tempfile
 from dataclasses import dataclass, field
 from datetime import date
-from decimal import Decimal
+from decimal import MAX_PREC, Context, Decimal
 from pathlib import Path
 from typing import Any
 
@@ -266,6 +266,7 @@ def _write_table_to_sheet(
     options: ExcelExportOptions,
     provenance_rows: list[list[Any]],
     doc_label: str,
+    imprecise: list[str] | None = None,
 ) -> tuple[int, int, int, int, int, int]:
     """Write a single ExtractedTable onto `ws` starting at 1-based `start_row`.
 
@@ -320,18 +321,26 @@ def _write_table_to_sheet(
                 ws_cell.number_format = "yyyy-mm-dd"
             else:
                 pa = parse_financial_amount(raw)
-                if pa.amount is not None and pa.state in ("verified_positive", "verified_negative", "verified_zero"):
+                figure = pa.amount if pa.state in ("verified_positive", "verified_negative", "verified_zero") else None
+                if figure is not None and pa.is_percent:
+                    figure = figure.scaleb(-2, Context(prec=MAX_PREC))
+                # Excel keeps 15 significant digits. A longer figure stays text, with every digit.
+                if figure is not None and Decimal(format(float(figure), ".15g")) != figure:
+                    figure = None
+                    if imprecise is not None:
+                        imprecise.append(f"{ws.title}!{get_column_letter(c)}{r}")
+                if figure is not None:
                     numeric_written += 1
                     numeric_cols_seen.add(c)
+                    # Show the decimals the page prints, and never fewer than cents.
+                    fraction = "." + "0" * min(30, max(2, -int(pa.amount.as_tuple().exponent)))
+                    ws_cell.value = float(figure)
                     if pa.is_percent:
-                        ws_cell.value = float(pa.amount / Decimal("100"))
-                        ws_cell.number_format = "0.00%"
+                        ws_cell.number_format = f"0{fraction}%"
                     elif pa.currency == "USD" or "$" in raw:
-                        ws_cell.value = float(pa.amount)
-                        ws_cell.number_format = "$#,##0.00;($#,##0.00);\"-\""
+                        ws_cell.number_format = f"$#,##0{fraction};($#,##0{fraction});\"-\""
                     else:
-                        ws_cell.value = float(pa.amount)
-                        ws_cell.number_format = "#,##0.00;(#,##0.00);\"-\""
+                        ws_cell.number_format = f"#,##0{fraction};(#,##0{fraction});\"-\""
                 else:
                     safe_txt = sanitize_excel_text(raw)
                     if safe_txt != raw:
@@ -501,6 +510,7 @@ def export_pdf_to_excel(
     total_groups = 0
     total_rep_hdrs = 0
     warnings: list[str] = []
+    imprecise: list[str] = []
 
     single_sheet_ws = None
     single_sheet_next_row = 1
@@ -544,7 +554,7 @@ def export_pdf_to_excel(
             for t in tbl_res.tables:
                 single_sheet_ws.cell(row=single_sheet_next_row, column=1, value=f"{src_path.name} — {t.table_id}").font = Font(bold=True)
                 single_sheet_next_row, cw, nw, san, grp, rh = _write_table_to_sheet(
-                    single_sheet_ws, t, start_row=single_sheet_next_row + 1, options=opts, provenance_rows=provenance_rows, doc_label=src_path.name
+                    single_sheet_ws, t, start_row=single_sheet_next_row + 1, options=opts, provenance_rows=provenance_rows, doc_label=src_path.name, imprecise=imprecise
                 )
                 total_cells += cw
                 total_numeric += nw
@@ -560,7 +570,7 @@ def export_pdf_to_excel(
                 r_cursor = 1
                 for t in p_tables:
                     r_cursor, cw, nw, san, grp, rh = _write_table_to_sheet(
-                        ws, t, start_row=r_cursor, options=opts, provenance_rows=provenance_rows, doc_label=src_path.name
+                        ws, t, start_row=r_cursor, options=opts, provenance_rows=provenance_rows, doc_label=src_path.name, imprecise=imprecise
                     )
                     total_cells += cw
                     total_numeric += nw
@@ -572,7 +582,7 @@ def export_pdf_to_excel(
                 title = f"{src_path.stem[:14]}_T{t_i}" if len(paths) > 1 else f"Table_{t_i}_P{t.page_index + 1}"
                 ws = wb.create_sheet(title=_safe_sheet_title(title, used_names))
                 _, cw, nw, san, grp, rh = _write_table_to_sheet(
-                    ws, t, start_row=1, options=opts, provenance_rows=provenance_rows, doc_label=src_path.name
+                    ws, t, start_row=1, options=opts, provenance_rows=provenance_rows, doc_label=src_path.name, imprecise=imprecise
                 )
                 total_cells += cw
                 total_numeric += nw
@@ -580,6 +590,12 @@ def export_pdf_to_excel(
                 total_groups += grp
                 total_rep_hdrs += rh
 
+    if imprecise:
+        shown = ", ".join(imprecise[:5]) + (", and more" if len(imprecise) > 5 else "")
+        warnings.append(
+            f"{len(imprecise)} figure(s) have more digits than Excel can hold and were kept as text: {shown}. "
+            "Excel sums skip them."
+        )
     total_discrepancies = sum(len(fr.discrepancies) for _, fr in all_fin_results)
     if opts.profile == "prior_year_comparison":
         ws_var = wb.create_sheet(title=_safe_sheet_title("Prior_Year_Comparison", used_names))

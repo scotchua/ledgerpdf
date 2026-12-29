@@ -127,8 +127,11 @@ body {
   margin: 0 2px;
 }
 
-.toolbar .spacer {
-  flex: 1;
+.toolbar .toolbar-file {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
 }
 
 /* Find, Edit a copy, PDF tools and Review binder (with its count). The row
@@ -323,6 +326,7 @@ button.link {
 /* Bookmarks left, page centre, thumbnails right — the bookmark tree is how you
    navigate a 62-page binder, so it sits where a reader expects a contents pane. */
 .body {
+  position: relative;
   display: grid;
   grid-template-columns: var(--side-w, 300px) 5px minmax(0, 1fr) 172px;
   min-height: 0;
@@ -497,6 +501,7 @@ button.link {
 .pageview-bar {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   justify-content: space-between;
   gap: var(--md);
   padding: var(--xs) var(--md);
@@ -547,6 +552,9 @@ button.link {
 .pageview > .sheet-scroll { grid-area: 2 / 1; }
 .sheet-scroll {
   overflow: auto;
+  /* The space for the vertical scroll bar is always kept, so fitting a page to
+     the width cannot make the bar come and go and change the width again. */
+  scrollbar-gutter: stable;
   padding: var(--lg);
 }
 
@@ -2206,6 +2214,7 @@ button.link {
 
 .statusbar {
   display: flex;
+  align-items: center;
   justify-content: space-between;
   gap: var(--md);
   padding: var(--xs) var(--md);
@@ -3166,7 +3175,7 @@ button.review-close {
 
 .review-overview {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(5, 1fr);
   gap: 1px;
   background: var(--border);
   border-bottom: 1px solid var(--border);
@@ -3727,6 +3736,9 @@ button.review-page-link {
   padding: var(--md) var(--lg);
 }
 
+.preflight-body th,
+.preflight-body td { padding: 2px 14px 2px 0; text-align: left; }
+
 .preflight-fact {
   padding: var(--sm);
   background: var(--bg);
@@ -3998,7 +4010,9 @@ button.preflight-anyway.armed:hover:not(:disabled) {
 .initials-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 60;
+  /* Above the Find panel (70), the narrow-window Tools drawer (75), the review
+     drawer (80) and the Pages and Outline sheets (82): this is a question. */
+  z-index: 86;
   background: rgb(0 0 0 / 0.18);
   display: flex;
   align-items: flex-start;
@@ -4270,6 +4284,8 @@ button.preflight-anyway.armed:hover:not(:disabled) {
 .live-settings {
   font-size: 11.5px;
   padding: 2px 7px;
+  flex: none;
+  white-space: nowrap;
 }
 
 .ap-choice {
@@ -4592,6 +4608,7 @@ button.preflight-anyway.armed:hover:not(:disabled) {
   }
   .app:has(.touch-review-nav) .toolbar.touch-tools-open { display: block; }
   .app:has(.touch-review-nav) .toolbar button { min-height: 44px; }
+  .app:has(.touch-review-nav) .toolbar > button { align-items: center; margin: 4px 4px 0 0; }
   .binder-review-bar {
     order: -1;
     min-height: 40px;
@@ -4853,7 +4870,7 @@ button.preflight-anyway.armed:hover:not(:disabled) {
   color: var(--text); background: var(--surface);
 }
 .redaction-dialog::backdrop { background: rgb(17 30 34 / 0.55); }
-.redaction-workspace { width: 100%; max-width: 100%; box-sizing: border-box; }
+.redaction-dialog > .redaction-workspace { width: 100%; max-width: 100%; box-sizing: border-box; }
 .redaction-workspace header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .redaction-workspace p { max-width: 75ch; line-height: 1.45; }
 .redaction-dialog :is(button, input, select) { min-height: 44px; }
@@ -5003,6 +5020,7 @@ button.preflight-anyway.armed:hover:not(:disabled) {
 /* Text highlight copy: every printed word of the page is a button laid over the rendered page. */
 .comments-add-highlight { min-height: 28px; }
 .comments-panel .panel-head { flex-wrap: wrap; gap: 4px; }
+.comments-panel .panel-head button { white-space: nowrap; }
 .text-highlight-stage { cursor: default; }
 /* Selectors are deliberately more specific than the global button hover and disabled rules, which
    would otherwise paint an opaque fill over, or fade, the printed word underneath. */
@@ -5228,6 +5246,7 @@ button.preflight-anyway.armed:hover:not(:disabled) {
 .compare-command span { color: var(--muted); }
 .compare-primary { color: #fff; background: var(--primary); }
 .compare-error, .compare-limits { color: var(--warning); }
+.compare-notice { color: var(--text); }
 .compare-result { display: grid; gap: 12px; }
 .compare-findings { flex-wrap: wrap; gap: 5px 15px; font-weight: 600; }
 .compare-images, .compare-lines { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
@@ -5350,12 +5369,13 @@ button.preflight-anyway.armed:hover:not(:disabled) {
   padding-right: min(380px, 38vw);
 }
 .app:has(.binder-find-panel) .rail { display: none; }
+/* Inside .body, so it ends exactly at the toolbar and the footer however tall they are. */
 .binder-find-panel {
-  position: fixed;
+  position: absolute;
   z-index: 70;
-  top: 140px;
+  top: 0;
   right: 0;
-  bottom: 28px;
+  bottom: 0;
   width: min(380px, 38vw);
   min-width: 300px;
   display: flex;
@@ -5759,7 +5779,6 @@ button.preflight-anyway.armed:hover:not(:disabled) {
     grid-template-columns: minmax(0, 1fr);
     padding-right: min(380px, 38vw);
   }
-  .binder-find-panel { top: 91px; width: min(380px, 38vw); }
   .binder-find-panel button { min-height: 44px; }
   .binder-find-controls > input,
   .binder-find-controls label { min-height: 44px; }
@@ -5773,6 +5792,7 @@ button.preflight-anyway.armed:hover:not(:disabled) {
     padding-bottom: 45dvh;
   }
   .binder-find-panel {
+    position: fixed;
     inset: auto 0 0;
     width: 100vw;
     min-width: 0;
@@ -5810,7 +5830,9 @@ button.preflight-anyway.armed:hover:not(:disabled) {
 .ne-overlay {
   position: fixed;
   inset: 0;
-  z-index: 60;
+  /* A full-window workspace: above the Find panel (70) and the narrow-window
+     drawers (75 to 82), below the dialogs that start at 90. */
+  z-index: 85;
   background: rgba(15, 23, 42, 0.58);
   display: flex;
   padding: 14px;
@@ -5935,7 +5957,9 @@ button.preflight-anyway.armed:hover:not(:disabled) {
   flex-direction: column;
   font-size: 12px;
 }
+.ne-queue-status:empty { display: none; }
 .ne-queue-status > .ne-banner { flex: 1; }
+.ne-queue-empty { flex: 1; display: flex; align-items: center; padding: 0 14px; color: var(--muted, #4b5563); }
 .ne-main-split { flex: 1; display: flex; min-height: 0; }
 .ne-canvas-area {
   flex: 1;
@@ -6134,3 +6158,11 @@ textarea:focus-visible,
   color: #3a2c00;
 }
 .discard-prompt span { flex: 1 1 16rem; }
+
+.preflight-pages { border-collapse: collapse; }
+.preflight-pages th, .preflight-pages td { padding: 3px 16px 3px 0; text-align: left; vertical-align: top; }
+
+/* On smaller windows the message needs this room. Shortcuts (?) lists the keys. */
+@media (pointer: coarse), (max-width: 1400px) {
+  .statusbar .key-hints { display: none; }
+}

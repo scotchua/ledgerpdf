@@ -174,7 +174,9 @@ import {
   cropPages,
   cropsFromMargins,
   cropUndo,
+  keepKnownPages,
   rebindToBinder,
+  replacedPagesMessage,
   rotateVisual,
   samePrintedOccurrence,
   setBookmarkTitle,
@@ -188,6 +190,7 @@ import {
   tapeTotal,
   tapeRunningCents,
   tapeSize,
+  rotationTapeError,
   tapeFitError,
   tapeSourceIdentity,
   tapeSourceAvailable,
@@ -3721,6 +3724,8 @@ registerTool(
         geometry_matches?: boolean
         changed_evidence_page_ids?: string[]
         changed_linked_evidence_page_ids?: string[]
+        page_ids?: Array<string | null>
+        file_sha256?: string
         session?: unknown
       }
       if (!info.found) {
@@ -3739,13 +3744,15 @@ registerTool(
       // Same two steps the app takes: a de-marked working copy beside the
       // binder, then re-point the session at the binder's own pages.
       const working = workingCopyPathFor(target)
-      const cleaned = await runEngine({ cmd: 'clean_copy', path: target, output: working })
+      const cleaned = await runEngine({ cmd: 'clean_copy', path: target, output: working,
+        ...(info.file_sha256 ? { expected_sha256: info.file_sha256 } : {}) })
       if (!cleaned.ok) return fail(`cannot open binder — ${cleaned.error}`)
       const probed = await runEngine({ cmd: 'probe', path: working })
       if (!probed.ok) return fail(`cannot read the binder's pages — ${probed.error}`)
 
+      const known = keepKnownPages(parsed.session, info.page_ids)
       const rebound = rebindToBinder(
-        parsed.session,
+        known.session,
         probed.probe as ProbeWire,
         working,
         baseName(target),
@@ -3772,8 +3779,9 @@ registerTool(
               'The binder and open exceptions remain available, but jumps to affected figures are disabled until you relink them.'
             : '') +
           (moved
-            ? `\n\nWARNING: another program changed the pages since this was saved, so marks may ` +
-              `no longer line up. Check before relying on them.`
+            ? '\n\nWARNING: ' + (known.replaced ? replacedPagesMessage(known.replaced)
+              : 'another program changed the pages since this was saved, so marks may no longer line up. ' +
+                'Check before relying on them.')
             : '')
       )
     } catch (e) {
@@ -3936,6 +3944,8 @@ registerTool(
   async ({ pageIds, degrees }) => {
     if (degrees % 90 !== 0) return fail('degrees must be a multiple of 90')
     const present = new Set(session.pages.map((p) => p.id))
+    const cutOff = rotationTapeError(session, pageIds, degrees)
+    if (cutOff) return fail(cutOff)
     session = rotatePages(session, pageIds, degrees)
     mutating('rotate_pages', `Rotated ${pageIds.length} page(s) by ${degrees}°`, true, undefined,
       { kind: 'rotate', pageIds: pageIds.filter((id) => present.has(id)), degrees })
@@ -6028,6 +6038,12 @@ function pageTextResult(page: TextPageRef, wire?: TextWirePage): PageTextResult 
   }
 }
 
+/** Holds a read to the bytes this binder imported. The engine refuses any others. */
+function asImported(sourceId: string): { imported_sha256?: string } {
+  const imported = session.sources.find((source) => source.id === sourceId)?.fingerprint?.sha256
+  return imported ? { imported_sha256: imported } : {}
+}
+
 /** A fixed-size binder-order window, with one engine call per source. */
 async function pageTexts(pages: TextPageRef[], useOcr = false, validatedPdfWords = false,
   expectedSha256?: string): Promise<PageTextResult[]> {
@@ -6050,7 +6066,7 @@ async function pageTexts(pages: TextPageRef[], useOcr = false, validatedPdfWords
   for (const group of groups.values()) {
     const indices = [...new Set(group.members.map(({ page }) => page.index))]
     const read = async (wanted: number[], withOcr = useOcr): Promise<TextWirePage[]> => {
-      const res = await runEngine({ cmd: 'text', path: group.path, pages: wanted,
+      const res = await runEngine({ cmd: 'text', path: group.path, pages: wanted, ...asImported(group.members[0].page.source),
         ...(withOcr ? { ocr: true } : {}),
         ...(validatedPdfWords ? { validated_pdf_words: true } : {}),
         ...(expectedSha256 ? { expected_sha256: expectedSha256 } : {}) })
@@ -7266,7 +7282,7 @@ registerTool(
     } catch (e) {
       return fail(String((e as Error).message ?? e))
     }
-    const res = await runEngine({ cmd: 'cells', path: sourcePath })
+    const res = await runEngine({ cmd: 'cells', path: sourcePath, ...asImported(src.id) })
     if (!res.ok) return fail(`could not read cells: ${String(res.error)}`)
     const data = res.cells as {
       sheets: Array<{

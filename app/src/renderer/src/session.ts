@@ -1169,6 +1169,36 @@ export function addSource(session: Session, probe: ProbeWire): Session {
 /** The single source id a reopened binder uses. */
 export const BINDER_SOURCE_ID = 'binder'
 
+/** Stands in for the source of a page another program put into a saved binder. */
+const FOREIGN_SOURCE_ID = 'not-from-this-binder'
+
+/**
+ * Line a saved session up with a file whose pages another program replaced.
+ *
+ * `pageIds` names, for each page of the file, the saved page it still is, or
+ * null. A page that cannot be told gets a new id, so nothing placed on the old
+ * sheet appears on it, and the known pages keep their own marks. A file with
+ * more or fewer pages is left for rebindToBinder to refuse.
+ */
+export function keepKnownPages(
+  session: Session,
+  pageIds?: ReadonlyArray<string | null>
+): { session: Session; replaced: number } {
+  if (!pageIds || pageIds.length !== session.pages.length) return { session, replaced: 0 }
+  const saved = new Map(session.pages.map((page) => [page.id, page]))
+  const known = new Set(pageIds)
+  const kept = deletePages(session, session.pages.filter((page) => !known.has(page.id)).map((page) => page.id))
+  let seq = sequenceHighWater(session)
+  const pages = pageIds.map((id, index): BinderPage => (id === null ? undefined : saved.get(id)) ??
+    { id: `pg_${++seq}`, source: FOREIGN_SOURCE_ID, index, rotate: 0, w: 612, h: 792 })
+  return { session: { ...kept, seq, pages }, replaced: pages.filter((page) => page.source === FOREIGN_SOURCE_ID).length }
+}
+
+export function replacedPagesMessage(replaced: number): string {
+  return `another program replaced ${replaced === 1 ? 'a page' : `${replaced} pages`} in this binder. ` +
+    'Marks and tapes on the old pages are not shown. The file still has them until you Save, so use Save As to keep both.'
+}
+
 /**
  * Re-point a session recovered from a binder at the binder's own pages.
  *
@@ -1256,7 +1286,8 @@ export function rebindToBinder(
 }
 
 export type AutosaveRecovery =
-  | { session: Session; savedAt?: string }
+  /** `notRestored` says in plain words what could not come back with the rest. */
+  | { session: Session; savedAt?: string; notRestored?: string }
   | { error: string; savedAt?: string }
 
 function sortedRecordEntries(value: Record<string, string> | undefined): Array<[string, string]> {
@@ -1310,6 +1341,172 @@ function sameRecoveryStructure(candidate: Session, baseline: Session): boolean {
 }
 
 /**
+ * Unsaved bookmark edits, put onto the outline the saved binder now carries.
+ *
+ * That outline was written from `embedded`, so the two trees have the same
+ * shape and each bookmark is found by its place in it. A rename or a new
+ * target is an override on that place. A bookmark that was deleted, or that
+ * comes back at another level or in another order, cannot be said that way and
+ * is reported instead.
+ */
+function carryBookmarkEdits(kept: Session, embedded: Session, rebound: Session, pages: BinderPage[]):
+{ outline: Pick<Session, 'titles' | 'bookmarkPages' | 'bookmarks'>; incomplete: boolean } {
+  type Place = { title: string; page: string; at: string }
+  const places = (nodes: BookmarkNode[], prefix = ''): Array<[string, Place]> => nodes.flatMap((node, index) => [
+    [node.key, { title: node.title, page: node.page, at: `${prefix}${index}` }] as [string, Place],
+    ...places(node.children, `${prefix}${index}.`)
+  ])
+  const before = places(buildBookmarks(embedded))
+  const after = new Map(places(buildBookmarks(kept)))
+  const written = new Set(places(buildBookmarks(rebound)).map(([key]) => key))
+  const old = new Map((embedded.bookmarks ?? []).map((bookmark) => [bookmark.id, bookmark]))
+  const fresh = (kept.bookmarks ?? []).filter((bookmark) => !old.has(bookmark.id))
+  const live = new Set(kept.pages.map((page) => page.id))
+  const titles: Record<string, string> = {}
+  const bookmarkPages: Record<string, string> = {}
+  let incomplete = (kept.bookmarks ?? []).some((bookmark) => {
+    const saved = old.get(bookmark.id)
+    return !!saved && (saved.depth !== bookmark.depth || !!saved.section !== !!bookmark.section)
+  })
+  for (const [key, was] of before) {
+    const now = after.get(key)
+    if (!now) {
+      // Only an added bookmark can be deleted on its own. Others go with their page.
+      if (key.startsWith(USER_BOOKMARK_PREFIX) && live.has(was.page)) incomplete = true
+      continue
+    }
+    if (now.title === was.title && now.page === was.page) continue
+    const place = `o:${BINDER_SOURCE_ID}:${was.at}`
+    if (!written.has(place)) {
+      // A document's own bookmark follows its first page when pages move. That is not an edit.
+      if (now.title !== was.title || key.startsWith(USER_BOOKMARK_PREFIX) ||
+        kept.bookmarkPages?.[key] !== embedded.bookmarkPages?.[key]) incomplete = true
+      continue
+    }
+    if (now.title !== was.title) titles[place] = now.title
+    if (now.page !== was.page) bookmarkPages[place] = now.page
+  }
+  const outline = {
+    ...(Object.keys(titles).length ? { titles } : {}),
+    ...(Object.keys(bookmarkPages).length ? { bookmarkPages } : {}),
+    ...(fresh.length ? { bookmarks: fresh } : {})
+  }
+  // Bookmarks follow page order and sections gather the ones after them, so a
+  // moved page or a new target can also move other bookmarks. The written
+  // outline keeps its own order and levels, so compare the two whole trees.
+  const place = new Map(before.map(([key, was]) => [key, `o:${BINDER_SOURCE_ID}:${was.at}`]))
+  const { titles: _titles, bookmarkPages: _pages, bookmarks: _bookmarks, ...rest } = kept
+  const rows = (nodes: BookmarkNode[], at: (key: string) => string, parent = ''): Array<[string, string]> =>
+    nodes.flatMap((node) => [[at(node.key), parent] as [string, string], ...rows(node.children, at, at(node.key))])
+  const wanted = rows(buildBookmarks(kept), (key) => place.get(key) ?? key)
+  const carried = rows(buildBookmarks({ ...rest, ...outline, sources: rebound.sources, pages }), (key) => key)
+  // A bookmark the saved outline never held was dealt with above.
+  const shared = (list: Array<[string, string]>, other: Array<[string, string]>): string => {
+    const keys = new Set(other.map(([key]) => key))
+    return JSON.stringify(list.filter(([key]) => keys.has(key)))
+  }
+  if (shared(wanted, carried) !== shared(carried, wanted)) incomplete = true
+  // Nor may one come back that is gone from the kept outline, or go missing from it.
+  const known = new Set([...place.values(), ...fresh.map((bookmark) => `${USER_BOOKMARK_PREFIX}${bookmark.id}`)])
+  const held = (list: Array<[string, string]>): string =>
+    list.map(([key]) => key).filter((key) => known.has(key) && (written.has(key) || !key.startsWith('o:'))).sort().join('\n')
+  if (held(wanted) !== held(carried)) incomplete = true
+  return { outline, incomplete }
+}
+
+/** Whether two records of a source name the same file contents. */
+function sameSourceFile(a: SourceDoc, b: SourceDoc): boolean {
+  // A name and a page count prove nothing: every client has a Cash.pdf.
+  return !!a.fingerprint && a.fingerprint.sha256 === b.fingerprint?.sha256
+}
+
+/**
+ * Whether an autosave from before binder digests were recorded was made from
+ * this saved binder: every source the two share holds the same file.
+ */
+function sameRecoverySources(candidate: Session, embedded: Session, rebound: Session): boolean {
+  const reopened = candidate.sources.find((source) => source.id === BINDER_SOURCE_ID)
+  const shares = (baseline: Session): boolean => {
+    const pairs = candidate.sources.flatMap((source) => {
+      const own = baseline.sources.find((other) => other.id === source.id)
+      return own ? [sameSourceFile(source, own)] : []
+    })
+    return pairs.length > 0 && pairs.every(Boolean)
+  }
+  return shares(embedded) || (!!reopened && shares(rebound))
+}
+
+/**
+ * Recover an autosave whose pages were turned, moved, cropped or removed.
+ *
+ * Every page is matched to the saved binder by its own id, source and index,
+ * never by position, so a mark can only return to the page it was placed on.
+ * The autosave describes either the binder as it was opened (`rebound`) or the
+ * sources it was first saved from (`embedded`); the binder source's fingerprint
+ * tells the two apart. Pages added since the last save live in other files that
+ * recovery has no permission to read, so they are named rather than restored.
+ */
+function rebaseRecovery(candidate: Session, embedded: Session, rebound: Session,
+  uncroppedPages: readonly number[]): { session: Session; notRestored?: string } | { error: string } {
+  const unsafe = { error: 'its pages cannot be matched to the saved binder' }
+  const binderSource = (session: Session): SourceDoc | undefined =>
+    session.sources.find((source) => source.id === BINDER_SOURCE_ID)
+  const now = binderSource(candidate)
+  const saved = binderSource(embedded)
+  if (now && saved && (!now.fingerprint || !saved.fingerprint)) return unsafe
+  const reopened = !!now && (!saved || now.fingerprint?.sha256 !== saved.fingerprint?.sha256)
+  const baseline = reopened ? rebound : embedded
+
+  const samePlace = (a: BinderPage, b: BinderPage): boolean => a.source === b.source && a.index === b.index
+  const positions = new Map<string, number>()
+  for (const page of candidate.pages) {
+    const own = baseline.pages.findIndex((other) => other.id === page.id)
+    // An id that now names a different sheet means the two files are unrelated.
+    if (own >= 0 && !samePlace(baseline.pages[own], page)) return unsafe
+    const at = own >= 0 ? own : baseline.pages.findIndex((other) => samePlace(other, page))
+    if (at >= 0) positions.set(page.id, at)
+  }
+  if (!positions.size) return unsafe
+
+  const added = candidate.pages.filter((page) => !positions.has(page.id)).map((page) => page.id)
+  const kept = added.length ? deletePages(candidate, added) : candidate
+
+  const whole = new Set(uncroppedPages)
+  const pages: BinderPage[] = []
+  for (const page of kept.pages) {
+    const at = positions.get(page.id)!
+    const before = baseline.pages[at]
+    const { crop: savedCrop, ...now } = rebound.pages[at]
+    let crop = page.crop
+    if (!reopened) {
+      if (sameCrop(page.crop, before.crop)) crop = savedCrop
+      else if (before.crop && !whole.has(at)) return unsafe // the cut was saved for good
+      else crop = page.crop && turnRect(page.crop, before.rotate)
+    }
+    const turned = (page.rotate ?? 0) - (before.rotate ?? 0)
+    pages.push({ ...now, id: page.id, rotate: reopened ? page.rotate : ((turned % 360) + 360) % 360,
+      ...(crop ? { crop } : {}) })
+  }
+
+  const { titles, bookmarkPages, bookmarks, ...rest } = kept
+  const missing: string[] = []
+  if (added.length) missing.push(added.length === 1 ? 'one added page' : `${added.length} added pages`)
+  let outline: Pick<Session, 'titles' | 'bookmarkPages' | 'bookmarks'> = {
+    ...(titles ? { titles } : {}), ...(bookmarkPages ? { bookmarkPages } : {}), ...(bookmarks ? { bookmarks } : {})
+  }
+  if (!reopened) {
+    // The saved binder's own outline already holds every bookmark up to that save.
+    const carried = carryBookmarkEdits(kept, embedded, rebound, pages)
+    if (carried.incomplete) missing.push('changes to existing bookmarks')
+    outline = carried.outline
+  }
+  return {
+    session: { ...rest, ...outline, sources: rebound.sources, pages },
+    ...(missing.length ? { notRestored: missing.join(' and ') } : {})
+  }
+}
+
+/**
  * Validate and safely rebind a newer hidden autosave to the binder being opened.
  *
  * Autosaves made immediately after the first Save still describe the original
@@ -1341,15 +1538,21 @@ export function recoverBinderAutosave(
     }
   }
 
+  const refuse = (error: string): AutosaveRecovery => ({ error, ...(savedAt ? { savedAt } : {}) })
+  if (wrapper.binderMatches === false ||
+    (wrapper.binderMatches === undefined && !sameRecoverySources(parsed.session, embedded, rebound))) {
+    return refuse('it was made from a different version of this binder')
+  }
+  if (embedded.pages.some((page) => page.source === FOREIGN_SOURCE_ID)) {
+    return refuse('another program replaced pages in the saved binder')
+  }
+
   if (
     !sameRecoveryStructure(parsed.session, embedded) &&
     !sameRecoveryStructure(parsed.session, rebound)
   ) {
-    return {
-      error:
-        'the recovery includes page order, page rotation, page cropping, added or removed pages, or bookmark changes',
-      ...(savedAt ? { savedAt } : {})
-    }
+    const rebased = rebaseRecovery(parsed.session, embedded, rebound, uncroppedPages)
+    return { ...rebased, ...(savedAt ? { savedAt } : {}) }
   }
 
   // A pre-feature autosave has no sourceLabel field. Labels do not identify
@@ -2569,6 +2772,23 @@ export function formatAmount(value: number): string {
 }
 
 /**
+ * A tape line's own figure, as the arithmetic used it. An added or subtracted
+ * line prints the cents that went into the total; a × or ÷ figure prints every
+ * decimal place keyed, because a rate shown as 0.10 cannot reproduce a result
+ * worked out at 0.1049.
+ */
+export function formatTapeAmount(entry: Pick<TapeEntry, 'value' | 'op'>, first = false): string {
+  const { value, op } = entry
+  if (first) return formatAmount((op === '-' ? -Math.round(-value * 100) : Math.round(value * 100)) / 100)
+  if (op === '+' || op === '-') return formatAmount(Math.round(value * 100) / 100)
+  let places = 2
+  while (places < 20 && Number(value.toFixed(places)) !== value) places += 1
+  if (places === 2) return formatAmount(value)
+  const [whole, frac] = Math.abs(value).toFixed(places).split('.')
+  return `${value < 0 ? '-' : ''}${whole.replace(/\B(?=(\d{3})+(?!\d))/g, ',')}.${frac}`
+}
+
+/**
  * Parse what the 10-key buffer holds into a number, or null if it isn't one.
  * Accepts what a preparer actually types: "1200", "1200.5", "1,200.50", ".75".
  */
@@ -2686,7 +2906,7 @@ export function tapeLines(tape: Tape, opts: { includeVariance?: boolean; include
   const rows = tape.entries.map((e, i) => ({
     label: `${section} - ${i + 1}`,
     note: e.note?.trim() ?? '',
-    amount: formatAmount(e.value),
+    amount: formatTapeAmount(e, i === 0),
     op: e.op,
     result: formatAmount(running[i])
   }))
@@ -2733,6 +2953,23 @@ export function tapeLines(tape: Tape, opts: { includeVariance?: boolean; include
       ? line(varianceLabel, 'Variance', '', '', variance)
       : line(varianceLabel, 'Variance', variance, '', '')])
   ]
+}
+
+/**
+ * Why turning these pages would cut off a calculator tape, or null. A tape stays
+ * upright when its page turns, so one that fits a wide page can overhang a
+ * narrow one and hide its amounts. One that already overhangs is not blocked:
+ * turning may be how it gets fixed.
+ */
+export function rotationTapeError(session: Session, ids: string[], delta: number): string | null {
+  const turned = rotatePages(session, ids, delta)
+  const cut = (session.tapes ?? []).find((tape) => ids.includes(tape.page) &&
+    !tapeFitError(tape, session.pages.find((page) => page.id === tape.page)) &&
+    !!tapeFitError(tape, turned.pages.find((page) => page.id === tape.page)))
+  return cut
+    ? `The calculator tape on page ${session.pages.findIndex((page) => page.id === cut.page) + 1} would be cut off if the page is turned. ` +
+      'Make the tape smaller or split it, then turn the page.'
+    : null
 }
 
 /** Displayed size of a tape in points — mirrors engine appearance.tape_size. */
@@ -2895,7 +3132,11 @@ export function removeTapeEntry(session: Session, id: string, index: number): Se
  *
  *   + and -  are POSTFIX (adding-machine): commit this figure with that sign.
  *   × and ÷  are INFIX (calculator): set the operator for the NEXT figure,
- *            committing anything already keyed as an addend first.
+ *            committing anything already keyed first.
+ *
+ * Once an operator is armed, the next figure always belongs to it, whichever
+ * key ends the figure: 12 ÷ 3 × 2 = is 8, not 12 + 3 times 2. After an armed
+ * × or ÷, + goes back to adding and - arms a subtraction.
  *   = / Enter closes the calculation with the pending operator.
  */
 export interface TapeKeyState {
@@ -2932,10 +3173,11 @@ export function tapeKeyPress(state: TapeKeyState, key: string): TapeKeyState {
   if (key === '±') {
     return { ...state, buffer: buffer.startsWith('-') ? buffer.slice(1) : `-${buffer}` }
   }
-  if (key === '+') return commit('+', op)
-  if (key === '-') return commit('-', op)
-  if (key === '*' || key === '×') return buffer ? commit('+', '×') : { ...state, op: '×' }
-  if (key === '/' || key === '÷') return buffer ? commit('+', '÷') : { ...state, op: '÷' }
+  const armed = op !== '+'
+  if (key === '+') return armed ? commit(op, '+') : commit('+', '+')
+  if (key === '-') return armed ? commit(op, '-') : commit('-', '+')
+  if (key === '*' || key === '×') return buffer ? commit(op, '×') : { ...state, op: '×' }
+  if (key === '/' || key === '÷') return buffer ? commit(op, '÷') : { ...state, op: '÷' }
   if (key === 'Enter' || key === '=') return commit(op, '+')
   if (key === 'C') return { entries, buffer: '', op: '+' }
   if (key === 'CE') return { ...state, buffer: '' }

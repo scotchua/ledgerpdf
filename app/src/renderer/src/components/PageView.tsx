@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { plainError } from '../../../shared/plain-errors'
 import type { TapeEvidenceOrigin } from '../tape-evidence-origin'
 import type { MarkLocation } from '../mark-navigation'
 import { markRevealTarget } from '../mark-navigation'
@@ -24,6 +25,7 @@ import { renderInto } from '../pdf'
 import { MarkLayer } from './MarkLayer'
 import { TapeLayer } from './TapeLayer'
 import { ShapeLayer } from './ShapeLayer'
+import { MOD } from '../key-labels'
 import { LinkLayer } from './LinkLayer'
 import { ReadingRuler } from './ReadingRuler'
 import { pickSpreadPage } from '../spread-current'
@@ -121,7 +123,7 @@ function PageCanvas({
       page.crop
     )
       .then(() => live && setError(null))
-      .catch((e) => live && setError(String(e?.message ?? e)))
+      .catch((e) => live && setError(plainError(e, 'This page could not be drawn.')))
     return () => {
       live = false
     }
@@ -280,14 +282,19 @@ export function PageView({
     const el = holder.current
     if (!el) return
     const ro = new ResizeObserver(([entry]) => {
+      // The column's own width, without the vertical scroll bar. Windows draws
+      // that bar beside the page, so fitting to the holder made every page 15
+      // or so pixels too wide and left a sideways scroll bar under Fit W.
+      const inner = scroller.current?.clientWidth ?? entry.contentRect.width
       setBox({
-        w: Math.max(200, Math.floor(entry.contentRect.width - PAD)),
+        w: Math.max(200, Math.floor(inner - PAD)),
         h: Math.max(200, Math.floor(entry.contentRect.height - PAD))
       })
     })
     ro.observe(el)
     return () => ro.disconnect()
-  }, [])
+    // The scroller exists only once there is a page to show.
+  }, [pages.length > 0])
 
   // Fit measures the CURRENT page. Mixed page sizes are normal in a binder, and
   // fitting to the widest would shrink every other page to suit one outlier.
@@ -301,6 +308,10 @@ export function PageView({
       : zoom.mode === 'fitWidth'
         ? fitW
         : Math.min(fitW, box.h / fitSize.h)
+
+  // Fitting measures one page, and a neighbour is often a pixel or two wider.
+  // Let it use the margin beside the column before a sideways bar appears.
+  const fitSlack = across === 1 && zoom.mode !== 'scale' ? PAD - 8 : 0
 
   /** Slot offsets, so a page can be scrolled to without measuring the DOM. */
   let y = 0
@@ -413,7 +424,11 @@ export function PageView({
   useLayoutEffect(() => {
     const el = scroller.current
     if (!el || across !== 1 || zoom.mode === 'scale') return
-    el.scrollLeft = Math.round((el.scrollWidth - el.clientWidth) / 2)
+    // Measured from the column, not from scrollWidth: a page still showing its
+    // last drawing at the old zoom sticks out of its slot for a moment and made
+    // this overshoot, which cut off the left edge of the page after Find opened.
+    const column = el.querySelector<HTMLElement>('.sheet-column')
+    if (column) el.scrollLeft = Math.round((column.offsetWidth + PAD - el.clientWidth) / 2)
   }, [pageIndex, topsKey, across, zoom.mode, box.w])
 
   /** Bring a page into view when NAVIGATION changed it, not scrolling. */
@@ -795,26 +810,26 @@ export function PageView({
                 aria-pressed={rulerVisible} onClick={() => setRulerVisible(!rulerVisible)}>
                 Ruler
               </button>
-              <button onClick={() => nudgeZoom(-1)} title="Zoom out  ⌘−">
+              <button onClick={() => nudgeZoom(-1)} title={`Zoom out  ${MOD}−`}>
                 −
               </button>
               <span className="zoom-pct" title="Current zoom">
                 {Math.round(effective * 100)}%
               </span>
-              <button onClick={() => nudgeZoom(1)} title="Zoom in  ⌘+">
+              <button onClick={() => nudgeZoom(1)} title={`Zoom in  ${MOD}+`}>
                 +
               </button>
               <button
                 className={zoom.mode === 'fitWidth' ? 'on' : ''}
                 onClick={() => setZoom({ mode: 'fitWidth' })}
-                title="Fit width  ⌘0"
+                title={`Fit width  ${MOD}0`}
               >
                 Fit W
               </button>
               <button
                 className={zoom.mode === 'fitPage' ? 'on' : ''}
                 onClick={() => setZoom({ mode: 'fitPage' })}
-                title="Fit page  ⌘9"
+                title={`Fit page  ${MOD}9`}
               >
                 Fit P
               </button>
@@ -855,7 +870,7 @@ export function PageView({
           <div className="sheet-scroll" ref={scroller} onScroll={onScroll}>
             <div className="sheet-column" style={{ height: totalHeight,
               minWidth: across * Math.max(0, ...pages.map((item) => Math.ceil(pageSize(item).w * effective))) +
-                (across - 1) * GAP }}>
+                (across - 1) * GAP - fitSlack }}>
                 {pages.map((p, i) => {
                   const top = tops[i]
                   const h = heights[i]

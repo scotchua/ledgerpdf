@@ -88,7 +88,7 @@ export function CropPagesWorkspace({ session, ids, currentId, onApply, onSaveCop
     setDrawError('')
     // The whole page, so the hidden part can be brought back.
     renderInto(canvas.current, file.id, file.path, shown.index, shown.rotate,
-      { mode: 'fitPage', boxW: Math.min(STAGE_W, window.innerWidth - 80), boxH: Math.min(STAGE_H, window.innerHeight * 0.5) },
+      { mode: 'fitPage', boxW: Math.min(STAGE_W, window.innerWidth - 80), boxH: Math.min(STAGE_H, Math.max(180, window.innerHeight - 420)) },
       file.kind)
       .catch((cause) => { if (live) setDrawError(String(cause?.message ?? cause)) })
     return () => { live = false }

@@ -64,6 +64,8 @@ MAX_FORMULA_CHARS = 512
 MAX_AST_NODES = 128
 MAX_AST_DEPTH = 16
 MAX_LEDGER_META_BYTES = 65536
+# A binder can contain hundreds of fields, each with up to 64 long operand names.
+MAX_ASSEMBLED_LEDGER_META_BYTES = 16 * 1024 * 1024
 MAX_REPORT_AP_BYTES = 64 * 1024
 MAX_REPORT_AP_TOTAL_BYTES = 8 * 1024 * 1024
 LEDGER_CALC_VERSION = 1
@@ -811,6 +813,35 @@ def normalize_calc_spec(raw: object) -> dict[str, Any] | None:
     seen: set[str] = set()
     spec["dependencies"] = [d for d in deps if not (d in seen or seen.add(d))]
     return spec
+
+
+def remap_calc_spec(spec: dict[str, Any], names: dict[str, str]) -> dict[str, Any]:
+    """Rename the operands of a normalized calculation after its fields are copied."""
+    result = dict(spec)
+    for key in ("fields", "subtrahends", "dependencies"):
+        if key in spec:
+            result[key] = [names[name] for name in spec[key]]
+    for key in ("field", "minuend", "numerator", "denominator", "then_field", "else_field"):
+        if key in spec:
+            result[key] = names[spec[key]]
+    if "expression" in spec:
+        expression = spec["expression"]
+
+        def rename(match: re.Match) -> str:
+            token = match.group()
+            if token.startswith("["):
+                return "[" + names[token[1:-1].strip()] + "]"
+            if match["identifier"] and token.upper() != "BLANK" and not re.match(r"\s*\(", expression[match.end():]):
+                return names.get(token, token)
+            return token
+
+        result["expression"] = re.sub(
+            r'\[[^\]]*\]|(?:\d+(?:\.\d*)?|\.\d+)|(?P<identifier>[A-Za-z_][A-Za-z0-9_]*)',
+            rename, expression,
+        )
+    normalized = normalize_calc_spec(result)
+    assert normalized is not None
+    return normalized
 
 
 def _find_cycle(graph: dict[str, list[str]]) -> list[str] | None:
@@ -2039,7 +2070,10 @@ def parse_ledger_calc_metadata(raw: object) -> dict[str, Any] | None:
     if raw is None:
         return None
     text = raw if isinstance(raw, str) else str(raw)
-    if len(text) > MAX_LEDGER_META_BYTES or len(text.encode("utf-8", errors="replace")) > MAX_LEDGER_META_BYTES:
+    if len(text) > MAX_ASSEMBLED_LEDGER_META_BYTES:
+        return None
+    byte_count = len(text.encode("utf-8", errors="replace"))
+    if byte_count > MAX_ASSEMBLED_LEDGER_META_BYTES:
         return None
     try:
         data = json.loads(text)
@@ -2047,4 +2081,16 @@ def parse_ledger_calc_metadata(raw: object) -> dict[str, Any] | None:
         return None
     if not isinstance(data, dict) or data.get("version") != LEDGER_CALC_VERSION:
         return None
+    if byte_count > MAX_LEDGER_META_BYTES:
+        # Merged records use the same JSON format. Accept larger records in the
+        # canonical form written by LedgerPDF, with a dictionary for each field.
+        fields = data.get("fields")
+        if not isinstance(fields, dict) or not fields or not all(isinstance(field, dict) for field in fields.values()):
+            return None
+        try:
+            canonical = serialize_ledger_calc_metadata(data)
+        except (RecursionError, MemoryError):
+            return None
+        if canonical != text:
+            return None
     return data

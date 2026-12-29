@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { plainError } from '../../../shared/plain-errors'
 import type { SignatureValidationResult } from '../../../shared/pdf-signatures'
 import { dialogKeyHandler } from '../dialog-focus'
 
@@ -65,7 +66,7 @@ export function SignatureWorkspace({
       })
       .catch((err) => {
         if (!active) return
-        setError((err as Error).message)
+        setError(plainError(err, 'The signatures in this PDF could not be checked.'))
       })
       .finally(() => {
         if (active) setBusy(false)
@@ -82,7 +83,7 @@ export function SignatureWorkspace({
       setCertName(picked.name)
       setCertPassword('')
     } catch (err) {
-      setError((err as Error).message)
+      setError(plainError(err, 'That certificate file could not be used.'))
     }
   }, [])
 
@@ -117,7 +118,7 @@ export function SignatureWorkspace({
         `Saved signed copy (${saved.result.fieldName}). Integrity verified; certificate trust depends on the recipient reader's trust list.`
       )
     } catch (err) {
-      setError((err as Error).message)
+      setError(plainError(err, 'The signed copy could not be saved. The original PDF is unchanged.'))
     } finally {
       setCertPassword('')
       setBusy(false)
@@ -132,7 +133,7 @@ export function SignatureWorkspace({
       const res = await window.wpt.sigValidate({ path: savedPath })
       setResult(res)
     } catch (err) {
-      setError((err as Error).message)
+      setError(plainError(err, 'The signatures in the saved copy could not be checked.'))
     } finally {
       setBusy(false)
     }
@@ -192,7 +193,6 @@ export function SignatureWorkspace({
                   </p>
                 </div>
               )}
-              <p>{result.note}</p>
               {result.signatures.length === 0 ? (
                 result.unaccountedSignatureData ? (
                   <p>Signature status is incomplete because unaccounted signature data is present. Do not treat this document as unsigned.</p>
@@ -291,22 +291,22 @@ export function SignatureWorkspace({
                   />
                 </label>
                 <label>
-                  DocMDP{' '}
+                  Later changes{' '}
                   <select
-                    aria-label="DocMDP level"
+                    data-field="later-changes"
                     value={(result?.signatureCount ?? 0) > 0 ? '' : docMdpP}
                     disabled={busy || (result?.signatureCount ?? 0) > 0}
                     onChange={(e) => setDocMdpP(e.target.value as '' | '1' | '2' | '3')}
                   >
-                    <option value="">None (approval)</option>
-                    <option value="1">P=1 (no changes permitted)</option>
-                    <option value="2">P=2 (forms &amp; signing)</option>
-                    <option value="3">P=3 (comments, forms &amp; signing)</option>
+                    <option value="">Not restricted</option>
+                    <option value="1">No changes allowed</option>
+                    <option value="2">Form filling and signing only</option>
+                    <option value="3">Comments, form filling and signing only</option>
                   </select>
                 </label>
                 {(result?.signatureCount ?? 0) > 0 && (
                   <p role="note">
-                    Certification lock (DocMDP) can only be set on the first signature of an unsigned PDF.
+                    A limit on later changes can only be set with the first signature.
                   </p>
                 )}
               </div>

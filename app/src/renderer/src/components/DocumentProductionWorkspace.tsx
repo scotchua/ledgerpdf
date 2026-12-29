@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { plainError } from '../../../shared/plain-errors'
 import {
   DEFAULT_PRODUCTION_PREFS,
   PRODUCTION_TABS,
@@ -20,8 +21,7 @@ import './DocumentProductionWorkspace.css'
 import type { BinderPageOriginal } from '../edit-copy-original'
 
 function cleanProdError(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err)
-  return raw.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '').trim() || 'Could not open this PDF.'
+  return plainError(err, 'Could not open this PDF.')
 }
 
 interface SelectedFile {
@@ -292,7 +292,7 @@ export function DocumentProductionWorkspace({ binderPage = null, onClose }: Docu
       setHandoffs(list)
       setQueueError(null)
     } catch (err) {
-      setQueueError(err instanceof Error ? err.message : String(err))
+      setQueueError(plainError(err, 'The agent requests could not be loaded.'))
     }
   }, [])
 
@@ -407,7 +407,7 @@ export function DocumentProductionWorkspace({ binderPage = null, onClose }: Docu
         setStatusMsg({ kind: 'info', text: `Output set to ${res.name}` })
       }
     } catch (e) {
-      setStatusMsg({ kind: 'error', text: String(e) })
+      setStatusMsg({ kind: 'error', text: plainError(e, 'LedgerPDF could not finish that step. Try again.') })
     }
   }, [source])
 
@@ -419,7 +419,7 @@ export function DocumentProductionWorkspace({ binderPage = null, onClose }: Docu
         setStatusMsg({ kind: 'info', text: `Output folder set to ${res.name}` })
       }
     } catch (e) {
-      setStatusMsg({ kind: 'error', text: String(e) })
+      setStatusMsg({ kind: 'error', text: plainError(e, 'LedgerPDF could not finish that step. Try again.') })
     }
   }, [])
 

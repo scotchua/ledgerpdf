@@ -15,6 +15,7 @@ from pathlib import Path
 import pikepdf
 from pikepdf import Name
 
+from .geometry import _whole_box, page_rotation, visible_box
 from .images import is_image, probe_image
 from .documents import is_doc, probe_doc
 from .sheets import is_sheet, probe_sheet
@@ -180,8 +181,7 @@ def probe_pdf(path: str) -> dict:
         pages = []
         for i, page in enumerate(pdf.pages):
             obj = page.obj
-            media = [float(v) for v in obj.MediaBox]
-            crop = [float(v) for v in obj.CropBox] if Name.CropBox in obj else None
+            shown = visible_box(obj)
             annots = []
             if Name.Annots in obj:
                 # /Annots arrays in the wild carry nulls and stray non-dictionary
@@ -194,9 +194,9 @@ def probe_pdf(path: str) -> dict:
             pages.append(
                 {
                     "index": i,
-                    "mediabox": media,
-                    "cropbox": crop,
-                    "rotate": int(obj.get(Name.Rotate, 0)),
+                    "mediabox": _whole_box(obj, "/MediaBox") or shown,
+                    "cropbox": shown if Name.CropBox in obj else None,
+                    "rotate": page_rotation(obj),
                     **({"source_label": native_labels[i]} if i in native_labels else {}),
                     "annotations": annots,
                 }

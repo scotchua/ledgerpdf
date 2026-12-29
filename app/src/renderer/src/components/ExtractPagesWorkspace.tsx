@@ -515,7 +515,7 @@ export function ExtractPagesWorkspace({ initialMode = 'extract', binderPage = nu
                 invalidate()
                 setScanBackend(event.target.value as 'automatic' | SearchableCopyBackend)
               }}>
-              <option value="automatic">Automatic local backend</option>
+              <option value="automatic">Automatic</option>
               <option value="macos-vision">macOS Vision</option>
               <option value="tesseract">Tesseract</option>
             </select>

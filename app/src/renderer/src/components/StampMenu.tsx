@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { plainError } from '../../../shared/plain-errors'
 import { MARK_COLOR, STAMP_MAX_LEN, type Legend, type Session } from '../session'
 import type { GraphicAsset, GraphicStamp } from '../../../shared/graphic-stamps'
 import type {
@@ -343,7 +344,7 @@ export function StampMenu({
       const asset = await onChooseGraphic()
       if (asset) { setGraphicAsset(asset); setGraphicDecision(null) }
     } catch (error) {
-      setGraphicError((error as Error).message)
+      setGraphicError(plainError(error, 'That picture could not be used. Try another PNG or JPEG.'))
     } finally {
       setGraphicBusy(false)
     }
@@ -365,7 +366,7 @@ export function StampMenu({
       setGraphicError('')
       setOpen(false)
     } catch (error) {
-      setGraphicError((error as Error).message)
+      setGraphicError(plainError(error, 'That picture could not be used. Try another PNG or JPEG.'))
     }
   }
 
@@ -381,7 +382,7 @@ export function StampMenu({
         setLibraryDecisions({})
       }
     } catch (error) {
-      if (importOperation.current === operation) setLibraryError((error as Error).message)
+      if (importOperation.current === operation) setLibraryError(plainError(error, 'The stamp library could not be read or saved. Try again.'))
     } finally {
       if (importOperation.current === operation) setLibraryBusy(false)
     }
@@ -391,7 +392,7 @@ export function StampMenu({
     setLibraryBusy(true)
     setLibraryError('')
     try { await onExportLibrary() }
-    catch (error) { setLibraryError((error as Error).message) }
+    catch (error) { setLibraryError(plainError(error, 'The stamp library could not be read or saved. Try again.')) }
     finally { setLibraryBusy(false) }
   }
 
@@ -409,7 +410,7 @@ export function StampMenu({
       setLibraryDecisions({})
       setOpen(false)
     } catch (error) {
-      if (importOperation.current === operation) setLibraryError((error as Error).message)
+      if (importOperation.current === operation) setLibraryError(plainError(error, 'The stamp library could not be read or saved. Try again.'))
     } finally {
       if (importOperation.current === operation) setLibraryBusy(false)
     }
@@ -529,7 +530,7 @@ export function StampMenu({
                 setGraphicDecision(null)
                 setSignaturePad(false)
               } catch (error) {
-                setGraphicError((error as Error).message)
+                setGraphicError(plainError(error, 'That picture could not be used. Try another PNG or JPEG.'))
               } finally {
                 setGraphicBusy(false)
               }

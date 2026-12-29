@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { RepaginationPanel } from './RepaginationPanel'
+import { MOD } from '../key-labels'
 import type { RepaginationPreview, RepaginationTemplate } from '../repagination'
 import {
   USER_BOOKMARK_PREFIX,
@@ -244,7 +245,7 @@ export function BookmarkPanel({
         <span className="panel-title" title="The outline exactly as it will be written on export">
           Bookmarks
         </span>
-        <button className="bm-add" onClick={onAdd} disabled={!canAdd} title="Add a bookmark on the current page  ⌘B">
+        <button className="bm-add" onClick={onAdd} disabled={!canAdd} title={`Add a bookmark on the current page  ${MOD}B`}>
           + Add
         </button>
         <label className="toggle" title="Append the page span to each leaf bookmark, e.g. (2 pages)">

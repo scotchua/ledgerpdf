@@ -536,7 +536,7 @@ def searchable_copy_batch(command):
                 rendered_page.close()
                 doc.close()
         if not recognized:
-            _refuse('NO_TEXT', 'No selected page needed or produced an OCR layer.')
+            _refuse('NO_TEXT', 'No page needed new searchable text, or no text could be read.')
         stream = BytesIO()
         pdf.save(stream, object_stream_mode=pikepdf.ObjectStreamMode.disable)
         output = stream.getvalue()

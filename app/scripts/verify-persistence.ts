@@ -13,6 +13,7 @@ import {
   writeMarkSize,
   writePreparerInitials
 } from '../src/main/preferences'
+import { clearRecents, readRecents, rememberBinder } from '../src/main/recents'
 import { agentConnectCommand } from '../src/shared/agent-connect'
 import { configuredDocumentsDir, DOCUMENTS_DIR_ENV } from '../src/main/documents-dir'
 
@@ -36,6 +37,14 @@ async function main(): Promise<void> {
     await atomicWriteJson(target, second)
     assert.deepEqual(JSON.parse(await readFile(target, 'utf8')), second)
     assert.deepEqual(JSON.parse(await readFile(recovery, 'utf8')), first)
+
+    // Binders opened or saved at the same moment must all stay in the list.
+    const profile = path.join(dir, 'profile')
+    const names = ['one.pdf', 'two.pdf', 'three.pdf']
+    await Promise.all(names.map((name) => rememberBinder(profile, path.join(dir, name))))
+    assert.deepEqual((await readRecents(profile)).map((entry) => entry.name), [...names].reverse())
+    await Promise.all([rememberBinder(profile, path.join(dir, 'four.pdf')), clearRecents(profile)])
+    assert.deepEqual(await readRecents(profile), [])
 
     // Simulate an interrupted/foreign rewrite of the primary. Opening the
     // engagement must recover the previous complete generation, never crash.

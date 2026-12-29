@@ -120,7 +120,8 @@ export function TextRedactionWorkspace({
       }
       setResult(saved.result)
       onStatus?.(
-        `Saved redacted copy: ${saved.result.redactedMatchCount} match(es) excised, ${saved.result.rasterizedPages} rasterized page(s).`
+        `Saved redacted copy: ${saved.result.redactedMatchCount} match(es) excised, ${saved.result.rasterizedPages} rasterized page(s).${
+          saved.result.verification.attachmentsNotChecked?.length ? ' Some attached files could not be checked.' : ''}`
       )
     } catch (err) {
       setError(plainError(err, 'The redacted copy could not be saved.'))
@@ -163,7 +164,7 @@ export function TextRedactionWorkspace({
             {error || (result && !result.verification.verified) ? '!' : '✓'}
           </div>
           <div>
-            <h2 ref={headingRef} tabIndex={-1}>Vector Text Redaction</h2>
+            <h2 ref={headingRef} tabIndex={-1}>Redact text in a copy</h2>
             <p>
               Source: <strong>{sourceName}</strong>
               {sourceSha ? ` · SHA-256 ${sourceSha.slice(0, 12)}…` : ''}
@@ -173,15 +174,15 @@ export function TextRedactionWorkspace({
 
         <div className="preflight-body">
           <div className="preflight-fact">
-            Excises matched character slots directly from vector content streams into a separate copy
-            with full rewrite (zero rasterization). Originals are never overwritten.
+            Removes the text you find from a separate copy. The rest of each page stays real, searchable
+            text. The original is not changed.
           </div>
 
           {!result && (
             <section aria-label="Redaction search criteria">
               <h3>Search Criteria</h3>
               <label style={{ display: 'block', marginBottom: '6px' }}>
-                Literal terms (comma-separated){' '}
+                Words to remove, separated by commas{' '}
                 <input
                   type="text"
                   aria-label="Literal terms"
@@ -261,6 +262,16 @@ export function TextRedactionWorkspace({
                   </li>
                 ))}
               </ul>
+              {!!result.verification.attachmentsNotChecked?.length && (
+                <div className="preflight-row attention" role="alert">
+                  <span>!</span>
+                  <p>
+                    These attached files could not be searched and are still in the copy:{' '}
+                    <strong>{result.verification.attachmentsNotChecked.join(', ')}</strong>.
+                    Open them and check for the same text before you share it.
+                  </p>
+                </div>
+              )}
               {recheckMatches !== null && (
                 <p>Re-check saved copy match count: <strong>{recheckMatches}</strong></p>
               )}

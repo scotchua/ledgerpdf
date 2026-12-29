@@ -4,6 +4,22 @@ import type { PdfAExportResult } from '../../../shared/pdfa-export'
 import type { PrintPreflightReport } from '../../../shared/print-preflight'
 import { dialogKeyHandler } from '../dialog-focus'
 
+/** One line per finding, with the pages it is on, instead of one line per page. */
+function groupedFindings(report: PrintPreflightReport): Array<{ severity: string; message: string; pages: string }> {
+  const groups = new Map<string, { severity: string; message: string; on: Set<number> }>()
+  for (const { severity, message, pageNumber } of report.findings) {
+    const key = `${severity} ${message}`
+    const group = groups.get(key) ?? { severity, message, on: new Set<number>() }
+    if (typeof pageNumber === 'number') group.on.add(pageNumber)
+    groups.set(key, group)
+  }
+  return [...groups.values()].map(({ severity, message, on }) => {
+    const pages = [...on].sort((a, b) => a - b)
+    const shown = pages.slice(0, 8).join(', ') + (pages.length > 8 ? ` and ${pages.length - 8} more` : '')
+    return { severity, message, pages: pages.length ? ` (page${pages.length > 1 ? 's' : ''} ${shown})` : '' }
+  })
+}
+
 export function PdfAExportWorkspace({
   sourcePath,
   sourceName,
@@ -150,9 +166,9 @@ export function PdfAExportWorkspace({
               </p>
               {preflight.findings.length > 0 && (
                 <ul>
-                  {preflight.findings.map((f, i) => (
-                    <li key={`${f.code}-${i}`}>
-                      <strong>[{f.severity.toUpperCase()}]</strong> {f.message}
+                  {groupedFindings(preflight).map((f) => (
+                    <li key={f.message}>
+                      <strong>{f.severity === 'error' ? 'Problem' : 'Check'}:</strong> {f.message}{f.pages}
                     </li>
                   ))}
                 </ul>

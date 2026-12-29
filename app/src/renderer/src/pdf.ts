@@ -172,6 +172,8 @@ function croppedSize(width: number, height: number, rotate: number, crop?: PageC
 function croppedViewport(
   page: PDFPageProxy, scale: number, rotation: number, rotate: number, crop?: PageCrop
 ): { viewport: PageViewport; width: number; height: number } {
+  // pdf.js enlarges a page by its UserUnit. The binder measures pages without it.
+  scale /= page.userUnit || 1
   const whole = page.getViewport({ scale, rotation })
   if (!crop) return { viewport: whole, width: whole.width, height: whole.height }
   const [left, top] = cropInTurnedSpace({ rotate, crop })

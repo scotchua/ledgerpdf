@@ -36,7 +36,7 @@ from ctypes import byref, c_uint
 from . import ocr as ocr_backend
 from .ocr_provenance import PAGE_MARKER, saved_ocr_backend
 from . import documents, images, sheets
-from .sources import materialized_pdf_bytes
+from .sources import as_imported, materialized_pdf_bytes
 from .evidence_ink import _sign_word, numbers_with_ink, object_id
 from .geometry import page_geom, user_to_visual
 from .pdf_snapshot import read_pdf_snapshot
@@ -477,6 +477,12 @@ def _lines_from_words(words: list[dict]) -> str:
 
 
 def extract_text(spec: dict) -> dict:
+    """Page text, held to the imported bytes when `imported_sha256` names them."""
+    with as_imported(spec["path"], spec.get("imported_sha256")) as path:
+        return _extract_text({**spec, "path": path})
+
+
+def _extract_text(spec: dict) -> dict:
     """`{"cmd":"text","path":...,"pages":[0,2],"words":true}` -> page text.
 
     `pages` is optional and indexes the source document; omitting it reads the

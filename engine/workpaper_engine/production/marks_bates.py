@@ -331,6 +331,7 @@ def _strip_production_marks_from_pdf(
     mark_id: str | None = None,
     *,
     target_kinds: set[str] | None = None,
+    page_indices: list[int] | None = None,
 ) -> int:
     """Milestone 45 / B21 / P10: Remove matching LedgerPDF marks; when target_kinds is set with '*', strip only overlapping kinds."""
     removed = 0
@@ -348,7 +349,8 @@ def _strip_production_marks_from_pdf(
         existing_kinds = {k.strip() for k in raw_k.split(",") if k.strip()}
         return bool(existing_kinds & target_kinds)
 
-    for page in pdf.pages:
+    for page_index in range(len(pdf.pages)) if page_indices is None else page_indices:
+        page = pdf.pages[page_index]
         page_stream_removed = 0
         contents = page.obj.get("/Contents")
         if isinstance(contents, Array):
@@ -367,6 +369,8 @@ def _strip_production_marks_from_pdf(
         if isinstance(res, Dictionary):
             xo = res.get("/XObject")
             if isinstance(xo, Dictionary):
+                # A resource dictionary can be shared by pages outside the selection.
+                xo = Dictionary(xo)
                 for key in list(xo.keys()):
                     ks = str(key)
                     if ks.startswith("/LPProdMark_"):
@@ -389,6 +393,10 @@ def _strip_production_marks_from_pdf(
                                 if ks == f"/LPProdMark_{mark_id}" or _re_mk.fullmatch(rf"/LPProdMark_{_re_mk.escape(mark_id)}(?:_wm)?_\d+", ks):
                                     del xo[key]
                                     xobj_removed += 1
+                if xobj_removed:
+                    resources = Dictionary(res)
+                    resources[Name.XObject] = xo
+                    page.obj[Name.Resources] = resources
         removed += page_stream_removed if page_stream_removed > 0 else xobj_removed
     return removed
 
@@ -468,21 +476,23 @@ def _apply_marks_to_bytes(
                 applied_kinds.add("watermark")
         if bates_cfg:
             applied_kinds.add("bates")
+        n_pages = len(pdf.pages)
+        selected = set(parse_page_ranges(page_range, n_pages))
+        excluded = set(parse_page_ranges(exclude_pages, n_pages)) if exclude_pages else set()
+        targets = sorted(selected - excluded)
+
         collision_src_data = src_data
         if replace_existing_mark_id is not None:
             if replace_existing_mark_id == "*" and not applied_kinds:
                 removed_count = 0
             else:
                 tk = applied_kinds if replace_existing_mark_id == "*" else None
-                removed_count = _strip_production_marks_from_pdf(pdf, replace_existing_mark_id, target_kinds=tk)
+                removed_count = _strip_production_marks_from_pdf(
+                    pdf, replace_existing_mark_id, target_kinds=tk, page_indices=targets,
+                )
             if removed_count > 0:
                 # P10: Run collision detection against the stripped document so replaced marks never collide with themselves!
                 collision_src_data = save_pdf_bytes(pdf)
-
-        n_pages = len(pdf.pages)
-        selected = set(parse_page_ranges(page_range, n_pages))
-        excluded = set(parse_page_ranges(exclude_pages, n_pages)) if exclude_pages else set()
-        targets = sorted(selected - excluded)
 
         all_collisions: list[dict[str, Any]] = []
         pdf_wm_doc = None
@@ -591,13 +601,11 @@ def _apply_marks_to_bytes(
                     layer_specs.append(("watermark", None, watermark_cfg, bool((watermark_cfg or {}).get("behindContent", False))))
 
                 res = p.obj.get("/Resources")
-                if not isinstance(res, Dictionary):
-                    res = Dictionary()
-                    p.obj[Name("/Resources")] = res
-                xo_dict = res.get("/XObject")
-                if not isinstance(xo_dict, Dictionary):
-                    xo_dict = Dictionary()
-                    res[Name("/XObject")] = xo_dict
+                res = Dictionary(res) if isinstance(res, Dictionary) else Dictionary()
+                existing_xobjects = res.get("/XObject")
+                xo_dict = Dictionary(existing_xobjects) if isinstance(existing_xobjects, Dictionary) else Dictionary()
+                res[Name.XObject] = xo_dict
+                p.obj[Name.Resources] = res
 
                 # B4: Transform from displayed upright space back to page user space when rotated
                 if rot == 90:
