@@ -37,6 +37,7 @@ function reason(raw: string | undefined): string | undefined {
     case 'SEARCHABLE_SOURCE_CHANGED': return 'The file changed on disk while it was being read. Open it again.'
     case 'SEARCHABLE_SIGNED': return 'This PDF is digitally signed, and adding text would break the signature.'
     case 'SEARCHABLE_UNSUPPORTED_PDF': return 'This PDF is protected, damaged or too large to add text to.'
+    case 'SEARCHABLE_TOO_MANY_PAGES': return 'LedgerPDF can read scans in PDFs of up to 500 pages, and this one is longer.'
     case 'SEARCHABLE_WRITE_FAILED': return 'LedgerPDF could not write next to this PDF. Check the free space on that drive.'
     default: return 'The scanned pages could not be read.'
   }

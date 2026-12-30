@@ -623,6 +623,13 @@ const api = {
   relinkSource: (sourceName: string): Promise<string | null> =>
     ipcRenderer.invoke('dialog:relinkSource', sourceName),
 
+  /** A PDF was opened as a new document. Says what a crash left beside it, if anything. */
+  openOriginal: (file: string): Promise<{ sha256: string; pendingAutosave?: unknown }> =>
+    ipcRenderer.invoke('document:openOriginal', file),
+  /** What a separate copy of this original will not have. */
+  notInCopy: (file: string): Promise<string[]> => ipcRenderer.invoke('document:notInCopy', file),
+  /** The edits on screen that no save or autosave holds yet. */
+  noteUnsavedEdits: (files: string[]): void => ipcRenderer.send('document:unsavedEdits', files),
   /** Another document took over the window. `files` are the ones it reads. */
   documentReplaced: (binder: string | null = null, files: string[] = []): void =>
     ipcRenderer.send('session:documentReplaced', binder, files),

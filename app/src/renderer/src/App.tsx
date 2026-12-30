@@ -12,7 +12,7 @@ import { BinderFindPanel } from './components/BinderFindPanel'
 import { EditCopyWorkspace } from './components/EditCopyWorkspace'
 import { NativeEditorWorkspace, type DocumentEdit } from './components/NativeEditor/NativeEditorWorkspace'
 import { binderPageOriginal, openDocumentPage, reboundPageChoice } from './edit-copy-original'
-import { documentFileName, firstSaveName, type RecognizedFile } from '../../shared/document-edit'
+import { documentFileName, firstSaveName, isPrivateDocumentFile, OCR_PROGRAM_MISSING, type RecognizedFile } from '../../shared/document-edit'
 import type { EditCopyOriginalRequest } from '../../shared/edit-copy'
 import { NativeNoteWorkspace } from './components/NativeNoteWorkspace'
 import { CommentReplyWorkspace } from './components/CommentReplyWorkspace'
@@ -152,6 +152,7 @@ import {
   parseSession,
   parseAmount,
   recoverBinderAutosave,
+  recoverOriginalAutosave,
   keepKnownPages,
   rebindToBinder,
   replacedPagesMessage,
@@ -266,6 +267,9 @@ function sourceMatches(source: SourceDoc, probe: ProbeWire): boolean {
   return source.fingerprint.sha256 === probe.fingerprint?.sha256
 }
 
+/** Work a crash left beside a PDF that was never saved, ready to open. */
+interface RecoveredOriginal { path: string; sha256: string; session: Session; notRestored?: string }
+
 export default function App(): React.JSX.Element {
   const [session, setSession] = useState<Session>(newSession)
   const lastSources = useRef(session.sources)
@@ -281,7 +285,9 @@ export default function App(): React.JSX.Element {
   /** The binder PDF being edited. The document itself, not a companion file. */
   const [binderPath, setBinderPath] = useState<string | null>(null)
   /** The PDF this document was opened from, until it is saved over. Only a person's word replaces it. */
-  const [openedOriginal, setOpenedOriginal] = useState<{ path: string; sha256: string } | null>(null)
+  /** The document whose autosave this window wrote, so only that one is removed. */
+  const autosavedBinder = useRef<string | null>(null)
+  const [openedOriginal, setOpenedOriginal] = useState<{ path: string; sha256: string; recovered?: true } | null>(null)
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [currentId, setCurrentId] = useState<string | null>(null)
   const currentIdRef = useRef(currentId)
@@ -1132,6 +1138,32 @@ export default function App(): React.JSX.Element {
 
   // ------------------------------------------------------------------ import
 
+  /** Offer what a crash left beside a PDF that is being opened. Null means there is nothing to restore. */
+  const recoverOriginal = useCallback(async (probe: ProbeWire): Promise<RecoveredOriginal | 'cancel' | null> => {
+    const fresh = addSource(newSession(), probe)
+    if (fresh.sources[0]?.kind !== 'pdf') return null
+    const opened = await window.wpt.openOriginal(probe.path).catch(() => null)
+    if (!opened || opened.pendingAutosave === undefined) return null
+    const recovery = opened.sha256 === probe.fingerprint?.sha256
+      ? recoverOriginalAutosave(opened.pendingAutosave, fresh) : { error: 'the PDF changed after that work was done' }
+    const choice = await window.wpt.chooseAutosave(probe.path, 'savedAt' in recovery ? recovery.savedAt : undefined,
+      !('error' in recovery), 'error' in recovery ? undefined : recovery.notRestored)
+    if (choice === 'cancel') return 'cancel'
+    if (choice === 'recover' && !('error' in recovery)) {
+      return { path: probe.path, sha256: opened.sha256, session: recovery.session, notRestored: recovery.notRestored }
+    }
+    await window.wpt.discardBinderAutosave(probe.path).catch(() => {})
+    return null
+  }, [])
+  /** Bring that work back as the open document. It stays unsaved until the person saves it. */
+  const recoveredNote = (crash: RecoveredOriginal): string =>
+    `Recovered unsaved changes in ${baseName(crash.path)}. Review them, then Save.` +
+    (crash.notRestored ? ` Not recovered: ${crash.notRestored}.` : '')
+  const keepRecovered = (crash: RecoveredOriginal): void => {
+    setOpenedOriginal({ path: crash.path, sha256: crash.sha256, recovered: true })
+    autosavedBinder.current = crash.path
+  }
+
   const importPaths = useCallback(
     async (paths: string[]): Promise<Session | null> => {
       if (paths.length === 0) return null
@@ -1161,6 +1193,19 @@ export default function App(): React.JSX.Element {
           // the engine read the files. Fold the imports into whatever session
           // is CURRENT, never the one this closure was rendered with.
           const empty = !binderPath && !liveRefs.current.session.pages.length
+          if (empty && probes.length === 1) {
+            const documentId = liveDocumentId.current
+            const crash = await recoverOriginal(probes[0])
+            if (crash === 'cancel') {
+              setStatus('Open cancelled. The unsaved recovery file was preserved.')
+              return null
+            }
+            if (crash && documentId === liveDocumentId.current && !liveRefs.current.session.pages.length) {
+              adoptSession(crash.session, null, recoveredNote(crash), false)
+              keepRecovered(crash)
+              return crash.session
+            }
+          }
           applyWith((prev) => probes.reduce(addSource, prev), `Added ${probes.length} file(s).`)
           // One PDF dropped on an empty window is that PDF being opened.
           const [only] = probes
@@ -1182,7 +1227,7 @@ export default function App(): React.JSX.Element {
         setBusy(false)
       }
     },
-    [session, binderPath, applyWith, cancelFindSelection]
+    [session, binderPath, applyWith, cancelFindSelection, recoverOriginal]
   )
 
   const addViaDialog = useCallback(async () => {
@@ -1555,7 +1600,10 @@ export default function App(): React.JSX.Element {
       const results = await window.wpt.recognizeText([...files.values()])
       const made = results.flatMap((result) => result.path
         ? [{ from: { path: result.from, sha256: files.get(result.from)!.sha256 }, to: result.path, changed: [] }] : [])
-      const failed = results.find((result) => result.error)?.error
+      // The missing program is the one thing the person can fix, so it is never hidden behind another file's reason.
+      const failures = results.flatMap((result) => result.error ?? [])
+      const failed = [...new Set(failures)]
+        .sort((a, b) => Number(b === OCR_PROGRAM_MISSING) - Number(a === OCR_PROGRAM_MISSING)).join(' ')
       const sum = (pick: (result: RecognizedFile) => number): number => results.reduce((n, result) => n + pick(result), 0)
       if (!made.length) {
         return setStatus(failed ? `No text was added. ${failed}` : `Every PDF page already has searchable text.${pictures}`)
@@ -1566,7 +1614,7 @@ export default function App(): React.JSX.Element {
       const unread = sum((result) => result.unread)
       setStatus(`Text recognized on ${read} page${read === 1 ? '' : 's'}. It is an estimate, so check figures against the page.` +
         (unread ? ` ${unread} page${unread === 1 ? '' : 's'} could not be read.` : '') +
-        (failed ? ` One file was skipped. ${failed}` : '') + pictures + ` ${MOD}Z to undo.`)
+        (failed ? ` ${failures.length === 1 ? 'One file was' : `${failures.length} files were`} skipped. ${failed}` : '') + pictures + ` ${MOD}Z to undo.`)
     } catch (error) {
       setStatus(`No text was added. ${plainError(error, 'The scanned pages could not be read.')}`)
     } finally {
@@ -2782,27 +2830,49 @@ export default function App(): React.JSX.Element {
    * clean close, so its presence at open time means the app did not close
    * cleanly. This is the invisible scratch file, not a second document.
    */
-  const autosavedBinder = useRef<string | null>(null)
+  // Until the first Save, a PDF that was opened keeps its autosave under its own name.
+  const autosaveHome = binderPath ?? openedOriginal?.path ?? null
+  /** The document exactly as it was opened: there is no work in it to keep. */
+  const untouched = useRef<string | null>(null)
   useLayoutEffect(() => {
-    if (!binderPath) return
-    if (!dirty) {
+    untouched.current = openedOriginal && !openedOriginal.recovered ? serializedSession : null
+    // Only the moment of opening counts, not the edits after it.
+  }, [openedOriginal]) // eslint-disable-line react-hooks/exhaustive-deps
+  useLayoutEffect(() => {
+    const before = autosavedBinder.current
+    if (before && before !== autosaveHome) {
+      // The document was saved under another name, or another one took over.
+      autosavedBinder.current = null
+      void window.wpt.discardBinderAutosave(before).catch(() => {})
+    }
+    if (!autosaveHome) return
+    if (!dirty || (!binderPath && serializedSession === untouched.current)) {
       // Undo went back to the saved version, or a save just finished. A leftover
       // autosave would offer the undone work again after a crash. Only one this
       // window wrote is removed; main runs it after any write already started.
-      if (autosavedBinder.current !== binderPath) return
+      if (autosavedBinder.current !== autosaveHome) return
       autosavedBinder.current = null
-      void window.wpt.discardBinderAutosave(binderPath).catch(() => {})
+      void window.wpt.discardBinderAutosave(autosaveHome).catch(() => {})
       return
     }
     const timer = window.setTimeout(() => {
-      autosavedBinder.current = binderPath
-      void window.wpt.autosaveBinder(binderPath, session).catch(() => {
+      autosavedBinder.current = autosaveHome
+      void window.wpt.autosaveBinder(autosaveHome, session).catch(() => {
         // An autosave that cannot be written must not interrupt editing. The
         // binder on disk is still whatever was last saved.
       })
     }, 1500)
     return () => window.clearTimeout(timer)
-  }, [session, binderPath, dirty])
+  }, [session, serializedSession, binderPath, autosaveHome, dirty])
+
+  // Edited pages no save holds yet. An autosave takes them over a moment later;
+  // where there is none, the next start can still say that they were lost.
+  const savedFiles = useRef<ReadonlySet<string>>(new Set())
+  useLayoutEffect(() => {
+    const files = session.sources.map((source) => source.path)
+    if (!dirty) savedFiles.current = new Set(files)
+    window.wpt.noteUnsavedEdits(files.filter((file) => isPrivateDocumentFile(file) && !savedFiles.current.has(file)))
+  }, [session.sources, dirty])
 
   /**
    * Core write. Takes the session explicitly — never reads render-time state.
@@ -2950,6 +3020,13 @@ export default function App(): React.JSX.Element {
             await window.wpt.releaseBinder(binderPath)
           }
         }
+        if (!replaced && openedOriginal && !binderPath) {
+          // The first separate copy. Say what stayed behind, because the copy is what people send and file.
+          const missing = await window.wpt.notInCopy(openedOriginal.path).catch(() => [])
+          if (missing.length) {
+            setStatus(`Saved ${baseName(out)}. This copy does not have the original’s ${missing.map((one) => one.replace(/^a /, '')).join(' or ')}. The original still does.`)
+          }
+        }
       } finally {
         saving.current = false
       }
@@ -3011,6 +3088,9 @@ export default function App(): React.JSX.Element {
           'and writing it here would take the editable session with it. Choose a different name.'
       )
     }
+    if (openedOriginal?.path === out) {
+      return setStatus('Nothing was saved. That is the original PDF you opened. Choose a different name for the copy.')
+    }
     try {
       await writeBinder(target, out, {
         flatten: true,
@@ -3021,7 +3101,7 @@ export default function App(): React.JSX.Element {
     } catch {
       setStatus('Copy failed. The working binder and any earlier recipient copy are unchanged.')
     }
-  }, [binderStem, writeBinder, sendRevision, sendDocument, session, binderPath, pageCounts, includeTapeVariance])
+  }, [binderStem, writeBinder, sendRevision, sendDocument, session, binderPath, openedOriginal, pageCounts, includeTapeVariance])
 
   const writeCopyToSendOut = useCallback(async (
     choice?: { key: string; previewId: string },
@@ -3216,6 +3296,14 @@ export default function App(): React.JSX.Element {
       // the unsaved-changes guard at the top of this function already protected
       // anything the person had not saved.
       const plainProbe = probed.probe as ProbeWire
+      const crash = await recoverOriginal(plainProbe)
+      if (!unchanged()) return cancelChanged(null)
+      if (crash === 'cancel') return setStatus('Open cancelled. The unsaved recovery file was preserved.')
+      if (crash) {
+        const opened = await commitOpen(crash.session, null, recoveredNote(crash), false)
+        if (opened) keepRecovered(crash)
+        return opened
+      }
       const fresh = addSource(newSession(), plainProbe)
       // Import caveats (for example bookmarks that could not be kept exactly)
       // must not vanish just because the file was opened rather than added.
@@ -3399,7 +3487,7 @@ export default function App(): React.JSX.Element {
         : `Opened ${baseName(res.path)} — ${openedSession.pages.length} pages, source identity verified. This is the older two-file format — Save will convert it to a single binder.`,
       false
     )
-  }, [dirty, binderPath, adoptSession])
+  }, [dirty, binderPath, adoptSession, recoverOriginal])
   const openBinder = useCallback(async (target?: string, fromDevSeam = false) => {
     if (saving.current || opening.current) return setStatus('Wait for the current open or save to finish, then try again.')
     opening.current = true

@@ -12,11 +12,19 @@ Versioning once a stable compatibility promise is published.
   you, with Undo and Redo, and you save when you are done.
 - **Read scans in the open document.** **Recognize text in scans (OCR)** adds
   searchable text to every scanned page without making a separate file. Pages
-  look the same, and one page that cannot be read no longer stops the rest.
+  look the same, and one page that cannot be read no longer stops the rest. It
+  reads PDFs of up to 500 pages.
 - **Save keeps your original.** The first Save of a PDF you opened suggests a
   separate "(edited)" file in the same folder. **Save over original…** is a new
   choice beside Save. It asks first, and refuses if another program changed the
-  file after you opened it. Undo still works afterward.
+  file after you opened it. Undo still works afterward. It also refuses when the
+  original is digitally signed or has attached files, layers, a password or a
+  dynamic form, which a saved LedgerPDF file cannot keep. Saving a separate copy
+  of such a file says what the copy does not have. No other command, including
+  **Save a copy to send out**, can replace the original.
+- **Unsaved edits survive a crash.** If LedgerPDF stops before the first Save of
+  a PDF you opened, opening that PDF again offers your work back. Anything that
+  could not be kept is named.
 - **LedgerPDF says when Tesseract is missing.** Reading a scan on a computer
   without it used to point to a setting or show an engine code.
 - **Crop pages in the open binder.** Crop page… (PDF tools, the Pages menu, or

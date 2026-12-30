@@ -84,6 +84,8 @@ def _open_document_labels(pdf):
     except (pikepdf.PdfError, ValueError, TypeError, AttributeError, RuntimeError):
         _refuse('UNSUPPORTED_PDF', 'The PDF structure could not be read.')
     count = len(pdf.pages)
+    if count > MAX_PAGES:
+        _refuse('TOO_MANY_PAGES', f'Choose a PDF of {MAX_PAGES} pages or fewer.')
     if not count or len({page.obj.objgen for page in pdf.pages}) != count:
         _refuse('UNSUPPORTED_PDF', 'The PDF reuses a page object.')
     labels = explicit_page_labels(pdf, [])
@@ -326,11 +328,12 @@ def _append(pdf, index, geom, words, digest, backend, preview_id, *, tagged=Fals
     fonts = Dictionary(existing_fonts)
     if FONT_NAME in fonts:
         _refuse('UNSUPPORTED_PDF', 'The selected page already uses the reserved OCR font name.')
+    # Every refusal comes before the page changes, so a caller may skip this page and go on.
+    content = _content(geom, words)
     fonts[FONT_NAME] = pdf.make_indirect(Dictionary(Type=Name.Font, Subtype=Name.Type1,
                                                     BaseFont=Name.Helvetica, Encoding=Name.WinAnsiEncoding))
     local[Name.Font] = pdf.make_indirect(fonts)
     page[Name.Resources] = pdf.make_indirect(local)
-    content = _content(geom, words)
     if tagged:
         # An estimate is not part of the author's reading order.
         content = b'/Artifact BMC\n' + content + b'EMC\n'
@@ -500,8 +503,8 @@ def searchable_copy_batch(command):
     """Add an invisible OCR layer to multiple pages of a scanned PDF in one new copy.
 
     `in_place` is the desktop app reading the document it has open. It accepts
-    any document the editor accepts, of any length, and one page that cannot be
-    read is reported instead of ending the run.
+    any document the editor accepts, up to the usual page limit, and one page that
+    cannot be read is reported instead of ending the run.
     """
     in_place = command.get('in_place') is True
     target = command.get('output_path')
@@ -515,7 +518,7 @@ def searchable_copy_batch(command):
         if raw_indices is None:
             indices = list(range(page_count))
         else:
-            if not isinstance(raw_indices, list) or len(raw_indices) > (page_count if in_place else MAX_PAGES):
+            if not isinstance(raw_indices, list) or len(raw_indices) > MAX_PAGES:
                 _refuse('UNSUPPORTED_PDF', 'Choose existing physical pages.')
             seen = set()
             for i in raw_indices:
@@ -566,7 +569,15 @@ def searchable_copy_batch(command):
                         skipped.append({'page_index': idx, 'label': label, 'code': code})
                         continue
                 token = _preview_id(digest, idx, pinned_backend, words)
-                _append(pdf, idx, geom, words, digest, pinned_backend, token, tagged=tagged)
+                try:
+                    _append(pdf, idx, geom, words, digest, pinned_backend, token, tagged=tagged)
+                except SearchableRefusal as exc2:
+                    # Refused before the page was touched, so the others can go on.
+                    if not in_place:
+                        raise
+                    code = str(exc2).split(':')[0].replace('SEARCHABLE_', '', 1)
+                    skipped.append({'page_index': idx, 'label': label, 'code': code})
+                    continue
                 recognized.append((idx, words, geom))
             finally:
                 rendered_page.close()

@@ -7,7 +7,7 @@
  */
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
@@ -102,15 +102,31 @@ pdf.save(${JSON.stringify(original)})`])
     await copyFile(original, stray)
     const list = JSON.parse(await readFile(ledger, 'utf8'))
     list.files[stray] = {}
+    // The list proves nothing by itself: not a name in the right shape, and not one whose file changed since.
+    const shaped = path.join(docs, `.Cash.${randomUUID()}.wpt-working.pdf`)
+    const plainName = path.join(docs, '.Cash.wpt-working.pdf')
+    const swapped = await next.create(original)
+    await copyFile(original, swapped)
+    await next.written(swapped)
+    const entry = JSON.parse(await readFile(ledger, 'utf8')).files[swapped]
+    assert.equal(entry.sha256, originalSha)
+    await writeFile(swapped, 'someone else wrote this')
+    for (const file of [shaped, plainName]) await copyFile(original, file)
+    Object.assign(list.files, { [shaped]: {}, [plainName]: { sha256: originalSha }, [swapped]: entry })
     await writeFile(ledger, JSON.stringify(list))
-    await next.startUp()
+    const restarted = make()
+    assert.deepEqual(await restarted.startUp(), [], 'nothing was on screen, so nothing is reported lost')
+    for (const file of [shaped, plainName, swapped]) {
+      assert.ok(existsSync(file), 'only bytes this app wrote are deleted')
+      await rm(file)
+    }
     assert.equal(existsSync(b), false)
     assert.ok(existsSync(c) && existsSync(stray), 'the list can only ever delete a private file')
     const source = (file, sha256 = originalSha) => ({ path: file, fingerprint: { sha256 } })
-    assert.deepEqual(await next.available(recovery, [source(c), source(original), source(b), null, 7]), [c])
-    assert.deepEqual(await next.available(recovery, [source(c, 'f'.repeat(64))]), [], 'changed bytes are not offered')
-    assert.deepEqual(await next.available(`${recovery}x`, [source(c)]), [], 'another autosave cannot name it')
-    await next.recoveryRemoved(recovery)
+    assert.deepEqual(await restarted.available(recovery, [source(c), source(original), source(b), null, 7]), [c])
+    assert.deepEqual(await restarted.available(recovery, [source(c, 'f'.repeat(64))]), [], 'changed bytes are not offered')
+    assert.deepEqual(await restarted.available(`${recovery}x`, [source(c)]), [], 'another autosave cannot name it')
+    await restarted.recoveryRemoved(recovery)
     assert.equal(existsSync(c), false)
     await rm(recovery)
     await rm(stray)
@@ -122,6 +138,31 @@ pdf.save(${JSON.stringify(original)})`])
     await next.recoveryNames(recovery, [d])
     await make().startUp()
     assert.equal(existsSync(d), false)
+    assert.deepEqual(privateFiles(), [])
+
+    // Edits on screen that no autosave holds are named at the next start. Those one holds are not.
+    const shown = make()
+    const g = await shown.create(original)
+    await copyFile(original, g)
+    await shown.written(g)
+    const h = await shown.create(g)
+    await copyFile(original, h)
+    await shown.written(h)
+    assert.deepEqual(shown.origins([h, original]), [original], 'an edit of an edit still comes from the original')
+    await shown.noteUnsaved([h])
+    const crashed = await readFile(ledger, 'utf8')
+    await shown.recoveryNames(recovery, [h], true)
+    assert.equal(JSON.parse(await readFile(ledger, 'utf8')).files[h].unsaved, true, 'not safe until the autosave is written')
+    await shown.noteUnsaved([h])
+    assert.equal(JSON.parse(await readFile(ledger, 'utf8')).files[h].unsaved, true, 'nor after a write that failed')
+    await shown.recoveryNames(recovery, [h])
+    await writeFile(recovery, '{}')
+    assert.deepEqual(await make().startUp(), [])
+    assert.ok(existsSync(h) && !existsSync(g))
+    await rm(recovery)
+    await writeFile(ledger, crashed)
+    assert.deepEqual(await make().startUp(), ['Cash.pdf'])
+    assert.deepEqual(await make().startUp(), [], 'reported once')
     assert.deepEqual(privateFiles(), [])
 
     // Nothing is deleted while something may still be reading it.
@@ -251,6 +292,12 @@ pdf.save(${JSON.stringify(original)})`])
   assert.equal(missing.length, 1, 'every other file would fail the same way')
   assert.equal(missing[0].error, main.OCR_PROGRAM_MISSING)
   assert.match(missing[0].error, /^Tesseract, .* is not installed on this computer/)
+  // The missing program is reported even after a file that failed for its own reason.
+  engine = (command) => command.cmd !== 'searchable_copy_batch' ? real(command)
+    : { ok: false, error: command.path === original ? 'SEARCHABLE_TOO_MANY_PAGES: x' : 'SEARCHABLE_NO_BACKEND: x' }
+  const both = await call('document:recognizeText', [page(original), page(more.output)])
+  assert.match(both[0].error, /up to 500 pages/)
+  assert.equal(both[1].error, main.OCR_PROGRAM_MISSING)
   engine = batch('SEARCHABLE_ALREADY_SEARCHABLE: Every page already has searchable text.')
   const [done] = await call('document:recognizeText', [page(original)])
   assert.deepEqual([done.error, done.path, done.alreadySearchable], [undefined, undefined, 2])

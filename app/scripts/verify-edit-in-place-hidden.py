@@ -3,7 +3,8 @@
 Opens an ordinary PDF, changes its text with Edit PDF, undoes and redoes it,
 reads its scanned page, saves the edited copy beside the untouched original,
 saves over the original only after a yes, and recovers an unsaved edit after a
-crash. Nothing private may be left behind.
+crash, whether or not the document was ever saved. No other command may replace
+the original. Nothing private may be left behind.
 
     engine/.venv/bin/python app/scripts/verify-edit-in-place-hidden.py
 """
@@ -237,12 +238,131 @@ def recover(root):
     print('PASS an unsaved edit comes back after a crash', flush=True)
 
 
+def wait_autosave(page, folder):
+    for _ in range(120):
+        if any(name.endswith('.wpt-recovery.json') for name in private(folder)):
+            break
+        page.wait_for_timeout(250)
+    else:
+        raise AssertionError(('no autosave', private(folder)))
+    page.wait_for_timeout(1500)
+
+
+def recover_unsaved(root):
+    """A PDF that was edited and never saved: its work comes back when the PDF is opened again."""
+    folder, profile, kept = root / 'unsaved', root / 'profile-unsaved', root / 'kept-unsaved'
+    folder.mkdir()
+    source = folder / 'Rent.pdf'
+    make_source(source)
+    before = digest(source)
+    with hidden_electron(APP, None, profile, {'WPT_DEV_OPEN': str(source)}) as page:
+        wait_open(page)
+        page.wait_for_timeout(2500)
+        assert private(folder) == [], ('looking at a PDF writes nothing beside it', private(folder))
+        close_editor(change(page, 'Rent for March is due.', 'Rent for April is paid.'))
+        wait_autosave(page, folder)
+        shutil.copytree(folder, kept)
+        shutil.copy(profile / 'document-edits.json', root / 'unsaved-edits.json')
+    assert private(folder) == [], ('closing without saving leaves nothing', private(folder))
+
+    def crashed():
+        shutil.rmtree(folder)
+        shutil.copytree(kept, folder)
+        shutil.copy(root / 'unsaved-edits.json', profile / 'document-edits.json')
+
+    crashed()
+    with hidden_electron(APP, source, profile, {'WPT_DEV_RECOVERY_RESPONSE': 'recover'}) as page:
+        wait_open(page)
+        status(page, 'Recovered unsaved changes in Rent.pdf')
+        page.locator('.native-editor-trigger').click()
+        panel = page.get_by_role('dialog', name='Edit PDF')
+        panel.get_by_role('button', name='Paragraph: Rent for April is paid.').wait_for(timeout=60000)
+        page.screenshot(path=str(SHOTS / 'recovered-unsaved.png'))
+        close_editor(panel)
+    assert digest(source) == before and private(folder) == [], private(folder)
+
+    crashed()
+    with hidden_electron(APP, source, profile, {'WPT_DEV_RECOVERY_RESPONSE': 'saved'}) as page:
+        wait_open(page)
+        page.locator('.native-editor-trigger').click()
+        panel = page.get_by_role('dialog', name='Edit PDF')
+        panel.get_by_role('button', name='Paragraph: Rent for March is due.').wait_for(timeout=60000)
+        close_editor(panel)
+        assert not any(name.endswith('.wpt-recovery.json') for name in private(folder)), private(folder)
+    assert digest(source) == before and private(folder) == [], private(folder)
+    print('PASS edits to a PDF that was never saved come back after a crash', flush=True)
+
+
+def send_out(page):
+    page.locator('.sm-caret').click()
+    page.get_by_text('Save a copy to send out…').click()
+    dialog = page.get_by_role('dialog', name='Send-out readiness')
+    dialog.wait_for(timeout=30000)
+    ordinary = dialog.get_by_role('button', name='Continue to save')
+    if ordinary.count():
+        ordinary.click()
+    else:
+        dialog.get_by_role('button', name='Send anyway…').click()
+        dialog.get_by_role('button', name='Send anyway — choose file').click()
+
+
+def keep_original(root):
+    """No other command may replace the original, and Save over original never destroys what a save cannot hold."""
+    folder = root / 'keep'
+    folder.mkdir()
+    source, copy = folder / 'Rent.pdf', folder / 'Rent (edited).pdf'
+    make_source(source)
+    before = digest(source)
+    with hidden_electron(APP, None, root / 'profile-send', {
+        'WPT_DEV_OPEN': str(source), 'WPT_DEV_BINDER_SAVE_SEQUENCE': json.dumps([str(source), str(copy), str(source)]),
+    }) as page:
+        wait_open(page)
+        close_editor(change(page, 'Rent for March is due.', 'Rent for April is paid.'))
+        send_out(page)
+        status(page, 'That is the original PDF you opened')
+        assert digest(source) == before
+        page.keyboard.press(f'{MOD}+s')
+        status(page, 'Saved')
+        page.wait_for_timeout(1500)
+        send_out(page)
+        status(page, 'original PDF')
+        assert digest(source) == before
+    assert digest(source) == before and private(folder) == [], private(folder)
+    print('PASS a copy to send out never replaces the original', flush=True)
+
+    for kind, words in (('signed', 'digitally signed'), ('attached', 'attached files')):
+        target, apart = folder / f'{kind}.pdf', folder / f'{kind} (edited).pdf'
+        with pikepdf.open(source) as pdf:
+            if kind == 'signed':
+                pdf.Root.AcroForm = pikepdf.Dictionary(SigFlags=3, Fields=pikepdf.Array([pdf.make_indirect(
+                    pikepdf.Dictionary(FT=pikepdf.Name.Sig, T='Signature1', V=pikepdf.Dictionary(
+                        Type=pikepdf.Name.Sig, ByteRange=pikepdf.Array([0, 1, 2, 3]))))]))
+            else:
+                pdf.attachments['note.txt'] = b'synthetic'
+            pdf.save(target)
+        held = digest(target)
+        with hidden_electron(APP, None, root / f'profile-{kind}', {
+            'WPT_DEV_OPEN': str(target), 'WPT_DEV_SAVE_OVER_RESPONSE': 'replace',
+            'WPT_DEV_BINDER_SAVE_SEQUENCE': json.dumps([str(apart)]),
+        }) as page:
+            wait_open(page)
+            save_over(page)
+            status(page, words)
+            assert digest(target) == held
+            if kind == 'attached':
+                page.keyboard.press(f'{MOD}+s')
+                status(page, 'This copy does not have the original’s attached files')
+                page.screenshot(path=str(SHOTS / 'copy-without-attachments.png'))
+        assert digest(target) == held and private(folder) == [], private(folder)
+    print('PASS Save over original refuses a signed PDF and one with attached files', flush=True)
+
+
 def main():
     SHOTS.mkdir(parents=True, exist_ok=True)
     with hidden_test_directory('ledgerpdf-edit-in-place-') as root:
         root = root.resolve()
         chosen = sys.argv[1:]
-        for part in (edit_and_save, replace_original, recover):
+        for part in (edit_and_save, replace_original, recover, recover_unsaved, keep_original):
             if not chosen or part.__name__ in chosen:
                 part(root)
 

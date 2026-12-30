@@ -1571,8 +1571,14 @@ function recoverFileEdits(candidate: Session, embedded: Session, rebound: Sessio
   const savedAs = (baseline: Session, source: SourceDoc): SourceDoc | undefined =>
     baseline.sources.find((other) => other.id === source.id)
   const used = new Set(candidate.pages.map((page) => page.source))
-  const edited = new Set(candidate.sources.filter((source) => used.has(source.id) && source.editedFrom?.length &&
-    ![embedded, rebound].some((baseline) => sameSourceFile(source, savedAs(baseline, source) ?? { ...source, fingerprint: undefined }))))
+  // Undo can also go back past the last save. The saved file was then made from the one the autosave shows.
+  const undone = (source: SourceDoc, file: SourceDoc | undefined): boolean =>
+    !!source.fingerprint && !!file?.editedFrom?.includes(source.fingerprint.sha256)
+  const edited = new Set(candidate.sources.filter((source) => {
+    const files = [embedded, rebound].map((baseline) => savedAs(baseline, source))
+    return used.has(source.id) && !files.some((file) => file && sameSourceFile(source, file)) &&
+      (source.editedFrom?.length || files.some((file) => undone(source, file)))
+  }))
   if (!edited.size) return { session: candidate, whole: false }
 
   const editedIds = new Set([...edited].map((source) => source.id))
@@ -1593,13 +1599,15 @@ function recoverFileEdits(candidate: Session, embedded: Session, rebound: Sessio
       return file ? [{ source: file, baseline }] : []
     })
     if (!own.length) continue
-    const from = own.find((one) => source.editedFrom!.includes(one.source.fingerprint?.sha256 ?? ''))
+    const from = own.find((one) => source.editedFrom?.includes(one.source.fingerprint?.sha256 ?? '') || undone(source, one.source))
     if (!from) return { error: 'its pages cannot be matched to the saved binder' }
     restored.set(source.id, from)
   }
   return {
     whole: false,
-    notRestored: 'text edits and recognized text since the last save',
+    notRestored: [...edited].some((source) => [...restored.values()].some((from) => undone(source, from.source)))
+      ? 'an Undo or edit to the page text since the last save, so those pages are as they were saved'
+      : 'text edits and recognized text since the last save',
     session: {
       ...candidate,
       sources: candidate.sources.map((source) => restored.get(source.id)?.source ?? source),
@@ -1688,6 +1696,56 @@ export function recoverBinderAutosave(
     return { error: recovered.error, ...(savedAt ? { savedAt } : {}) }
   }
   return done({ session: recovered.session, ...report() })
+}
+
+/**
+ * Recover the work done in a PDF that was opened but never saved.
+ *
+ * `fresh` is that PDF as just opened. Pages come back only from it or from the
+ * private edited versions main vouches for. A page from any other file is named
+ * and left out, because recovery has no permission to read that file.
+ */
+export function recoverOriginalAutosave(raw: unknown, fresh: Session): AutosaveRecovery {
+  const wrapper = typeof raw === 'object' && raw !== null ? (raw as Record<string, unknown>) : null
+  const savedAt = typeof wrapper?.savedAt === 'string' ? { savedAt: wrapper.savedAt } : {}
+  if (!wrapper || !('session' in wrapper)) return { error: 'the recovery file is incomplete', ...savedAt }
+  const parsed = parseSession(wrapper.session)
+  if ('error' in parsed) return { error: `the recovery file cannot be read (${parsed.error})`, ...savedAt }
+  const original = fresh.sources[0]
+  if (wrapper.binderMatches !== true || !original) {
+    return { error: 'the PDF changed after that work was done', ...savedAt }
+  }
+  const available = new Set(Array.isArray(wrapper.availableEdits) ? wrapper.availableEdits : [])
+  const was = parsed.session
+  const lostEdits = new Set<string>()
+  const sources = was.sources.flatMap((source): SourceDoc[] => {
+    if (available.has(source.path)) return [source]
+    if (sameSourceFile(source, original)) return [{ ...source, path: original.path }]
+    if (!original.fingerprint || !source.editedFrom?.includes(original.fingerprint.sha256)) return []
+    lostEdits.add(source.id)
+    return [{ ...original, id: source.id }]
+  })
+  const kept = new Set(sources.map((source) => source.id))
+  const added = was.pages.filter((page) => !kept.has(page.source)).map((page) => page.id)
+  if (added.length === was.pages.length) return { error: 'its pages cannot be read', ...savedAt }
+  const rest = added.length ? deletePages(was, added) : was
+  const missing = [
+    ...(lostEdits.size ? ['text edits and recognized text'] : []),
+    ...(added.length ? [added.length === 1 ? 'one added page' : `${added.length} added pages`] : [])
+  ]
+  return {
+    session: {
+      ...rest,
+      sources,
+      pages: rest.pages.map((page) => {
+        if (!lostEdits.has(page.source)) return page
+        const { evidenceOrigin: _edited, ...own } = page
+        return own
+      })
+    },
+    ...savedAt,
+    ...(missing.length ? { notRestored: missing.join(' and ') } : {})
+  }
 }
 
 // ------------------------------------------------------------------ mutations

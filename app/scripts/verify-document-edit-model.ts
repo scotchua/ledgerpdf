@@ -9,7 +9,7 @@
 import assert from 'node:assert/strict'
 import {
   addMark, addSource, BINDER_SOURCE_ID, newSession, parseSession, rebindToBinder, recoverBinderAutosave,
-  replaceSourceFile, repointSourceFile, tapeSourceIdentity, toSaved, type ProbeWire, type Session
+  recoverOriginalAutosave, replaceSourceFile, repointSourceFile, tapeSourceIdentity, toSaved, type ProbeWire, type Session
 } from '../src/renderer/src/session'
 import { binderPageOriginal, openDocumentPage } from '../src/renderer/src/edit-copy-original'
 import { locatableSources } from '../src/renderer/src/locate-original'
@@ -138,5 +138,46 @@ assert.equal(tapeSourceIdentity(lost.session, lost.session.pages[0]).fingerprint
 // An edited file from an unrelated document is refused, not guessed at.
 const foreign = { ...lateMark, sources: lateMark.sources.map((entry) => ({ ...entry, editedFrom: [sha('9')] })) }
 assert.ok('error' in recover(foreign, []))
+
+// ---- Edit, Save a copy, then Undo back past that save
+const undoneLost = recover(marked, [])
+assert.ok('session' in undoneLost, JSON.stringify(undoneLost))
+assert.match(undoneLost.notRestored ?? '', /an Undo or edit to the page text since the last save/)
+assert.equal(undoneLost.session.sources[0].id, BINDER_SOURCE_ID)
+assert.equal(tapeSourceIdentity(undoneLost.session, undoneLost.session.pages[1]).fingerprint, sha('b'),
+  'the page shown is the edited one, so a figure linked to the old page needs linking again')
+// The version undone to can still be there, when it was itself an edit.
+const savedTwice = toSaved(twice)
+const backTwice = rebindToBinder(savedTwice, binderProbe, WORKING, 'Cash (edited).pdf')
+const undoneKept = recoverBinderAutosave(
+  { session: JSON.parse(JSON.stringify(toSaved(edited))), binderMatches: true, availableEdits: [E1] },
+  savedTwice, backTwice.session, binderProbe, WORKING, 'Cash (edited).pdf')
+assert.ok('session' in undoneKept && !undoneKept.notRestored, JSON.stringify(undoneKept))
+assert.equal(undoneKept.session.sources[0].path, E1)
+
+// ---- crash before the first Save
+const fresh = addSource(newSession(), probe(ORIGINAL, 'a'))
+const unsaved = (candidate: Session, extra: Record<string, unknown> = {}): ReturnType<typeof recoverOriginalAutosave> =>
+  recoverOriginalAutosave({ session: JSON.parse(JSON.stringify(toSaved(candidate))), binderMatches: true,
+    savedAt: '2026-01-01T00:00:00Z', ...extra }, fresh)
+const all = unsaved(lateMark, { availableEdits: [E2] })
+assert.ok('session' in all && !all.notRestored, JSON.stringify(all))
+assert.equal(all.session.sources[0].path, E2)
+assert.equal(all.session.marks?.length, 2)
+const marksOnly = unsaved(marked)
+assert.ok('session' in marksOnly && !marksOnly.notRestored && marksOnly.session.marks?.length === 1, JSON.stringify(marksOnly))
+const gone = unsaved(lateMark)
+assert.ok('session' in gone, JSON.stringify(gone))
+assert.equal(gone.notRestored, 'text edits and recognized text')
+assert.equal(gone.session.sources[0].path, ORIGINAL)
+assert.equal(gone.session.marks?.length, 2)
+assert.equal(tapeSourceIdentity(gone.session, gone.session.pages[1]).fingerprint, sha('a'))
+const joined = unsaved(addSource(lateMark, probe('/synthetic/Other.pdf', '7', 2)), { availableEdits: [E2] })
+assert.ok('session' in joined, JSON.stringify(joined))
+assert.equal(joined.notRestored, '2 added pages')
+assert.ok(joined.session.sources.every((entry) => entry.path === E2), 'recovery never reads a file nobody opened')
+assert.ok('error' in unsaved(lateMark, { binderMatches: false, availableEdits: [E2] }), 'another version of the PDF')
+assert.ok('error' in unsaved(foreign), 'work from another document')
+assert.ok('error' in recoverOriginalAutosave({ error: 'x' }, fresh))
 
 console.log('verify-document-edit-model: PASS')

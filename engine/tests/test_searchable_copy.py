@@ -567,3 +567,34 @@ def test_in_place_one_unreadable_page_does_not_end_the_run(tmp_path, monkeypatch
     assert [entry['page_index'] for entry in result['skipped']] == [bad]
     with pikepdf.open(output) as pdf:
         assert [target.MARKER in page.obj for page in pdf.pages] == [i != bad for i in range(3)]
+
+
+@pytest.mark.parametrize('bad', [0, 1])
+def test_in_place_a_page_that_cannot_take_text_does_not_end_the_run(tmp_path, monkeypatch, bad):
+    source, output = tmp_path/'open.pdf', tmp_path/'out.pdf'
+    _multi_fixture(source, 2)
+    with pikepdf.open(source, allow_overwriting_input=True) as pdf:
+        page = pdf.pages[bad].obj
+        page.Resources = pikepdf.Dictionary(page.Resources)
+        page.Resources.Font = pikepdf.Dictionary({str(target.FONT_NAME): pikepdf.Dictionary(
+            Type=pikepdf.Name.Font, Subtype=pikepdf.Name.Type1, BaseFont=pikepdf.Name.Courier)})
+        before = page.Contents.read_bytes()
+        pdf.save(source)
+    result = _in_place(monkeypatch, source, output)
+    assert [page['page_index'] for page in result['pages']] == [1 - bad]
+    assert [(entry['page_index'], entry['code']) for entry in result['skipped']] == [(bad, 'UNSUPPORTED_PDF')]
+    with pikepdf.open(output) as pdf:
+        assert target.MARKER not in pdf.pages[bad].obj
+        assert pdf.pages[bad].obj.Contents.read_bytes() == before
+        assert str(pdf.pages[bad].obj.Resources.Font[target.FONT_NAME].BaseFont) == '/Courier'
+
+
+def test_in_place_keeps_the_page_limit(tmp_path, monkeypatch):
+    source, output = tmp_path/'long.pdf', tmp_path/'out.pdf'
+    with pikepdf.new() as pdf:
+        for _ in range(target.MAX_PAGES + 1):
+            pdf.add_blank_page()
+        pdf.save(source)
+    with pytest.raises(target.SearchableRefusal, match='SEARCHABLE_TOO_MANY_PAGES'):
+        _in_place(monkeypatch, source, output, page_indices=[0])
+    assert not output.exists()
