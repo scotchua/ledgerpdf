@@ -1,5 +1,6 @@
-import { access, mkdir, readdir, readFile, realpath, rm } from 'node:fs/promises'
+import { access, copyFile, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm } from 'node:fs/promises'
 import { constants } from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { spawn, spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -173,17 +174,41 @@ if (inspectOnly) {
 // pages, same limits, and a missing OCR engine is a failure here too.
 {
   const engine = path.join(resources, 'engine', process.platform === 'win32' ? 'workpaper-engine.exe' : 'workpaper-engine')
+  const measure = (env, extra = []) => spawnSync(process.execPath,
+    [path.join(appDir, 'scripts', 'verify-ocr-accuracy.mjs'), '--engine', engine, ...extra], { stdio: 'inherit', env }).status
   const env = { ...process.env }
-  if (process.platform === 'win32') {
-    // Hide any Tesseract this machine has, so only the bundled one can answer.
-    await checkBundledTesseract(path.join(resources, 'engine', 'tesseract'))
-    for (const key of Object.keys(env)) {
-      if (['PATH', 'WPT_TESSERACT', 'TESSDATA_PREFIX', 'PROGRAMFILES', 'PROGRAMFILES(X86)'].includes(key.toUpperCase())) delete env[key]
+  let decoys
+  try {
+    if (process.platform === 'win32') {
+      const own = path.join(resources, 'engine', 'tesseract')
+      await checkBundledTesseract(own)
+      // A PC that had Tesseract before: the old program is on PATH and named by
+      // every setting. Here it is one that reads nothing, so an engine that
+      // starts it instead of its own cannot pass.
+      const system = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32')
+      decoys = await mkdtemp(path.join(os.tmpdir(), 'wpt-old-tesseract-'))
+      const decoy = path.join(decoys, 'tesseract.exe')
+      await copyFile(path.join(system, 'whoami.exe'), decoy)
+      for (const key of Object.keys(env)) {
+        if (['PATH', 'WPT_TESSERACT', 'TESSDATA_PREFIX', 'PROGRAMFILES', 'PROGRAMFILES(X86)'].includes(key.toUpperCase())) delete env[key]
+      }
+      Object.assign(env, { PATH: `${decoys};${system}`, WPT_TESSERACT: decoy, TESSDATA_PREFIX: decoys })
+      // First prove the trap works. Without its own copy, each way of reading must fail.
+      const away = `${own}-away`
+      await rename(own, away)
+      try {
+        for (const run of ['page-reading:tesseract', 'scan-review:tesseract']) {
+          console.log(`Without its own Tesseract, ${run} has to fail:`)
+          if (measure(env, ['--run', run]) !== 1) throw new Error(`The OCR check would not notice another Tesseract (${run})`)
+        }
+      } finally {
+        await rename(away, own)
+      }
     }
-    env.PATH = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32')
+    if (measure(env) !== 0) throw new Error('The packaged engine missed an OCR accuracy limit')
+  } finally {
+    if (decoys) await rm(decoys, { recursive: true, force: true })
   }
-  const accuracy = spawnSync(process.execPath, [path.join(appDir, 'scripts', 'verify-ocr-accuracy.mjs'), '--engine', engine], { stdio: 'inherit', env })
-  if (accuracy.status !== 0) throw new Error('The packaged engine missed an OCR accuracy limit')
 }
 
 const PACKAGE_ACCESS = isolatedAgentAccess(

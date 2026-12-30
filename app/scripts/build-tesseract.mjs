@@ -44,20 +44,25 @@ function run(command, args, options = {}) {
 }
 
 // Every byte is checked against the pinned hash before it is unpacked or
-// shipped. A mirror that serves something else is skipped, never trusted.
-async function fetchPinned(pin) {
+// shipped. A site that is down is passed over for the next one. A site that
+// serves something else stops the build, because someone has to find out why.
+export async function fetchPinned(pin) {
   const failures = []
   for (const url of pin.urls) {
+    let bytes
     try {
       const response = await fetch(url, { signal: AbortSignal.timeout(180_000) })
       if (!response.ok) throw new Error(`HTTP ${response.status}`)
-      const bytes = Buffer.from(await response.arrayBuffer())
-      const actual = sha256(bytes)
-      if (actual !== pin.sha256) throw new Error(`SHA-256 is ${actual}, expected ${pin.sha256}`)
-      return bytes
+      bytes = Buffer.from(await response.arrayBuffer())
     } catch (error) {
       failures.push(`${url}: ${error.message}`)
+      continue
     }
+    const actual = sha256(bytes)
+    if (actual !== pin.sha256) {
+      throw new Error(`${url} did not serve the pinned ${pin.name} ${pin.version}: SHA-256 is ${actual}, expected ${pin.sha256}`)
+    }
+    return bytes
   }
   throw new Error(`Could not fetch ${pin.name} ${pin.version}\n  ${failures.join('\n  ')}`)
 }
@@ -109,8 +114,22 @@ function ask(folder, args) {
   return `${done.stdout}\n${done.stderr}`
 }
 
+/** Exactly the files the recipe makes. Anything else in the folder came from somewhere unknown. */
+export async function checkFiles(folder, pins) {
+  const expected = [exeName, 'sources.json', 'tessdata/configs/tsv',
+    ...pins.data.map((pin) => `tessdata/${pin.name}`), ...pins.sources.map((pin) => `licenses/${pin.name}.txt`)].sort()
+  const actual = (await readdir(folder, { recursive: true, withFileTypes: true }))
+    .filter((entry) => !entry.isDirectory())
+    .map((entry) => path.relative(folder, path.join(entry.parentPath, entry.name)).split(path.sep).join('/')).sort()
+  const extra = actual.filter((name) => !expected.includes(name))
+  const missing = expected.filter((name) => !actual.includes(name))
+  if (extra.length) throw new Error(`Bundled Tesseract has files it should not: ${extra.join(', ')}`)
+  if (missing.length) throw new Error(`Bundled Tesseract is missing files: ${missing.join(', ')}`)
+}
+
 export async function checkBundledTesseract(folder) {
   const pins = JSON.parse(await readFile(pinsPath, 'utf8'))
+  await checkFiles(folder, pins)
   const version = pins.sources.find((pin) => pin.name === 'tesseract').version
   const about = ask(folder, ['--version'])
   if (!about.includes(`tesseract ${version}`) && !about.includes(`tesseract v${version}`)) {

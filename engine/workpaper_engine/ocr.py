@@ -58,12 +58,12 @@ MIN_CONFIDENCE = 40.0
 
 
 def _tesseract_exe() -> str | None:
-    forced = os.environ.get("WPT_TESSERACT")
-    if forced:
-        return forced
     bundled = bundled_tesseract.bundled_exe()
     if bundled:
         return bundled
+    forced = os.environ.get("WPT_TESSERACT")
+    if forced:
+        return forced
     found = shutil.which("tesseract")
     if found:
         return found

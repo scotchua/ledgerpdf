@@ -1,7 +1,8 @@
 """The Tesseract that ships beside the packaged engine (Windows).
 
-It wins over a copy found on the PC, so everyone gets the version the accuracy
-gate measured. ``WPT_TESSERACT`` still overrides it.
+It is always the one used, so everyone gets the version the accuracy gate
+measured. ``WPT_TESSERACT`` and a copy found on the PC count only when nothing
+is bundled: either could be left over from an older install.
 """
 
 from __future__ import annotations
@@ -19,12 +20,21 @@ def bundled_exe() -> str | None:
     return str(exe) if exe.is_file() else None
 
 
+def _same_file(one: str, other: str) -> bool:
+    # Windows opens one file under many spellings of its path.
+    try:
+        return os.path.samefile(one, other)
+    except OSError:
+        return False
+
+
 def tessdata_prefix(exe: str | None) -> str | None:
     """Language data for ``exe``.
 
     Older Tesseract installers set TESSDATA_PREFIX for the whole PC. Our copy
     must not read another version's data, so it always gets its own.
     """
-    if exe and exe == bundled_exe():
-        return str(Path(exe).parent / "tessdata")
+    own = bundled_exe()
+    if exe and own and _same_file(exe, own):
+        return str(Path(own).parent / "tessdata")
     return os.environ.get("TESSDATA_PREFIX") or None

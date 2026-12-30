@@ -23,6 +23,7 @@ def packaged(tmp_path, monkeypatch):
         (folder / name).write_bytes(b"")
         (folder / name).chmod(0o755)
     monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable_for_test", sys.executable, raising=False)
     monkeypatch.setattr(sys, "executable", str(engine / "workpaper-engine"))
     monkeypatch.setenv("PATH", str(other))
     monkeypatch.setenv("TESSDATA_PREFIX", str(other / "old-tessdata"))
@@ -36,9 +37,29 @@ def test_bundled_copy_wins_over_one_on_the_pc(packaged, find):
 
 
 @pytest.mark.parametrize("find", [ocr._tesseract_exe, ocr_engine._find_tesseract_exe])
-def test_an_explicit_choice_still_wins(packaged, monkeypatch, find):
+@pytest.mark.parametrize("left_over", ["another copy", "a copy since removed"])
+def test_a_setting_from_an_older_install_changes_nothing(packaged, monkeypatch, find, left_over):
     monkeypatch.setenv("WPT_TESSERACT", str(packaged[1]))
-    assert os.path.samefile(find(), packaged[1])
+    if left_over == "a copy since removed":
+        packaged[1].unlink()
+    assert os.path.samefile(find(), packaged[0])
+
+
+def test_without_a_bundled_copy_each_route_chooses_as_it_always_did(packaged, monkeypatch, tmp_path):
+    packaged[0].unlink()
+    chosen = tmp_path / "chosen"
+    chosen.write_bytes(b"")
+    monkeypatch.setenv("WPT_TESSERACT", str(chosen))
+    assert ocr._tesseract_exe() == str(chosen)
+    assert os.path.samefile(ocr_engine._find_tesseract_exe(), packaged[1])
+
+
+def test_any_spelling_of_the_bundled_program_gets_its_own_data(packaged):
+    exe = packaged[0]
+    spellings = [exe.parent / ".." / "tesseract" / exe.name, exe.parent.with_name("TESSERACT") / exe.name.upper()]
+    for spelled in spellings:
+        if spelled.exists():  # the second only where names ignore case, as on Windows
+            assert os.path.samefile(os.path.dirname(bundled_tesseract.tessdata_prefix(str(spelled))), exe.parent)
 
 
 @pytest.mark.parametrize("find", [ocr._tesseract_exe, ocr_engine._find_tesseract_exe])
@@ -58,11 +79,20 @@ def test_bundled_copy_never_reads_another_versions_data(packaged, environment, t
 def test_language_list_comes_from_the_bundled_data(packaged, monkeypatch):
     seen = {}
 
+    run = subprocess.run
+
     def fake_run(command, **options):
         seen.update(exe=command[0], prefix=options["env"]["TESSDATA_PREFIX"])
-        return subprocess.CompletedProcess(command, 0, "List of available languages (2):\neng\nosd\n", "")
+        # What it prints from a folder such as C:\\Users\\\u0141ukasz, in UTF-8. Byte 0x81 is one code page 1252 cannot read.
+        says = "List of available languages in \u0141\u0141ukasz\u0141/tessdata (2):\neng\nosd\n".encode()
+        assert b"\x81" in says
+        code = f"import sys; sys.stdout.buffer.write({says!r})"
+        return run([sys.executable_for_test, "-c", code], **{**options, "env": None})
 
     monkeypatch.setattr(ocr_engine.subprocess, "run", fake_run)
+    # The encoding Python uses on such a PC when a call does not name one.
+    monkeypatch.setattr("locale.getencoding", lambda: "cp1252")
+    monkeypatch.setattr("subprocess._text_encoding", lambda: "cp1252")
     tesseract = next(b for b in ocr_engine.available_ocr_backends() if b["name"] == "tesseract")
     assert os.path.samefile(seen["exe"], packaged[0])
     assert os.path.samefile(os.path.dirname(seen["prefix"]), packaged[0].parent)

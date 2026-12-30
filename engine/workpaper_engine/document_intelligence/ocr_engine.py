@@ -347,9 +347,6 @@ def _resolve_onnx_model(explicit_path: str | None = None) -> Path | None:
 
 def _find_tesseract_exe() -> str | None:
     """Locate local Tesseract executable across Linux, macOS (Homebrew/MacPorts), and Windows."""
-    forced = os.environ.get("WPT_TESSERACT")
-    if forced and Path(forced).is_file():
-        return forced
     found = bundled_tesseract.bundled_exe() or shutil.which("tesseract")
     if found:
         return found
@@ -375,7 +372,9 @@ def available_ocr_backends(*, onnx_model_path: str | None = None) -> list[dict[s
         r = subprocess.run(
             [tess, "--list-langs"],
             capture_output=True,
-            text=True,
+            # The first line names the data folder in UTF-8, whatever the PC's own encoding is.
+            encoding="utf-8",
+            errors="replace",
             timeout=10,
             env={**os.environ, "TESSDATA_PREFIX": prefix} if prefix else None,
         )

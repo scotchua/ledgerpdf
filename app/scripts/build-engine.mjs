@@ -170,6 +170,16 @@ await run(python, pyInstallerArgs, {
 })
 
 const sidecarDir = path.join(distRoot, 'workpaper-engine')
+
+// Windows has no text reader of its own that the engine can use, so the app
+// brings one. macOS reads scans with Apple Vision.
+if (process.platform === 'win32') {
+  const bundledTesseract = path.join(sidecarDir, 'tesseract')
+  await cp(await buildTesseract(), bundledTesseract, { recursive: true })
+  await checkBundledTesseract(bundledTesseract)
+}
+
+// Everything that ships is in place from here on, so the checks below see all of it.
 const bundled = (await walkFiles(sidecarDir)).map((f) => path.relative(sidecarDir, f))
 const forbidden = /(?:^|[\\/])(?:cv2|opencv|libavcodec|libavformat|libavutil|libswscale|libswresample)/i
 const hits = bundled.filter((f) => forbidden.test(f))
@@ -203,14 +213,6 @@ for (const source of liberationAssets) {
   if (!expected.equals(actual)) {
     throw new Error(`Frozen sidecar ${copies[0]} differs from ${source}`)
   }
-}
-
-// Windows has no text reader of its own that the engine can use, so the app
-// brings one. macOS reads scans with Apple Vision.
-if (process.platform === 'win32') {
-  const bundledTesseract = path.join(sidecarDir, 'tesseract')
-  await cp(await buildTesseract(), bundledTesseract, { recursive: true })
-  await checkBundledTesseract(bundledTesseract)
 }
 
 const executable = path.join(
