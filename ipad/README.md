@@ -132,6 +132,38 @@ Choose **Calculator Tape** in an open PDF or use Shift–Command–T.
 The [synthetic tape prototype](CalculatorTape.md) is session-only.
 See the [iPad build roadmap and acceptance gates](ROADMAP.md).
 
+## Reader acceptance checks
+
+Use two fresh, booted iPad simulators. Run these commands from the repository
+root. Both runners use unsigned Debug builds, check source hashes, refuse
+to replace seeded PDFs and print the location of their evidence.
+
+```sh
+STAGE2_SIM="$READER_UUID" bash ipad/Tests/run_reader_regressions.sh
+bash ipad/Tests/run_reader_layout.sh "$KEYBOARD_UUID"
+```
+
+The first runner uses the desktop app dependencies, the engine virtual
+environment and Poppler. It generates two independent flattened synthetic
+exports with the desktop acceptance script. The fixture generator fixes
+the synthetic review time, assigns form names in paint order and uses a
+deterministic document ID. It compares rendered pages after fixing the clock,
+and checks all three links against the raw export. The two results must match
+byte for byte and meet the digest pinned in ReaderPageLinksVerifier. The
+desktop export path and the iPad app do not normalize user files.
+
+Keep the software keyboard available on both simulators. The layout suite
+requires at least 1210 points in landscape. An 11-inch iPad Pro (M4) on
+iPadOS 27.2 supports the full matrix. Four groups
+exercise 96 combinations of constrained reader width, appearance, text size,
+keyboard visibility and input validity. Inspect the captures for clipped values.
+These checks cover the live view inside a simulator window. Physical window
+management, VoiceOver, keyboard traversal and paste need separate evidence
+under [the acceptance plan](ROADMAP.md).
+
+The following individual fixture recipes are useful for diagnosis. They do
+not establish a complete stage pass.
+
 ## Reproduce the synthetic Simulator check
 
 The fixture generator uses the already installed Python test environment

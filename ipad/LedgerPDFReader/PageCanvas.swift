@@ -11,6 +11,7 @@ final class PageViewportStore {
 /// A static PDFKit rendering in a UIKit zoom surface. PDFView is deliberately
 /// absent: only LocalPDF's internal GoTo links can trigger navigation.
 struct PageCanvas: UIViewRepresentable {
+    let besideTape: Bool
     let page: PDFPage
     let pageIndex: Int
     let links: [InternalLink]
@@ -30,6 +31,7 @@ struct PageCanvas: UIViewRepresentable {
     }
 
     func updateUIView(_ view: PDFPageCanvasView, context: Context) {
+        view.besideTape = besideTape
         view.configure(page: page, pageIndex: pageIndex, links: links, findRects: findRects,
                        findLandingRect: findLandingRect, selectedComment: selectedComment,
                        navigationToken: navigationToken, targetAnchor: targetAnchor,
@@ -235,6 +237,7 @@ final class PDFPageCanvasView: UIView, UIScrollViewDelegate {
     private var pendingAnchor: NavigationAnchor = .page
     private var pendingFindRect: OfflineFindRect?
     private var navigationPending = false
+    var besideTape = false
     private var resetZoom = true
     private var lastViewport = CGSize.zero
 
@@ -396,9 +399,12 @@ final class PDFPageCanvasView: UIView, UIScrollViewDelegate {
             let fitWidth = bounds.width / pageSize.width
             scroll.minimumZoomScale = max(0.05, fitPage)
             scroll.maximumZoomScale = max(8, fitWidth * 6)
+            // Width-fit and whole-page fit coincide in a tall window. When
+            // entry shortens it, keep a readable width instead of a thumbnail.
+            let fitAfterResize = besideTape && bounds.height < 350 ? fitWidth : scroll.minimumZoomScale
             scroll.zoomScale = resetZoom ? min(fitWidth, scroll.maximumZoomScale)
                 : min(scroll.maximumZoomScale, max(scroll.minimumZoomScale,
-                                                   fittedToPage ? scroll.minimumZoomScale :
+                                                   fittedToPage ? fitAfterResize :
                                                    heightOnlyResize ? oldZoom : widthZoom * fitWidth))
             resetZoom = false
             lastViewport = bounds.size

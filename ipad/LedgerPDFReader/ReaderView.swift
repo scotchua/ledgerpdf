@@ -20,15 +20,47 @@ struct ReaderView: View {
     #if DEBUG
     private let initialDocument: URL?
     @State private var testWidth: CGFloat?
+    private var matrix: Bool { ProcessInfo.processInfo.arguments.contains("--reader-matrix") }
+    @State private var heldSearch: (() -> Void)?
     private var testingTape: Bool { ProcessInfo.processInfo.arguments.contains("--reader-tape-gates") }
 
     @ViewBuilder private var gateControls: some View {
-        if testingTape, let folder = initialDocument?.deletingLastPathComponent() {
+        if matrix {
+            HStack(spacing: 2) {
+                ForEach([375, 520, 834, 899, 900, 1210], id: \.self) { width in
+                    Button(String(width)) { testWidth = CGFloat(width) }
+                        .frame(width: 44, height: 44).accessibilityIdentifier("matrix.\(width)")
+                }
+                Button("Seed") {
+                    var seed = CalculatorTape()
+                    seed.begin(.stated)
+                    seed.input = "250.00"
+                    seed.submit()
+                    seed.input = "125.50"
+                    seed.submit()
+                    tape = seed
+                    showingTape = true
+                    showReaderTools = false
+                }.accessibilityIdentifier("matrix.seed")
+            }
+            .font(.caption).dynamicTypeSize(.large)
+        } else if testingTape, let folder = initialDocument?.deletingLastPathComponent() {
             HStack {
+                if ProcessInfo.processInfo.arguments.contains("--reader-window-gates") {
+                    ReaderWindowProbe().frame(width: 84, height: 44)
+                    Button("First") { open(folder.appendingPathComponent("Statement.pdf")) }
+                        .accessibilityIdentifier("gate.first")
+                }
                 Button("Swap") { open(folder.appendingPathComponent("Second/Statement.pdf")) }
                     .accessibilityIdentifier("gate.replace")
                 Button("Fail") { open(folder.appendingPathComponent("Missing.pdf")) }
                     .accessibilityIdentifier("gate.failed")
+                if ProcessInfo.processInfo.arguments.contains("--reader-intake-gates") {
+                    ForEach(["Locked", "Oversize", "Action"], id: \.self) { name in
+                        Button(name) { open(folder.appendingPathComponent(name + ".pdf")) }
+                            .accessibilityIdentifier("gate." + name)
+                    }
+                }
                 Button("520") { testWidth = 520 }.accessibilityIdentifier("gate.narrow")
                 Button("899") { testWidth = 899 }.accessibilityIdentifier("gate.899")
                 Button("900") { testWidth = 900 }.accessibilityIdentifier("gate.900")
@@ -41,6 +73,9 @@ struct ReaderView: View {
     private let noteTestDestination: URL?
     @State private var pdf: LocalPDF?
     @State private var tape = CalculatorTape()
+    @Environment(\.dynamicTypeSize) private var textSize
+    @Environment(\.displayScale) private var displayScale
+    @State private var readerWidth: CGFloat = 0
     @State private var showingTape = false
     @State private var showReaderTools = false
     @State private var drawerShare = 0.55
@@ -136,6 +171,12 @@ struct ReaderView: View {
             VStack(spacing: 0) {
                 #if DEBUG
                 gateControls
+                if let heldSearch {
+                    Button("Release earlier search") {
+                        self.heldSearch = nil
+                        heldSearch()
+                    }.accessibilityIdentifier("gate.releaseSearch")
+                }
                 #endif
                 if let pdf {
                     controls(for: pdf)
@@ -231,12 +272,7 @@ struct ReaderView: View {
                     .accessibilityIdentifier("reader.note.arm")
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        closeOutline(restoreFocus: false)
-                        cancelNote()
-                        showingTape = false
-                        showingFind = true
-                    } label: {
+                    Button(action: openFind) {
                         Label("Find", systemImage: "magnifyingglass")
                     }
                     .disabled(pdf == nil || presentationBusy)
@@ -453,6 +489,15 @@ struct ReaderView: View {
                     message = "Only local PDF files can be opened."
                     return
                 }
+                #if DEBUG
+                // XCTest can deliver a real file URL during fixture startup.
+                // The requested file takes precedence over the test seed.
+                didOpenInitial = true
+                if pdf == nil && opening && initialDocument != nil {
+                    openSequence += 1
+                    opening = false
+                }
+                #endif
                 open(url)
             }
             .task {
@@ -497,7 +542,9 @@ struct ReaderView: View {
                 .clipped()
             if showingTape {
                 VStack(spacing: 0) {
-                    if !wide {
+                    // The drawer has no travel when the minimum and maximum
+                    // heights coincide. Give that space back to the rows.
+                    if !wide && height > 420 {
                         Capsule().fill(.secondary).frame(width: 48, height: 5)
                             .frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
                             .gesture(DragGesture(coordinateSpace: .named("tapeViewport")).updating($dragOffset) { value, state, _ in
@@ -513,12 +560,19 @@ struct ReaderView: View {
                                 drawerShare = min(0.78, max(0.35, drawerShare + (direction == .increment ? 0.1 : -0.1)))
                             }
                     }
-                    TapePanel(tape: $tape, onEntry: { showReaderTools = false }) { showingTape = false }
+                    TapePanel(tape: $tape, docked: wide, onEntry: { showReaderTools = false }) { showingTape = false }
                 }
                 .frame(width: wide ? dockWidth : nil,
                        height: wide ? nil : drawerHeight)
                 .background(.regularMaterial)
-                .overlay(alignment: .leading) { if wide { Divider() } }
+                .overlay(alignment: .leading) {
+                    if wide {
+                        Rectangle().fill(Color(uiColor: .separator))
+                            .frame(width: 1 / displayScale)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                }
             }
         }
         .coordinateSpace(name: "tapeViewport")
@@ -526,6 +580,7 @@ struct ReaderView: View {
 
     private func canvas(page: PDFPage, in pdf: LocalPDF) -> some View {
         PageCanvas(
+            besideTape: showingTape,
             page: page,
             pageIndex: currentPageIndex,
             links: pdf.internalLinks(on: currentPageIndex),
@@ -805,16 +860,24 @@ struct ReaderView: View {
 
     private func controls(for pdf: LocalPDF) -> some View {
         VStack(spacing: 8) {
-            HStack(spacing: 12) {
-                Image(systemName: "doc.text")
-                    .foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
-                Text(fileName)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .font(.headline)
-                    .accessibilityIdentifier("reader.filename")
-                Spacer(minLength: 8)
+            let narrow = readerWidth < (textSize >= .xxLarge ? 720 : 550)
+            let position = Text("Page \(currentPageIndex + 1) of \(pdf.pageCount)")
+                    .font(.subheadline.monospacedDigit())
+                    .accessibilityFocused($positionAccessibilityFocused)
+                    .accessibilityIdentifier("reader.position")
+            HStack(spacing: narrow ? 6 : 12) {
+                if !narrow {
+                    Image(systemName: "doc.text").foregroundStyle(.secondary).accessibilityHidden(true)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(fileName)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .font(narrow ? .subheadline.bold() : .headline)
+                        .accessibilityIdentifier("reader.filename")
+                    if narrow { position }
+                }
+                Spacer(minLength: 2)
                 Button {
                     pageEntryFocused = false
                     closeOutline(restoreFocus: false)
@@ -823,8 +886,9 @@ struct ReaderView: View {
                     showReaderTools = false
                     showingTape.toggle()
                 } label: {
-                    Label("Calculator Tape", systemImage: "plus.forwardslash.minus")
-                        .frame(minHeight: 34)
+                    Label(narrow ? "Tape" : "Calculator Tape", systemImage: "plus.forwardslash.minus")
+                        .lineLimit(1).frame(minWidth: 44, minHeight: 34)
+                        .accessibilityLabel("Calculator Tape")
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(showingTape ? .teal : .indigo)
@@ -838,11 +902,9 @@ struct ReaderView: View {
                             .frame(width: 44, height: 44)
                     }.accessibilityLabel(showReaderTools ? "Hide reader tools" : "Show reader tools")
                 }
-                Text("Page \(currentPageIndex + 1) of \(pdf.pageCount)")
-                    .font(.subheadline.monospacedDigit())
-                    .accessibilityFocused($positionAccessibilityFocused)
-                    .accessibilityIdentifier("reader.position")
+                if !narrow { position }
             }
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { readerWidth = $0 }
             let collapsed = showingTape && !showReaderTools
             VStack(spacing: 8) {
                 ScrollView(.horizontal) {
@@ -850,75 +912,79 @@ struct ReaderView: View {
                 }
                 .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
                 if let info = pdf.page(at: currentPageIndex) {
-                    HStack(spacing: 12) {
-                        Text("Original label: \(ReaderPageLabel.display(info.label))")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .lineLimit(2)
-                            .accessibilityIdentifier("reader.pageLabel")
-                        Button {
-                            pageEntryFocused = false
-                            rulerEnabled.toggle()
-                        } label: {
-                            Label("Reading ruler", systemImage: "ruler")
-                                .labelStyle(.iconOnly)
-                                .frame(minWidth: 44, minHeight: 44)
-                                .overlay(alignment: .topTrailing) {
-                                    if rulerEnabled {
-                                        Image(systemName: "checkmark.circle.fill").font(.caption).accessibilityHidden(true)
+                    ScrollView(.horizontal) {
+                        HStack(spacing: 12) {
+                            Text("Original label: \(ReaderPageLabel.display(info.label))")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .lineLimit(2)
+                                .accessibilityIdentifier("reader.pageLabel")
+                            Button {
+                                pageEntryFocused = false
+                                rulerEnabled.toggle()
+                            } label: {
+                                Label("Reading ruler", systemImage: "ruler")
+                                    .labelStyle(.iconOnly)
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .overlay(alignment: .topTrailing) {
+                                        if rulerEnabled {
+                                            Image(systemName: "checkmark.circle.fill").font(.caption).accessibilityHidden(true)
+                                        }
                                     }
-                                }
-                                .contentShape(Rectangle())
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(rulerEnabled ? .accentColor : .secondary)
+                            .accessibilityLabel("Reading ruler")
+                            .accessibilityValue(rulerEnabled ? (rulerSuspended ? "On, paused" : "On") : "Off")
+                            .accessibilityAddTraits(rulerEnabled ? .isSelected : [])
+                            .disabled(rulerSuspended)
+                            .keyboardShortcut("r", modifiers: [.command, .shift])
+                            .accessibilityIdentifier("reader.ruler.toggle")
+                            Button {
+                                guard !presentationBusy else { return }
+                                pageEntryFocused = false
+                                showingFind = false
+                                closeOutline(restoreFocus: false)
+                                cancelNote()
+                                pageLinksFocusDocument = nil
+                                pageLinksFocusTarget = nil
+                                pageLinksRefusal = nil
+                                pageLinksRequest = PageLinksRequest(document: pdf, pageIndex: currentPageIndex)
+                            } label: {
+                                Text("Links on this page")
+                                    .frame(minHeight: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.large)
+                            .keyboardShortcut("k", modifiers: [.command, .shift])
+                            .accessibilityFocused($pageLinksButtonFocused)
+                            .accessibilityIdentifier("reader.links.open")
+                            Button {
+                                guard !presentationBusy else { return }
+                                pageEntryFocused = false
+                                showingFind = false
+                                closeOutline(restoreFocus: false)
+                                cancelNote()
+                                footingFocusDocument = nil
+                                footingFocusTarget = nil
+                                showingFooting = true
+                            } label: {
+                                Text("Footing exceptions")
+                                    .frame(minHeight: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.large)
+                            .keyboardShortcut("e", modifiers: [.command, .shift])
+                            .accessibilityFocused($footingButtonFocused)
+                            .accessibilityIdentifier("reader.footing.open")
                         }
-                        .buttonStyle(.bordered)
-                        .tint(rulerEnabled ? .accentColor : .secondary)
-                        .accessibilityLabel("Reading ruler")
-                        .accessibilityValue(rulerEnabled ? (rulerSuspended ? "On, paused" : "On") : "Off")
-                        .accessibilityAddTraits(rulerEnabled ? .isSelected : [])
-                        .disabled(rulerSuspended)
-                        .keyboardShortcut("r", modifiers: [.command, .shift])
-                        .accessibilityIdentifier("reader.ruler.toggle")
-                        Button {
-                            guard !presentationBusy else { return }
-                            pageEntryFocused = false
-                            showingFind = false
-                            closeOutline(restoreFocus: false)
-                            cancelNote()
-                            pageLinksFocusDocument = nil
-                            pageLinksFocusTarget = nil
-                            pageLinksRefusal = nil
-                            pageLinksRequest = PageLinksRequest(document: pdf, pageIndex: currentPageIndex)
-                        } label: {
-                            Text("Links on this page")
-                                .frame(minHeight: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.large)
-                        .keyboardShortcut("k", modifiers: [.command, .shift])
-                        .accessibilityFocused($pageLinksButtonFocused)
-                        .accessibilityIdentifier("reader.links.open")
-                        Button {
-                            guard !presentationBusy else { return }
-                            pageEntryFocused = false
-                            showingFind = false
-                            closeOutline(restoreFocus: false)
-                            cancelNote()
-                            footingFocusDocument = nil
-                            footingFocusTarget = nil
-                            showingFooting = true
-                        } label: {
-                            Text("Footing exceptions")
-                                .frame(minHeight: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.large)
-                        .keyboardShortcut("e", modifiers: [.command, .shift])
-                        .accessibilityFocused($footingButtonFocused)
-                        .accessibilityIdentifier("reader.footing.open")
+                        .frame(minWidth: readerWidth)
                     }
+                    .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
                 }
             }
             .frame(height: collapsed ? 0 : nil)
@@ -1074,6 +1140,12 @@ struct ReaderView: View {
                     } else {
                         install(opened, name: url.lastPathComponent)
                     }
+                case .failure(LocalPDFError.missingFile):
+                    message = "This PDF could not be found. Choose it again in Files."
+                case .failure(LocalPDFError.encryptedPDF):
+                    message = "This PDF is encrypted. Choose an unlocked, unencrypted copy."
+                case .failure(LocalPDFError.unsafePDFAction):
+                    message = "This PDF contains an unsupported document action and cannot be opened."
                 case .failure(LocalPDFError.fileTooLarge):
                     message = "This PDF exceeds the iPad reader’s 128 MiB file limit."
                 case .failure:
@@ -1150,6 +1222,15 @@ struct ReaderView: View {
         findError = "Search canceled."
     }
 
+    private func openFind() {
+        guard pdf != nil, !presentationBusy else { return }
+        pageEntryFocused = false
+        closeOutline(restoreFocus: false)
+        cancelNote()
+        showingTape = false
+        showingFind = true
+    }
+
     private func closeFind() {
         if findSearching { cancelFind() }
         showingFind = false
@@ -1193,22 +1274,32 @@ struct ReaderView: View {
                          pdf: LocalPDF, request: Int) {
         findCancellation = worker.search(query) { result in
             DispatchQueue.main.async {
-                guard request == findRequest, self.pdf === pdf,
-                      query == findQuery.trimmingCharacters(in: .whitespacesAndNewlines),
-                      findWorker === worker else { return }
-                findCancellation = nil
-                findSearching = false
-                switch result {
-                case .success(let report):
-                    guard report.sourceSHA256 == worker.sourceSHA256,
-                          report.query == query else {
-                        findError = "The search result no longer matches this PDF. Search again."
-                        return
+                let applyResult = {
+                    guard request == findRequest, self.pdf === pdf,
+                          query == findQuery.trimmingCharacters(in: .whitespacesAndNewlines),
+                          findWorker === worker else { return }
+                    findCancellation = nil
+                    findSearching = false
+                    switch result {
+                    case .success(let report):
+                        guard report.sourceSHA256 == worker.sourceSHA256,
+                              report.query == query else {
+                            findError = "The search result no longer matches this PDF. Search again."
+                            return
+                        }
+                        findReport = report
+                    case .failure:
+                        findError = "Native text search could not read this PDF. Try another phrase."
                     }
-                    findReport = report
-                case .failure:
-                    findError = "Native text search could not read this PDF. Try another phrase."
                 }
+                #if DEBUG
+                // Exercise a late completion after a newer search has landed.
+                if query == "alpha", ProcessInfo.processInfo.arguments.contains("--reader-hold-search") {
+                    heldSearch = applyResult
+                    return
+                }
+                #endif
+                applyResult()
             }
         }
     }

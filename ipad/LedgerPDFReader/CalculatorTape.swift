@@ -26,7 +26,8 @@ struct CalculatorTape {
     var difference: Int64? { ledger.difference }
     var canUndo: Bool { !history.isEmpty }
     private(set) var target = Target.newLine
-    var input = "" { didSet { problem = nil } }
+    // UIKit can write the same string back when ending editing.
+    var input = "" { didSet { if oldValue != input { problem = nil } } }
     private(set) var problem: String?
     var hasWork: Bool { !lines.isEmpty || stated != nil || !input.isEmpty || canUndo }
     var editing: Bool { target != .newLine || !input.isEmpty }
@@ -58,10 +59,12 @@ struct CalculatorTape {
             input = Self.amount(row.cents)
         case .stated: input = stated.map { Self.amount($0) } ?? ""
         }
+        problem = nil
         target = destination
     }
 
     mutating func cancel() {
+        problem = nil
         target = .newLine
         input = ""
     }
@@ -72,7 +75,7 @@ struct CalculatorTape {
             next.stated = nil
         } else {
             guard let value = Self.parse(input) else {
-                problem = "Enter an amount like -12.30 within range. No commas or extra decimals."
+                problem = "Invalid amount. Use a format like -12.30."
                 return
             }
             switch target {

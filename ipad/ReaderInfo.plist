@@ -20,7 +20,7 @@
   </dict></array>
   <key>UILaunchScreen</key><dict/>
   <key>UIApplicationSceneManifest</key><dict>
-    <key>UIApplicationSupportsMultipleScenes</key><false/>
+    <key>UIApplicationSupportsMultipleScenes</key><true/>
     <key>UISceneConfigurations</key><dict/>
   </dict>
   <key>UISupportedInterfaceOrientations~ipad</key><array>

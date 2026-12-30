@@ -91,13 +91,34 @@ struct LocalPDFVerifier {
         #if canImport(AppKit)
         let image = reader.document.page(at: 1)!.thumbnail(
             of: CGSize(width: 612, height: 792), for: .cropBox)
-        let bitmap = NSBitmapImageRep(data: image.tiffRepresentation!)!
-        let ink = bitmap.colorAt(x: 320, y: 182)!.usingColorSpace(.deviceRGB)!
-        let blank = bitmap.colorAt(x: 200, y: 182)!.usingColorSpace(.deviceRGB)!
+        // A display profile can shift even a pure PDF red above the raw
+        // green-channel cutoff. Compare the real thumbnail with a separate
+        // DeviceRGB control, then apply the original limits in fixed sRGB.
+        let thumbnail = NSBitmapImageRep(data: image.tiffRepresentation!)!
+        let control = PDFDocument(url: URL(fileURLWithPath: fixture.path + ".red.pdf"))!
+        let swatch = control.page(at: 0)!.thumbnail(of: CGSize(width: 612, height: 792), for: .cropBox)
+        let reference = NSBitmapImageRep(data: swatch.tiffRepresentation!)!
+        for x in [200, 320, 375] {
+            let actual = thumbnail.colorAt(x: x, y: 182)!.usingColorSpace(.sRGB)!
+            let expected = reference.colorAt(x: x, y: 182)!.usingColorSpace(.sRGB)!
+            precondition(abs(actual.redComponent - expected.redComponent) < 0.02 &&
+                         abs(actual.greenComponent - expected.greenComponent) < 0.02 &&
+                         abs(actual.blueComponent - expected.blueComponent) < 0.02,
+                         "Saved thumbnail differs from its independent color control at \(x)")
+        }
+        let context = CGContext(data: nil, width: 612, height: 792, bitsPerComponent: 8,
+                                bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        context.setFillColor(gray: 1, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: 612, height: 792))
+        reader.document.page(at: 1)!.draw(with: .cropBox, to: context)
+        let bitmap = NSBitmapImageRep(cgImage: context.makeImage()!)
+        let ink = bitmap.colorAt(x: 320, y: 182)!.usingColorSpace(.sRGB)!
+        let blank = bitmap.colorAt(x: 200, y: 182)!.usingColorSpace(.sRGB)!
         precondition(ink.redComponent > 0.8 && ink.greenComponent < 0.3 &&
                      blank.greenComponent > 0.9,
                      "PDFKit thumbnail omitted the saved red stamp appearance")
-        let savedInk = bitmap.colorAt(x: 375, y: 182)!.usingColorSpace(.deviceRGB)!
+        let savedInk = bitmap.colorAt(x: 375, y: 182)!.usingColorSpace(.sRGB)!
         precondition(savedInk.redComponent > 0.8 && savedInk.greenComponent < 0.3,
                      "PDFKit thumbnail omitted the saved native Ink appearance")
         #endif

@@ -175,6 +175,7 @@ final class CommentUITests: XCTestCase {
         let close = app.buttons["reader.comments.close"]
         XCTAssertGreaterThanOrEqual(close.frame.height, 44)
         close.tap()
+        XCTAssertTrue(panel.waitForNonExistence(timeout: 5))
         XCTAssertFalse(panel.exists)
         XCTAssertEqual(app.staticTexts["reader.position"].label, "Page 1 of 2")
     }
