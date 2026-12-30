@@ -4,6 +4,7 @@ import { binderFindHitKey, type BinderFindHit, type BinderFindState } from '../u
 import { canAppendFoundFigure, isPrintedAmount } from '../printed-figures'
 import type { FindTapeComparisonPreview } from '../find-tape-comparison'
 import { decimalFromCents } from '../calculator-memory'
+import { OCR_PROGRAM_MISSING } from '../../../shared/document-edit'
 
 export function BinderFindPanel({ session, query, ocr, state, searchable, unsearchable, imageNeedsOcr,
   activeKey, checking, invalidated, focusSeq, selectedFigure, tapeId, tapeNotice, onTape, onAddFigure,
@@ -103,7 +104,8 @@ export function BinderFindPanel({ session, query, ocr, state, searchable, unsear
       {state.skipped > 0 && <p>{state.skipped} page{state.skipped === 1 ? '' : 's'} skipped during extraction.</p>}
       {state.truncated > 0 && <p>Text was truncated on {state.truncated} page{state.truncated === 1 ? '' : 's'}; results may be incomplete.</p>}
       {state.unlocatable > 0 && <p>{state.unlocatable} text match{state.unlocatable === 1 ? '' : 'es'} could not be placed on a visible part of the page.</p>}
-      {state.ocrErrors.length > 0 && <p>OCR failed on {state.ocrErrors.length} page{state.ocrErrors.length === 1 ? '' : 's'}; partial results shown.</p>}
+      {state.ocrErrors.length > 0 && <p>OCR failed on {state.ocrErrors.length} page{state.ocrErrors.length === 1 ? '' : 's'}; partial results shown.
+        {state.ocrErrors.some((entry) => /no OCR backend/i.test(entry.error)) && ` ${OCR_PROGRAM_MISSING}`}</p>}
       {state.capped && <p>Showing up to {hits.length} matches. Refine the query to check for more.</p>}
     </div>
     <div className="binder-find-results" aria-label="Find results">

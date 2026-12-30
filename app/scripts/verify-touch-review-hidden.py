@@ -193,7 +193,7 @@ def touch_mode(page, width, height, cdp):
 
 
 PDF_TOOL_ITEMS = [
-    ('.native-editor-trigger', 'Edit PDF (Advanced)…'),
+    ('.pdf-ocr-batch-trigger', 'Recognize text in scans (OCR)'), ('.edit-copy-trigger', 'Edit a separate copy…'),
     ('.compare-trigger', 'Compare pages…'), ('.pdf-accessibility-trigger', 'Inspect PDF…'),
     ('.doc-intel-trigger', 'Document Intelligence…'),
     ('.document-properties-trigger', 'PDF title/language…'), ('.form-copy-trigger', 'Fill a form…'),
@@ -201,12 +201,11 @@ PDF_TOOL_ITEMS = [
     ('.pdf-sanitize-trigger', 'Save a safe copy…'),
     ('.pdf-compress-trigger', 'Save a smaller copy…'),
     ('.pdf-pages-trigger', 'Export pages as images…'),
-    ('.pdf-ocr-batch-trigger', 'Make every scanned page searchable…'),
     ('.paste-page-trigger', 'Paste as a new page'),
     ('.print-binder-trigger', 'Print…'),
     ('.stamp-copy-trigger', 'Header, footer and watermark…'),
     ('.table-export-trigger', 'Table to Excel…'),
-    ('.crop-pages-trigger', 'Crop page…'), ('.extract-pages-trigger', 'Extract pages…'), ('.searchable-copy-trigger', 'OCR copy…'),
+    ('.crop-pages-trigger', 'Crop page…'), ('.extract-pages-trigger', 'Extract pages…'), ('.searchable-copy-trigger', 'OCR one page in a copy…'),
     ('.redaction-copy-trigger', 'Redact a copy…'), ('.locate-original-trigger', 'Locate original…'),
     ('.pdfa-export-trigger', 'Export PDF/A-2b…'),
     ('.text-redaction-trigger', 'Vector text redaction…'),
@@ -217,17 +216,17 @@ PDF_TOOL_ITEMS = [
 
 
 def check_review_row(page, width):
-    """Find, Edit a copy, PDF tools and Review binder (with its count) stay visible and whole."""
+    """Find, Edit PDF, PDF tools and Review binder (with its count) stay visible and whole."""
     row = page.locator('.binder-review-bar')
     assert row.is_visible(), width
     names = page.evaluate('''() => [...document.querySelectorAll('.binder-review-bar > *')].map(
       node => node.matches('.pdf-tools') ? 'PDF tools' : node.matches('.review-binder-group') ? 'Review binder'
         : node.textContent.trim())''')
-    assert names == ['Find', 'Edit a copy…', 'PDF tools', 'Review binder'], (width, names)
+    assert names == ['Find', 'Edit PDF', 'PDF tools', 'Review binder'], (width, names)
     fits = page.evaluate('''() => {
       const bounds = el => el.getBoundingClientRect();
       const bar = document.querySelector('.binder-review-bar');
-      const controls = ['.binder-find-trigger', '.edit-copy-trigger', '.pdf-tools-trigger', '.review-binder-button']
+      const controls = ['.binder-find-trigger', '.native-editor-trigger', '.pdf-tools-trigger', '.review-binder-button']
         .map(selector => document.querySelector(selector));
       const group = bounds(document.querySelector('.review-binder-group'));
       const button = bounds(document.querySelector('.review-binder-button'));
@@ -331,10 +330,10 @@ def check_pdf_tools_menu(page, cdp):
         assert trigger.get_attribute('aria-expanded') == 'true' and trigger.get_attribute('aria-haspopup') == 'menu'
         box_on_screen(page, '.pdf-tools-menu', (width, height))
         items = menu.get_by_role('menuitem')
-        first_item = menu.locator('.native-editor-trigger')
+        first_item = menu.locator(PDF_TOOL_ITEMS[0][0])
         last_item = menu.locator(PDF_TOOL_ITEMS[-1][0])
         assert items.count() == len(PDF_TOOL_ITEMS), items.all_text_contents()
-        assert first_item.evaluate('node => document.activeElement === node'), 'opening did not focus Edit PDF (Advanced)'
+        assert first_item.evaluate('node => document.activeElement === node'), 'opening did not focus the first item'
         for index, (selector, label) in enumerate(PDF_TOOL_ITEMS):
             assert items.nth(index).evaluate('(node, selector) => node.matches(selector)', selector), (index, selector)
             item = menu.locator(selector)
@@ -492,7 +491,7 @@ def check(page, binder, original_hash):
     page.wait_for_timeout(100)
     assert page.locator('.binder-review-bar').is_hidden(), 'coarse pointer should use the touch navigation, not the desktop row'
     assert page.locator('.touch-review-nav').is_visible()
-    for selector in ('.touch-find-trigger', '.touch-edit-copy-trigger', '.touch-review-nav button[aria-haspopup="dialog"]'):
+    for selector in ('.touch-find-trigger', '.touch-native-editor-trigger', '.touch-edit-copy-trigger', '.touch-review-nav button[aria-haspopup="dialog"]'):
         assert page.locator(selector).is_visible(), selector
     cdp.send('Emulation.setTouchEmulationEnabled', {'enabled': False})
     cdp.send('Emulation.setEmulatedMedia', {'features': []})

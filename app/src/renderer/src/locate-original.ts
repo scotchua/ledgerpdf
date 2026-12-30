@@ -1,3 +1,4 @@
+import { isPrivateDocumentFile } from '../../shared/document-edit'
 import { BINDER_SOURCE_ID, type ProbeWire, type Session, type SourceDoc, type SourceKind } from './session'
 
 /**
@@ -50,6 +51,11 @@ function recordedIdentity(source: SourceDoc): { sha256: string; size: number } |
   return { sha256: fingerprint.sha256, size: fingerprint.size }
 }
 
+/** A file the app made: the reopened binder's snapshot, or an edited version of the document. */
+function ownFile(source: SourceDoc): boolean {
+  return source.id === BINDER_SOURCE_ID || isPrivateDocumentFile(source.path)
+}
+
 /** The kind a probe describes, or null for one this app does not know. */
 function probedKind(probe: ProbeWire): SourceKind | null {
   if (probe.kind === undefined || probe.kind === 'pdf') return 'pdf'
@@ -68,7 +74,7 @@ export function locatableSources(session: Session): LocatableSource[] {
   for (const page of session.pages) pageCounts.set(page.source, (pageCounts.get(page.source) ?? 0) + 1)
   return session.sources.flatMap((source) => {
     const pageCount = pageCounts.get(source.id)
-    if (!pageCount || source.id === BINDER_SOURCE_ID) return []
+    if (!pageCount || ownFile(source)) return []
     return [{
       id: source.id,
       name: source.name,
@@ -84,7 +90,7 @@ export function locatableSources(session: Session): LocatableSource[] {
 export function locateRefusalFor(session: Session, sourceId: string): LocateRefusal | null {
   const source = session.sources.find((candidate) => candidate.id === sourceId)
   if (!source || !session.pages.some((page) => page.source === sourceId)) return 'unknown-source'
-  if (source.id === BINDER_SOURCE_ID) return 'working-copy'
+  if (ownFile(source)) return 'working-copy'
   if (recordedIdentity(source) === null) return 'missing-identity'
   return null
 }
@@ -223,7 +229,7 @@ export function locateRefusalMessage(reason: LocateRefusal, sourceName: string):
     case 'unknown-source':
       return 'That source is no longer part of this binder. The binder was not changed.'
     case 'working-copy':
-      return 'This binder is saved as one self-contained file, so it has no separate original to locate. The binder was not changed.'
+      return 'These pages are stored in the open document itself, so there is no separate original to locate. The binder was not changed.'
     case 'missing-identity':
       return `${sourceName} was added without a saved identity check, so no replacement can be verified as the same document. The binder was not changed.`
     case 'unreadable-candidate':

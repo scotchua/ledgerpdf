@@ -200,7 +200,7 @@ export function desktopShortcutGroups(isMac: boolean): ShortcutGroup[] {
         { keys: 'T / X / F / C', action: 'Tick / Cross / Foot (F) / Calculator tape' },
         { keys: 'R / O / L / A / H / N', action: 'Rectangle / Ellipse / Line / Arrow / Highlight / Textbox' },
         { keys: '+ / -', action: 'Increase / decrease mark size' },
-        { keys: `${mod}${shift}E / ${mod}${shift}U`, action: 'Edit a copy / Fill a form copy' },
+        { keys: `${mod}${shift}E / ${mod}${shift}U`, action: 'Edit a separate copy / Fill a form copy' },
         { keys: `${mod}${shift}A`, action: 'Go to an agent change waiting for approval' },
         { keys: `? / ${mod}/`, action: 'Open this keyboard shortcuts guide' }
       ]

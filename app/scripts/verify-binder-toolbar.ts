@@ -2,7 +2,7 @@
  * Desktop binder review row, headless. Synthetic source inspection only.
  *
  * Guards the structure that the hidden Electron checks measure: the row holds
- * Find, Edit a copy, PDF tools and Review binder; every other command (nine,
+ * Find, Edit PDF, PDF tools and Review binder; every other command (nine,
  * including Create a fillable PDF) is an item inside PDF tools; the count lives inside the Review binder button and is
  * described for zero, one and many; the long status line is gone; and no
  * narrow-window rule hides the row's controls on a fine pointer.
@@ -28,9 +28,9 @@ const barEnd = app.indexOf('</div>', app.indexOf('review-binder-group', barStart
 const bar = barStart >= 0 ? app.slice(barStart, barEnd) : ''
 
 // ---- the row's direct controls
-check('the row still renders Find and Edit a copy as direct buttons',
+check('the row renders Find and Edit PDF as direct buttons',
   /<button className="binder-find-trigger"[^>]*onClick=\{openFind\}/.test(bar) &&
-  /className="edit-copy-trigger" onClick=\{openEditCopy\}/.test(bar))
+  /className="native-editor-trigger" onClick=\{openNativeEditor\}/.test(bar))
 check('the row renders PDF tools and the Review binder group',
   bar.includes('<PdfToolsMenu') && bar.includes('className="review-binder-group"'))
 const direct = bar.replace(/<PdfToolsMenu[\s\S]*?\n          \/>/, '')
@@ -39,7 +39,7 @@ check('no other PDF command is a direct button in the row',
 
 // ---- every moved command keeps its class and action inside PDF tools
 const moved: Array<[string, string]> = [
-  ['native-editor-trigger', 'openNativeEditor'],
+  ['pdf-ocr-batch-trigger', '() => void recognizeDocument()'], ['edit-copy-trigger', 'openEditCopy'],
   ['compare-trigger', 'openCompare'], ['pdf-accessibility-trigger', 'openAccessibility'],
   ['doc-intel-trigger', 'openDocIntel'],
   ['document-properties-trigger', 'openDocumentProperties'], ['form-copy-trigger', 'openFormCopy'],
@@ -62,7 +62,8 @@ check('the keyboard shortcuts still call the same handlers',
   /shortcut && e\.key\.toLowerCase\(\) === 'f'[\s\S]{0,600}openFind\(\)/.test(app))
 
 const expectedItems = [
-  ['native-editor-trigger', 'Edit PDF (Advanced)…'],
+  ['pdf-ocr-batch-trigger', 'Recognize text in scans (OCR)'],
+  ['edit-copy-trigger', 'Edit a separate copy…'],
   ['compare-trigger', 'Compare pages…'],
   ['pdf-accessibility-trigger', 'Inspect PDF…'],
   ['doc-intel-trigger', 'Document Intelligence…'],
@@ -72,14 +73,13 @@ const expectedItems = [
   ['pdf-sanitize-trigger', 'Save a safe copy…'],
   ['pdf-compress-trigger', 'Save a smaller copy…'],
   ['pdf-pages-trigger', 'Export pages as images…'],
-  ['pdf-ocr-batch-trigger', 'Make every scanned page searchable…'],
   ['paste-page-trigger', 'Paste as a new page'],
   ['print-binder-trigger', 'Print…'],
   ['stamp-copy-trigger', 'Header, footer and watermark…'],
   ['table-export-trigger', 'Table to Excel…'],
   ['crop-pages-trigger', 'Crop page…'],
   ['extract-pages-trigger', 'Extract pages…'],
-  ['searchable-copy-trigger', 'OCR copy…'],
+  ['searchable-copy-trigger', 'OCR one page in a copy…'],
   ['redaction-copy-trigger', 'Redact a copy…'],
   ['locate-original-trigger', 'Locate original…'],
   ['pdfa-export-trigger', 'Export PDF/A-2b…'],
@@ -111,12 +111,11 @@ for (const ws of ['PrintPreflightWorkspace', 'PdfAExportWorkspace', 'TextRedacti
   check(`${ws} is mounted once`, (app.match(new RegExp(`<${ws}\\b`, 'g')) ?? []).length === 1)
 }
 const author = labels.indexOf('Create a fillable PDF…')
-check('safe copy, smaller copy, page images, batch OCR and paste follow Create a fillable PDF in that order',
+check('safe copy, smaller copy, page images and paste follow Create a fillable PDF in that order',
   labels[author + 1] === 'Save a safe copy…' && labels[author + 2] === 'Save a smaller copy…' &&
   labels[author + 3] === 'Export pages as images…' &&
-  labels[author + 4] === 'Make every scanned page searchable…' &&
-  labels[author + 5] === 'Paste as a new page' && labels[author + 6] === 'Print…' &&
-  labels[author + 7] === 'Header, footer and watermark…' && labels[author + 8] === 'Table to Excel…')
+  labels[author + 4] === 'Paste as a new page' && labels[author + 5] === 'Print…' &&
+  labels[author + 6] === 'Header, footer and watermark…' && labels[author + 7] === 'Table to Excel…')
 check('Create a fillable PDF has no shortcut of its own and the touch and empty-window entries stay distinct',
   !/form-author-trigger[\s\S]{0,300}?shortcut/.test(tools.slice(tools.indexOf("className: 'form-author-trigger'"), tools.indexOf("className: 'extract-pages-trigger'"))) &&
   app.includes('className="touch-form-author-menu"') && app.includes('className="link form-author-empty-trigger"'))
@@ -158,6 +157,8 @@ const coarse = css.match(/@media \(pointer: coarse\) \{\s*\.app:has\(\.touch-rev
 check('only a coarse pointer hides the row, because the touch navigation and Tools sheet replace it', !!coarse)
 check('touch entry paths are still rendered',
   app.includes('className="touch-find-trigger"') && app.includes('className="touch-edit-copy-trigger"') &&
+  app.includes('className="touch-native-editor-trigger"') &&
+  app.includes('className="touch-recognize-menu"') &&
   app.includes('className="touch-locate-original-menu"') && app.includes('className="touch-compare-menu"'))
 
 // ---- menu behaviour

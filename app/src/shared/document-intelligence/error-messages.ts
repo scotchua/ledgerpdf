@@ -3,7 +3,11 @@
  * The screen must never show raw codes such as PATH_OUTSIDE_APPROVED_ROOTS.
  */
 
+import { OCR_PROGRAM_MISSING } from '../document-edit'
 import { plainError } from '../plain-errors'
+
+const OCR_CHOICE_MISSING =
+  'The program chosen for reading scanned pages is not available on this computer. If it is Tesseract, install it, or choose Auto in Preferences.'
 
 const DOC_INTEL_ERROR_MESSAGES: Readonly<Record<string, string>> = {
   NO_APPROVED_ROOTS:
@@ -64,10 +68,11 @@ const DOC_INTEL_ERROR_MESSAGES: Readonly<Record<string, string>> = {
     'Enter one changed word of up to 256 visible characters without spaces.',
   STALE_OCR_WORD:
     'This word no longer matches its page. Run OCR again before correcting it.',
+  NO_OCR_BACKEND: OCR_PROGRAM_MISSING,
   OCR_BACKEND_UNAVAILABLE:
-    'The selected local OCR engine is not available on this computer. Choose another backend in Preferences.',
+    OCR_CHOICE_MISSING,
   BACKEND_UNAVAILABLE:
-    'The selected local OCR engine is not available on this computer. Choose another backend in Preferences.',
+    OCR_CHOICE_MISSING,
   OUTPUT_EXISTS:
     'That destination file already exists. Choose a new filename or enable Overwrite before previewing.',
   FILE_EXISTS:

@@ -445,7 +445,7 @@ def test_batch_bad_page_indices_refuse(tmp_path, monkeypatch, bad_indices):
                                       'page_indices': bad_indices})
 
 
-def test_batch_all_already_searchable_refuses_no_text(tmp_path, monkeypatch):
+def test_batch_all_already_searchable_says_so(tmp_path, monkeypatch):
     source, output = tmp_path/'scan.pdf', tmp_path/'out.pdf'
     _fixture(source, two_pages=True)
     with pikepdf.open(source, allow_overwriting_input=True) as pdf:
@@ -457,7 +457,21 @@ def test_batch_all_already_searchable_refuses_no_text(tmp_path, monkeypatch):
         pdf.save(source)
     monkeypatch.setattr(target, '_backends', lambda *_: [('tesseract', lambda png: ([], None))])
     monkeypatch.setattr(target, '_recognize', lambda *_: [{'text': 'SCAN', 'confidence': 90.0, 'rect': [0.2, 0.2, 0.3, 0.23]}])
-    with pytest.raises(target.SearchableRefusal, match='SEARCHABLE_NO_TEXT'):
+    with pytest.raises(target.SearchableRefusal, match='SEARCHABLE_ALREADY_SEARCHABLE'):
+        target.searchable_copy_batch({'path': str(source), 'output_path': str(output)})
+    assert not output.exists()
+
+
+@pytest.mark.parametrize('code', ['NO_BACKEND', 'NO_TEXT'])
+def test_batch_reports_why_nothing_was_read(tmp_path, monkeypatch, code):
+    source, output = tmp_path/'scan.pdf', tmp_path/'out.pdf'
+    _fixture(source, two_pages=True)
+
+    def refuse(*_):
+        target._refuse(code, 'synthetic')
+    monkeypatch.setattr(target, '_backends', lambda *_: [('tesseract', lambda png: ([], None))])
+    monkeypatch.setattr(target, '_recognize', refuse)
+    with pytest.raises(target.SearchableRefusal, match=f'SEARCHABLE_{code}:'):
         target.searchable_copy_batch({'path': str(source), 'output_path': str(output)})
     assert not output.exists()
 
@@ -471,3 +485,85 @@ def test_batch_existing_output_refuses(tmp_path, monkeypatch):
     with pytest.raises(target.SearchableRefusal, match='SEARCHABLE_OUTPUT_EXISTS'):
         target.searchable_copy_batch({'path': str(source), 'output_path': str(output)})
     assert output.read_bytes() == b'keep'
+
+
+# ---------------------------------------------------- the open document, read in place
+
+def _words(*_):
+    return [{'text': 'SCAN', 'confidence': 90.0, 'rect': [0.2, 0.2, 0.3, 0.23]}]
+
+
+def _in_place(monkeypatch, source, output, recognize=_words, **extra):
+    monkeypatch.setattr(target, '_backends', lambda *_: [('tesseract', lambda png: ([], None))])
+    monkeypatch.setattr(target, '_recognize', recognize)
+    return target.searchable_copy_batch({'path': str(source), 'output_path': str(output), 'in_place': True, **extra})
+
+
+def _open_document(path):
+    """What a separate copy refuses but a person may well have open: a form, tags and private data."""
+    _multi_fixture(path, 3)
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        field = pdf.make_indirect(pikepdf.Dictionary(
+            Type=pikepdf.Name.Annot, Subtype=pikepdf.Name.Widget, FT=pikepdf.Name.Tx, T='Preparer', V='Synthetic',
+            Rect=pikepdf.Array([72, 72, 200, 92]), F=4))
+        pdf.pages[0].obj.Annots = pikepdf.Array([field])
+        pdf.Root.AcroForm = pikepdf.Dictionary(Fields=pikepdf.Array([field]))
+        pdf.Root.MarkInfo = pikepdf.Dictionary(Marked=True)
+        pdf.Root.StructTreeRoot = pdf.make_indirect(pikepdf.Dictionary(Type=pikepdf.Name.StructTreeRoot))
+        pdf.Root[pikepdf.Name('/WPT_EditCopy')] = pikepdf.Dictionary(Actor='user')
+        pdf.attachments['note.txt'] = b'synthetic'
+        pdf.save(path)
+
+
+def test_in_place_reads_a_document_a_separate_copy_refuses(tmp_path, monkeypatch):
+    source, output = tmp_path/'open.pdf', tmp_path/'.open.wpt-working.pdf'
+    _open_document(source)
+    before = source.read_bytes()
+    monkeypatch.setattr(target, '_backends', lambda *_: [('tesseract', lambda png: ([], None))])
+    monkeypatch.setattr(target, '_recognize', _words)
+    with pytest.raises(target.SearchableRefusal, match='SEARCHABLE_UNSUPPORTED_PDF'):
+        target.searchable_copy_batch({'path': str(source), 'output_path': str(output)})
+    result = _in_place(monkeypatch, source, output)
+    assert source.read_bytes() == before
+    assert [page['page_index'] for page in result['pages']] == [0, 1, 2]
+    with pikepdf.open(output) as pdf:
+        assert str(pdf.Root.AcroForm.Fields[0].V) == 'Synthetic'
+        assert '/StructTreeRoot' in pdf.Root and '/WPT_EditCopy' in pdf.Root
+        assert pdf.attachments['note.txt'].get_file().read_bytes() == b'synthetic'
+        added = pdf.pages[0].obj.Contents[-1].read_bytes()
+        assert added.startswith(b'/Artifact BMC') and added.rstrip().endswith(b'EMC')
+    # Running it again finds nothing left to do.
+    with pytest.raises(target.SearchableRefusal, match='SEARCHABLE_ALREADY_SEARCHABLE'):
+        _in_place(monkeypatch, output, tmp_path/'again.pdf')
+
+
+def test_in_place_never_breaks_a_signature(tmp_path, monkeypatch):
+    source, output = tmp_path/'signed.pdf', tmp_path/'out.pdf'
+    _multi_fixture(source, 1)
+    with pikepdf.open(source, allow_overwriting_input=True) as pdf:
+        pdf.Root.Synthetic = pdf.make_indirect(pikepdf.Dictionary(Type=pikepdf.Name.Sig, ByteRange=pikepdf.Array([0, 1, 2, 3])))
+        pdf.save(source)
+    with pytest.raises(target.SearchableRefusal, match='SEARCHABLE_SIGNED'):
+        _in_place(monkeypatch, source, output)
+    assert not output.exists()
+
+
+@pytest.mark.parametrize('bad', [0, 1, 2])
+@pytest.mark.parametrize('how', ['refused', 'misplaced'])
+def test_in_place_one_unreadable_page_does_not_end_the_run(tmp_path, monkeypatch, bad, how):
+    source, output = tmp_path/'open.pdf', tmp_path/'out.pdf'
+    _multi_fixture(source, 3)
+    calls = []
+
+    def recognize(*_):
+        calls.append(1)
+        if len(calls) - 1 == bad:
+            if how == 'refused':
+                target._refuse('TOO_MANY_WORDS', 'synthetic')
+            return [{'text': 'SCAN SCAN', 'confidence': 90.0, 'rect': [0.2, 0.2, 0.3, 0.23]}]
+        return _words()
+    result = _in_place(monkeypatch, source, output, recognize)
+    assert [page['page_index'] for page in result['pages']] == [i for i in range(3) if i != bad]
+    assert [entry['page_index'] for entry in result['skipped']] == [bad]
+    with pikepdf.open(output) as pdf:
+        assert [target.MARKER in page.obj for page in pdf.pages] == [i != bad for i in range(3)]

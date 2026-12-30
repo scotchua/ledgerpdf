@@ -308,7 +308,6 @@ async function run(win) {
 
   // Open Edit PDF workspace from binder
   await until('document.querySelectorAll(".thumb").length >= 1', 'binder thumbnail')
-  await clickSelector('.pdf-tools-trigger')
   await clickSelector('.native-editor-trigger')
   await until('!!document.querySelector(\'[role="dialog"][aria-label="Edit PDF"]\')', 'Edit PDF dialog')
 

@@ -22,6 +22,7 @@ import {
   binderRecoveryPathFor,
   orderRecovery,
   hideFromUser,
+  isPrivateWorkingPdf,
   readSessionWithRecovery,
   workingCopyPathFor
 } from './persistence'
@@ -60,7 +61,10 @@ import { listBinderComments, safeCommentsError } from './source-comments'
 import { COMMENTS_MAX_LIMIT, type BinderComment } from '../shared/source-comments'
 import { COMMENT_SUMMARY_MAX_ROWS, commentSummaryCsv } from '../shared/comment-summary'
 import { registerEditCopyIpc } from './edit-copy'
-import { registerNativeEditorIpc } from './native-editor'
+import { registerNativeEditorIpc, type DocumentFiles } from './native-editor'
+import { DocumentEdits } from './document-edits'
+import type { SaveOverOriginalResult } from '../shared/document-edit'
+import { registerDocumentOcrIpc } from './document-ocr'
 import { registerExceptionWorkbookIpc } from './exception-register'
 import { registerFormCopyIpc } from './form-copy'
 import { registerPdfToolsIpc } from './pdf-tools'
@@ -346,6 +350,11 @@ function authorizeOpenedInput(p: string): void {
   try { openedInputCanonical.set(abs, realpathSync(abs)) } catch { /* a missing legacy source stays unreadable */ }
 }
 
+/** Whether this name still leads to the file it did when the person opened it. */
+function stillOpenedFile(abs: string): boolean {
+  try { return openedInputCanonical.get(abs) === realpathSync(abs) } catch { return false }
+}
+
 function openedSearchSource(p: string): string {
   return authorizeBinderFindSource(p, {
     allowedInputs, openedInputCanonical, agentSessionCanonical,
@@ -370,6 +379,8 @@ const knownBinderBytes = new Map<string, string>()
  */
 interface SaveAsAsk { ticket: string; windowId: number }
 let latestAsk: SaveAsAsk | undefined
+/** The name just picked in that Save As. */
+let pickedInSaveAs: (SaveAsAsk & { output: string }) | undefined
 /** The version on disk the person agreed to replace in that Save As. */
 let agreedReplacement: (SaveAsAsk & { output: string; sha256: string }) | undefined
 /**
@@ -436,6 +447,14 @@ function beginExport(output: string, sources: string[], editable: boolean, windo
   exportsInProgress.add(mine)
   return { mine, earlier }
 }
+
+/** The private files the open document is made of once it has been edited. */
+const documentEdits = new DocumentEdits({
+  ledger: () => path.join(app.getPath('userData'), 'document-edits.json'),
+  fallbackDir: () => path.join(app.getPath('userData'), 'document-edits'),
+  settled: () => Promise.all([...exportsInProgress].map((one) => one.done)),
+  hide: hideFromUser
+})
 
 /** Wait until nothing is writing or closing this binder, so opening it reads the version that stays. */
 async function binderSettled(absolute: string): Promise<void> {
@@ -529,7 +548,11 @@ async function releaseBinder(binder: string, preserveAutosave = false): Promise<
         ? Promise.resolve(copying).catch(() => {}).then(() => rm(copy, { force: true })).catch(() => {})
         : undefined,
       orderRecovery(absolute, async () => {
-        if (!keepAutosave && !lost) await rm(binderRecoveryPathFor(absolute), { force: true }).catch(() => {})
+        if (!keepAutosave && !lost) {
+          const recovery = binderRecoveryPathFor(absolute)
+          await rm(recovery, { force: true }).catch(() => {})
+          await documentEdits.recoveryRemoved(recovery).catch(() => {})
+        }
       })
     ])
     knownBinderBytes.delete(absolute)
@@ -1072,13 +1095,17 @@ async function openBinderAt(target: string, window: WebContents): Promise<unknow
       let saved: unknown
       try { saved = JSON.parse(text) } catch { return unreadable }
       if (typeof saved !== 'object' || saved === null) return unreadable
+      // Edited pages are in private files of their own. Offer only those that are still intact.
+      const availableEdits = await documentEdits.available(recoveryPath,
+        (saved as { session?: { sources?: unknown } | null }).session?.sources)
+      for (const file of availableEdits) authorizeOpenedInput(file)
       const madeFor = (saved as { binderSha256?: unknown }).binderSha256
-      if (typeof madeFor === 'string') return { ...saved, binderMatches: madeFor === openedBytes }
+      if (typeof madeFor === 'string') return { ...saved, availableEdits, binderMatches: madeFor === openedBytes }
       // An older autosave names no version. Unless its date shows the binder was
       // not written since, it may have been made from another one.
       const newer = await Promise.all([stat(recoveryPath), stat(target)])
         .then(([recovery, binder]) => recovery.mtimeMs > binder.mtimeMs, () => false)
-      return newer ? saved : { ...saved, binderMatches: false }
+      return { ...saved, availableEdits, ...(newer ? {} : { binderMatches: false }) }
     })
 
     return {
@@ -1377,6 +1404,7 @@ function registerIpc(): void {
     // The sources the user authorized this session are, by definition, folders
     // they chose on purpose — which is what an engagement folder is.
     for (const input of [...allowedInputs].reverse()) {
+      if (documentEdits.owns(input)) continue
       const dir = path.dirname(input)
       if (existsSync(dir)) return dir
     }
@@ -1399,6 +1427,15 @@ function registerIpc(): void {
     authorizeOriginal: authorizeOpenOriginal,
     isActiveWorkingCopy
   })
+  const document: DocumentFiles = {
+    isCurrent: (canonical) => isActiveWorkingCopy(canonical) || documentEdits.owns(canonical),
+    create: (near) => documentEdits.create(near),
+    accept: async (file) => {
+      await documentEdits.written(file)
+      authorizeOpenedInput(file)
+    },
+    discard: (files) => documentEdits.discard(files)
+  }
   registerNativeEditorIpc({
     assertTrusted: assertTrustedIpc,
     runEngine,
@@ -1407,7 +1444,11 @@ function registerIpc(): void {
     hiddenDevTest: isDev && backgroundTest,
     authorizeOriginal: authorizeOpenOriginal,
     isActiveWorkingCopy,
-    readApprovedRoots: readAgentRoots
+    readApprovedRoots: readAgentRoots,
+    document
+  })
+  registerDocumentOcrIpc({
+    assertTrusted: assertTrustedIpc, runEngine, authorizeOriginal: authorizeOpenOriginal, isActiveWorkingCopy, document
   })
   registerExceptionWorkbookIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, defaultDir: defaultSaveDir, hiddenDevTest: isDev && backgroundTest })
   registerFormCopyIpc({
@@ -1553,6 +1594,7 @@ function registerIpc(): void {
   let testSaveIndex = 0
   const chosen = async (abs: string, ask: SaveAsAsk | undefined): Promise<string> => {
     allowedOutputs.add(abs)
+    if (ask) pickedInSaveAs = { ...ask, output: abs }
     if (!ask) {
       copyDestinations.delete(abs)
       const found = existsSync(abs) ? await sha256OfFile(abs) : null
@@ -1574,6 +1616,7 @@ function registerIpc(): void {
     const ask = typeof ticket === 'string' && ticket ? { ticket, windowId: _e.sender.id } : undefined
     latestAsk = ask
     agreedReplacement = undefined
+    pickedInSaveAs = undefined
     if (isDev && backgroundTest && process.env.WPT_DEV_BINDER_SAVE_SEQUENCE) {
       const choices: unknown = JSON.parse(process.env.WPT_DEV_BINDER_SAVE_SEQUENCE)
       const next = Array.isArray(choices) ? choices[testSaveIndex++] : null
@@ -1601,6 +1644,59 @@ function registerIpc(): void {
     })
     if (res.canceled || !res.filePath) return null
     return chosen(path.resolve(res.filePath), ask)
+  })
+
+  /**
+   * Save over the file the document was opened from. Only ever on the person's
+   * word: a yes to this question, or having just picked that same file in the
+   * Save As window, which asks its own Replace question.
+   *
+   * The old bytes are copied to a private file first, because the undo history
+   * still shows them. The export then replaces the original only while it still
+   * holds the bytes that were opened.
+   */
+  ipcMain.handle('document:saveOverOriginal', async (_e, original: unknown, sha256: unknown, ticket: unknown):
+  Promise<SaveOverOriginalResult> => {
+    assertTrustedIpc(_e)
+    const target = assertAllowed(allowedInputs, original, 'original file')
+    if (typeof sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(sha256) || typeof ticket !== 'string' || !ticket) {
+      throw new Error('refused: invalid save request')
+    }
+    if (path.extname(target).toLowerCase() !== '.pdf' || isPrivateWorkingPdf(target) || documentEdits.owns(target) ||
+        !stillOpenedFile(target)) {
+      return { ok: false, error: 'The original PDF moved or was replaced. Use Save As with a new name.' }
+    }
+    const changed = { ok: false as const,
+      error: 'Another program changed the original after you opened it, so LedgerPDF did not save over it. Use Save As with a new name.' }
+    if (await sha256OfFile(target) !== sha256) return changed
+    const picked = pickedInSaveAs?.ticket === ticket && pickedInSaveAs.windowId === _e.sender.id &&
+      pickedInSaveAs.output === target
+    pickedInSaveAs = undefined
+    if (!picked) {
+      const scripted = isDev && backgroundTest ? process.env.WPT_DEV_SAVE_OVER_RESPONSE : undefined
+      const window = BrowserWindow.fromWebContents(_e.sender)
+      const question = {
+        type: 'warning' as const,
+        title: 'Save over the original',
+        message: `Save over ${path.basename(target)}?`,
+        detail: 'The original is replaced with what you have open now. LedgerPDF does not keep the old version.',
+        buttons: ['Cancel', 'Save over original'], defaultId: 0, cancelId: 0, noLink: true
+      }
+      const response = scripted ? (scripted === 'replace' ? 1 : 0)
+        : (await (window ? dialog.showMessageBox(window, question) : dialog.showMessageBox(question))).response
+      if (response !== 1) return { ok: false, cancelled: true }
+    }
+    const snapshot = await documentEdits.snapshot(target, sha256)
+    if (!snapshot) {
+      return await sha256OfFile(target) !== sha256 ? changed
+        : { ok: false, error: 'LedgerPDF could not prepare the save. Check the free space on that drive.' }
+    }
+    authorizeOpenedInput(snapshot)
+    const ask = { ticket, windowId: _e.sender.id }
+    latestAsk = ask
+    agreedReplacement = { ...ask, output: target, sha256 }
+    allowedOutputs.add(target)
+    return { ok: true, snapshot }
   })
 
   ipcMain.handle('engine:export', async (_e, spec: unknown, ticket: unknown) => {
@@ -1793,7 +1889,10 @@ function registerIpc(): void {
     const snapshot = { binder: target, savedAt: new Date().toISOString(), ...(binderSha256 ? { binderSha256 } : {}),
       session: toSaved(session as Session) }
     return orderRecovery(target, async () => {
+      const files = snapshot.session.sources.map((source) => source.path)
+      await documentEdits.recoveryNames(recovery, files, true)
       await atomicWriteJson(recovery, snapshot, { keepRecovery: false })
+      await documentEdits.recoveryNames(recovery, files)
       // A dot prefix hides this on macOS and does nothing on Windows.
       await hideFromUser(recovery)
       return recovery
@@ -1937,7 +2036,10 @@ function registerIpc(): void {
   ipcMain.handle('binder:discardAutosave', async (event, binder: unknown) => {
     assertTrustedIpc(event)
     const target = openedBinderPath(binder)
-    await orderRecovery(target, () => rm(binderRecoveryPathFor(target), { force: true }))
+    await orderRecovery(target, async () => {
+      await rm(binderRecoveryPathFor(target), { force: true })
+      await documentEdits.recoveryRemoved(binderRecoveryPathFor(target))
+    })
   })
 
   /**
@@ -2144,8 +2246,9 @@ function registerIpc(): void {
 
   // Releasing a rejected incoming binder must not revoke access to the
   // live sources still in the active document. Only a real switch does.
-  ipcMain.on('session:documentReplaced', (event, binder: unknown) => {
+  ipcMain.on('session:documentReplaced', (event, binder: unknown, files: unknown) => {
     assertTrustedIpc(event)
+    void documentEdits.keepOnly(Array.isArray(files) ? files.filter((file) => typeof file === 'string') : [])
     if (typeof binder === 'string') unfinishedOpens.delete(path.resolve(binder))
     agentSessionCanonical.clear()
   })
@@ -2458,6 +2561,7 @@ function createWindow(): void {
     for (const other of exportsInProgress) if (other.windowId === windowContentsId) other.windowClosed = true
     if (liveWindow !== win) return
     agentSessionCanonical.clear()
+    void documentEdits.keepOnly([])
     // macOS keeps running with no window. The binder is closed either way, so
     // its private copy and its lock go now instead of waiting for Quit.
     for (const binder of new Set([...openWorkingCopies.keys(), ...binderLocks.keys()])) {
@@ -2546,6 +2650,7 @@ app.whenReady().then(async () => {
       })
     )
   )
+  await documentEdits.startUp()
   registerIpc()
   createWindow()
   // Dev seam, empty-start case: WPT_DEV_LIVE with nothing preloading brings
@@ -2614,6 +2719,6 @@ const quitCleanup = registerQuitCleanup(app, {
   }),
   savesInProgress: () => [...exportsInProgress].map((one) => one.done),
   releaseBinder: (binder) => releaseBinder(binder),
-  hasPrintWork: () => pendingPrintSpoolCount() > 0 || pendingPrivateCopyCount() > 0,
-  cleanupPrint: cleanupPendingPrintSpools
+  hasPrintWork: () => pendingPrintSpoolCount() > 0 || pendingPrivateCopyCount() > 0 || documentEdits.pending(),
+  cleanupPrint: () => Promise.all([cleanupPendingPrintSpools(), documentEdits.keepOnly([])])
 })

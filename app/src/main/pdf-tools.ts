@@ -53,7 +53,7 @@ export function registerPdfToolsIpc({ assertTrusted, runEngine, dialog, hiddenDe
 
   ipcMain.handle('pdfTools:run', async (event, kind: unknown, options?: unknown) => {
     assertTrusted(event)
-    if (kind !== 'sanitize' && kind !== 'compress' && kind !== 'ocr' && kind !== 'pages' && kind !== 'stamp' &&
+    if (kind !== 'sanitize' && kind !== 'compress' && kind !== 'pages' && kind !== 'stamp' &&
         kind !== 'table') {
       throw new Error('Unknown PDF tool.')
     }
@@ -122,11 +122,11 @@ export function registerPdfToolsIpc({ assertTrusted, runEngine, dialog, hiddenDe
     // The engine reads the file itself, so it is told which file this must be.
     const pinned = verified ? { expected_sha256: verified.sha256 } : {}
 
-    if (kind === 'sanitize' || kind === 'compress' || kind === 'ocr' || kind === 'stamp') {
+    if (kind === 'sanitize' || kind === 'compress' || kind === 'stamp') {
       const { dir, name } = path.parse(source)
-      const suffix = { sanitize: '-safe.pdf', compress: '-small.pdf', ocr: '-searchable.pdf', stamp: '-stamped.pdf' }[kind]
+      const suffix = { sanitize: '-safe.pdf', compress: '-small.pdf', stamp: '-stamped.pdf' }[kind]
       const title = {
-        sanitize: 'Save safe copy', compress: 'Save smaller copy', ocr: 'Save searchable copy', stamp: 'Save stamped copy'
+        sanitize: 'Save safe copy', compress: 'Save smaller copy', stamp: 'Save stamped copy'
       }[kind]
       const defaultPath = path.join(dir, name + suffix)
       let output: string | null = null
@@ -161,7 +161,7 @@ export function registerPdfToolsIpc({ assertTrusted, runEngine, dialog, hiddenDe
         })
         assertCurrent()
       }
-      const cmd = { sanitize: 'sanitize_copy', compress: 'compress_copy', ocr: 'searchable_copy_batch', stamp: 'stamp_copy' }[kind]
+      const cmd = { sanitize: 'sanitize_copy', compress: 'compress_copy', stamp: 'stamp_copy' }[kind]
       const result = await runEngine({ ...stampOptions, cmd, path: canonicalSource, output_path: output, ...pinned })
       if (!result.ok) throw new Error(result.error ?? 'The PDF tool failed.')
       return { kind, output, result: result.result }

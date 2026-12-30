@@ -3,7 +3,7 @@ import type { EditCopyOriginalRequest } from '../../../shared/edit-copy'
 import { dialogKeyHandler, focusReturnTarget } from '../dialog-focus'
 import type { BinderPageOriginal } from '../edit-copy-original'
 
-export type PdfCopyTool = 'sanitize' | 'compress' | 'pages' | 'ocr'
+export type PdfCopyTool = 'sanitize' | 'compress' | 'pages'
 
 const TOOLS: Record<PdfCopyTool, { title: string; does: string; run: string }> = {
   sanitize: {
@@ -20,11 +20,6 @@ const TOOLS: Record<PdfCopyTool, { title: string; does: string; run: string }> =
     title: 'Export pages as images',
     does: 'Saves every page as a PNG image in a folder you choose.',
     run: 'Choose folder…'
-  },
-  ocr: {
-    title: 'Make every scanned page searchable',
-    does: 'Reads every scanned page on this computer and saves a new searchable copy. The recognized text is an estimate.',
-    run: 'Save searchable copy…'
   }
 }
 

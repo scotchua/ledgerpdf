@@ -14,6 +14,7 @@ import sys
 
 from PIL import Image
 from playwright.sync_api import TimeoutError as PlaywrightTimeout
+from lib.binder_toolbar import click_command, click_pdf_tool
 from lib.edit_copy_fixture import make_edit_binder
 from lib.hidden_cdp import hidden_electron, hidden_test_directory
 
@@ -57,7 +58,7 @@ with pikepdf.new() as pdf:
 
 
 def workspace(page, touch=False):
-    page.locator('.touch-edit-copy-trigger' if touch else '.edit-copy-trigger').click()
+    click_command(page, '.touch-edit-copy-trigger' if touch else '.edit-copy-trigger')
     panel = page.locator('.edit-copy-workspace')
     panel.get_by_role('button', name='Choose a PDF…').click()
     panel.get_by_text('No editable native text runs on this page.').wait_for(timeout=30000)
@@ -814,7 +815,7 @@ def check_refusals(page, png, existing):
 
 
 def check_restore(page, source, restored):
-    page.locator('.edit-copy-trigger').click()
+    click_pdf_tool(page, '.edit-copy-trigger')
     panel = page.locator('.edit-copy-workspace')
     panel.get_by_role('button', name='Choose a PDF…').click()
     panel.get_by_role('button', name='Restore original as a new copy…').wait_for(timeout=30000)
@@ -839,7 +840,7 @@ with pikepdf.open(sys.argv[1]) as pdf:
         'WPT_DEV_EDIT_COPY_SOURCE': str(later), 'WPT_DEV_IMAGE_COPY_PNG': str(png),
         'WPT_DEV_IMAGE_COPY_SAVE': str(output)
     }) as page:
-        page.locator('.edit-copy-trigger').click()
+        click_pdf_tool(page, '.edit-copy-trigger')
         panel = page.locator('.edit-copy-workspace')
         panel.get_by_role('button', name='Choose a PDF…').click()
         panel.get_by_role('button', name='Next page').click()

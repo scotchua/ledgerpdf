@@ -1,10 +1,10 @@
-# Edit a copy
+# Edit a separate copy
 
-Edit a copy changes one saved PDF and writes the result to a new file. The
-open binder and the chosen PDF stay unchanged. Unsaved binder changes are not
-included.
+This tool changes one saved PDF and writes the result to a new file. The open
+binder and the chosen PDF stay unchanged. Unsaved binder changes are not
+included. To change the document you have open, use **Edit PDF** instead.
 
-Choose **Edit a copy…** in the binder review row, then **Choose a PDF…**. Pick
+Open **PDF tools** and choose **Edit a separate copy…**, then **Choose a PDF…**. Pick
 **Text** or **Image** and choose a page.
 
 Use **+** and **−** above the page to magnify small figures up to 300%.

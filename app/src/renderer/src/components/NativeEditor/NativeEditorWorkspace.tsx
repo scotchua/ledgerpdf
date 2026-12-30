@@ -36,7 +36,8 @@ function hexToRgbNorm(hex: string): [number, number, number] {
   ]
 }
 
-type EditorSource = { sourceId: string; name: string }
+/** `document` is set while this is the open document, and names the file the document reads now. */
+type EditorSource = { sourceId: string; name: string; document?: { path: string; sha256: string } }
 
 interface LoadedPage {
   inspection: NativeEditorInspectResult
@@ -117,13 +118,27 @@ export function queueNativeEditorOperation(
   else stack.push(op)
 }
 
+/** One page of the open document, changed. `output` is the version to put behind it. */
+export interface DocumentEdit {
+  from: { path: string; sha256: string }
+  output: string
+  outputSha256: string
+  /** 0-based page in that file. */
+  sourceIndex: number
+}
+
 export interface NativeEditorWorkspaceProps {
   binderPage?: BinderPageOriginal | null
+  /**
+   * Edits the open document. Returns why the change could not go in, or what the
+   * person should know about it. Without this, every edit is saved as a copy.
+   */
+  onApplyToDocument?: (edit: DocumentEdit) => Promise<{ error: string } | { notice: string }>
   onClose: () => void
   onUnsavedChange?: (unsaved: boolean) => void
 }
 
-export function NativeEditorWorkspace({ binderPage = null, onClose, onUnsavedChange }: NativeEditorWorkspaceProps): React.JSX.Element {
+export function NativeEditorWorkspace({ binderPage = null, onApplyToDocument, onClose, onUnsavedChange }: NativeEditorWorkspaceProps): React.JSX.Element {
   const [source, setSource] = useState<EditorSource | null>(null)
   const [pageIndex, setPageIndex] = useState(0)
   const [inspectData, setInspectData] = useState<NativeEditorInspectResult | null>(null)
@@ -196,6 +211,7 @@ export function NativeEditorWorkspace({ binderPage = null, onClose, onUnsavedCha
   const inspectInFlightRef = useRef(false)
   const chooseSeqRef = useRef(0)
   const initialBinderPageRef = useRef(binderPage)
+  const editsDocumentRef = useRef(Boolean(onApplyToDocument))
   // A canceled picker leaves the binder page to open after all.
   const [openAgain, setOpenAgain] = useState(0)
   // True only while the binder's document loads by itself. The person asked for
@@ -362,11 +378,13 @@ export function NativeEditorWorkspace({ binderPage = null, onClose, onUnsavedCha
     void (async () => {
       let opened: { sourceId: string; name: string; pageIndex: number; sha256: string } | null = null
       try {
-        opened = await window.wpt.nativeEditorOpenOriginal(initial.request)
+        opened = await window.wpt.nativeEditorOpenOriginal(initial.request, editsDocumentRef.current)
         if (!mountedRef.current || seq !== chooseSeqRef.current) return
         const loaded = await inspectPage(opened.sourceId, opened.pageIndex, opened.sha256)
         if (!mountedRef.current || seq !== chooseSeqRef.current) return
-        replaceSource({ sourceId: opened.sourceId, name: opened.name }, loaded)
+        const { path, sha256 } = initial.request
+        replaceSource({ sourceId: opened.sourceId, name: opened.name,
+          ...(editsDocumentRef.current ? { document: { path, sha256 } } : {}) }, loaded)
       } catch (err) {
         if (mountedRef.current && seq === chooseSeqRef.current) {
           setStatusNotice(cleanNativeEditorError(err))
@@ -652,7 +670,7 @@ export function NativeEditorWorkspace({ binderPage = null, onClose, onUnsavedCha
     }
   }, [page, commitInlineEdit])
 
-  const handlePreview = async (): Promise<void> => {
+  const handlePreview = async (): Promise<NativeEditorPreviewResult | undefined> => {
     // Read the list itself: approving a font changes it and previews again before a redraw.
     const queued = undoStackRef.current.items
     if (!source || !inspectData || queued.length === 0 || busy) return
@@ -688,6 +706,7 @@ export function NativeEditorWorkspace({ binderPage = null, onClose, onUnsavedCha
       setPreview(res)
       setPreviewOpsSnapshot(opsSnapshot)
       setViewMode('after')
+      return res
     } catch (err) {
       if (reqId !== previewReqIdRef.current) return
       const msg = nativeEditorChangeErrorText(err)
@@ -787,6 +806,61 @@ export function NativeEditorWorkspace({ binderPage = null, onClose, onUnsavedCha
       }
     } finally {
       setSaveBusy(false)
+    }
+  }
+
+  /**
+   * Put the queued changes into the open document. The change is previewed first
+   * if it was not, because that is where a font question comes up. It can be
+   * undone in the document, so a clean preview needs no second click.
+   */
+  const handleApplyToDocument = async (): Promise<void> => {
+    if (!source?.document || !onApplyToDocument || !inspectData || busy) return
+    const ready = isPreviewCurrent && preview ? preview : await handlePreview()
+    if (!ready || !mountedRef.current || sourceRef.current !== source) return
+    const linked = ready.evidenceImpact.invalidatedLinks.length > 0
+    if (linked && !evidenceAcknowledged) return
+    const edits = undoStackRef.current.items
+    setSaveBusy(true)
+    setError(null)
+    setStatusNotice(null)
+    dismissDiscard()
+    try {
+      const saved = await window.wpt.nativeEditorApply(source.sourceId, pageIndex, inspectData.sha256,
+        edits, ready.previewId, linked ? true : undefined, true)
+      if (!saved) return
+      const document = { path: saved.output, sha256: saved.outputSha256 }
+      const applied = await onApplyToDocument({ from: source.document, output: saved.output,
+        outputSha256: saved.outputSha256, sourceIndex: pageIndex })
+      if (!mountedRef.current) return
+      if ('error' in applied) {
+        clearPreview()
+        setViewMode('edit')
+        setError(applied.error)
+        return
+      }
+      // The change is in the document from here on, whatever happens to this window.
+      setSavedResult(saved)
+      const next = await window.wpt.nativeEditorContinueCopy(source.sourceId, saved.continueId)
+      try {
+        const loaded = await inspectPage(next.sourceId, pageIndex, next.sha256)
+        if (!mountedRef.current) return
+        replaceSource({ ...next, document }, loaded)
+        setStatusNotice(applied.notice)
+      } finally {
+        if (sourceRef.current?.sourceId !== next.sourceId) releaseSource(next.sourceId)
+      }
+    } catch (err) {
+      if (!mountedRef.current) return
+      if (isNativeEditorPreviewMismatch(err)) {
+        clearPreview()
+        setViewMode('edit')
+        setError('The result would not match the preview (for example, installed fonts changed). Nothing was changed. Try again.')
+      } else {
+        setError(nativeEditorChangeErrorText(err))
+      }
+    } finally {
+      if (mountedRef.current) setSaveBusy(false)
     }
   }
 
@@ -1177,6 +1251,7 @@ export function NativeEditorWorkspace({ binderPage = null, onClose, onUnsavedCha
           onPreview={handlePreview}
           onCancelPreview={handleCancelPreview}
           onSaveCopy={handleSaveCopy}
+          onApplyToDocument={source?.document && onApplyToDocument ? () => void handleApplyToDocument() : undefined}
           fontFamily={fontFamily}
           onChangeFontFamily={setFontFamily}
           fontSizePt={fontSizePt}
@@ -1262,7 +1337,13 @@ export function NativeEditorWorkspace({ binderPage = null, onClose, onUnsavedCha
           </div>
         )}
 
-        {savedResult && (
+        {savedResult && source?.document && !busy && (
+          <div className="ne-banner ne-banner-info" role="status">
+            <span>Your change is in the open document, but this window could not show it. Close the editor to see it.</span>
+          </div>
+        )}
+
+        {savedResult && !source?.document && (
           <div className="ne-banner ne-banner-success" role="status">
             <span>Saved copy: <strong>{savedResult.outputName}</strong> (original untouched).</span>
             <button type="button" className="ne-btn-primary" onClick={handleContinueCopy}>
@@ -1296,7 +1377,8 @@ export function NativeEditorWorkspace({ binderPage = null, onClose, onUnsavedCha
             <div className="ne-banner ne-banner-info">
               <span>
                 {operations.length} pending operation(s) queued
-                {isPreviewCurrent ? ' · Preview verified and ready to save.' : ' · Click Preview Changes before saving.'}
+                {source?.document ? ' · Not in the document yet.'
+                  : isPreviewCurrent ? ' · Preview verified and ready to save.' : ' · Click Preview Changes before saving.'}
               </span>
             </div>
           )}

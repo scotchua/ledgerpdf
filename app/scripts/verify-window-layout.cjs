@@ -128,8 +128,6 @@ async function run(win) {
   check('Agent access is above the Find panel', bad.length === 0, bad)
   await js('document.querySelector(".ap-done").click()')
   await until('!document.querySelector(".agent-panel")')
-  await click('.pdf-tools-trigger')
-  await until('!!document.querySelector(".native-editor-trigger")')
   await click('.native-editor-trigger')
   await until('!!document.querySelector(".ne-overlay")')
   await delay(300)

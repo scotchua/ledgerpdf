@@ -19,6 +19,7 @@ from PIL import Image, ImageChops
 from reportlab.pdfgen.canvas import Canvas
 from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
+from lib.binder_toolbar import click_command
 from lib.edit_copy_fixture import make_edit_binder
 from lib.hidden_cdp import hidden_electron, hidden_test_directory
 
@@ -56,7 +57,7 @@ def make_source(path):
 
 
 def open_workspace(page, trigger):
-    page.locator(trigger).click()
+    click_command(page, trigger)
     workspace = page.locator('.edit-copy-workspace')
     workspace.wait_for()
     assert page.locator('.app').evaluate('node => node.inert'), 'open binder was not inert'
@@ -176,7 +177,7 @@ def check_reset_and_hints(page, workspace, field, original, selection):
 def check_desktop(page, binder, source, edited, ui_only=False):
     binder_hash = digest(binder)
     source_hash = digest(source)
-    page.locator('.edit-copy-trigger').wait_for(timeout=30000)
+    page.locator('.native-editor-trigger').wait_for(timeout=30000)
     before_page = page.locator('.pagenum').input_value()
     workspace = open_workspace(page, '.edit-copy-trigger')
     assert 'Unsaved binder changes are not included' in workspace.inner_text()
@@ -276,12 +277,12 @@ def check_desktop(page, binder, source, edited, ui_only=False):
     workspace.wait_for(state='hidden')
     assert not page.locator('.app').evaluate('node => node.inert')
     assert page.locator('.pagenum').input_value() == before_page, 'editing copy moved the binder page'
-    assert page.locator('.edit-copy-trigger').evaluate('node => document.activeElement === node'), 'focus did not return to File control'
+    assert page.locator('.pdf-tools-trigger').evaluate('node => document.activeElement === node'), 'focus did not return to PDF tools'
 
 
 def check_removal_desktop(page, binder, source, removed, root, ui_only=False):
     binder_hash, source_hash = digest(binder), digest(source)
-    page.locator('.edit-copy-trigger').wait_for(timeout=30000)
+    page.locator('.native-editor-trigger').wait_for(timeout=30000)
     # A stale preview cannot be repurposed across Replace/Remove at the native
     # IPC boundary, even if a caller bypasses the workspace's disabled Save.
     token_checks = page.evaluate('''async () => {
@@ -552,7 +553,7 @@ def edit_run(page, workspace, text, replacement, save_name='Save edited copy…'
 def check_continue(page, binder, source, first, second):
     """Two edits in one window: Continue starts from the exact first output, with no chooser."""
     source_hash = digest(source)
-    page.locator('.edit-copy-trigger').wait_for(timeout=30000)
+    page.locator('.native-editor-trigger').wait_for(timeout=30000)
     workspace = open_workspace(page, '.edit-copy-trigger')
     edit_run(page, workspace, '8,175.00', '8,125.00')
     assert first.is_file() and not second.exists()
@@ -816,7 +817,7 @@ def check_show_match(page, workspace, search, ids, saved=None, tap=None):
 def check_text_search(page, source, saved, ui_only=False):
     """Page-local text search filters only what is shown, navigates without editing, and resets."""
     source_hash = digest(source)
-    page.locator('.edit-copy-trigger').wait_for(timeout=30000)
+    page.locator('.native-editor-trigger').wait_for(timeout=30000)
     workspace = open_workspace(page, '.edit-copy-trigger')
     choices = duplicate_amounts(workspace)
     first, second = choices[0]['id'], choices[1]['id']

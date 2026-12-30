@@ -7,6 +7,18 @@ Versioning once a stable compatibility promise is published.
 
 ### Added
 
+- **Edit PDF works on the document you have open.** It no longer asks you to
+  choose a file. **Apply to document** puts the change on the page in front of
+  you, with Undo and Redo, and you save when you are done.
+- **Read scans in the open document.** **Recognize text in scans (OCR)** adds
+  searchable text to every scanned page without making a separate file. Pages
+  look the same, and one page that cannot be read no longer stops the rest.
+- **Save keeps your original.** The first Save of a PDF you opened suggests a
+  separate "(edited)" file in the same folder. **Save over original…** is a new
+  choice beside Save. It asks first, and refuses if another program changed the
+  file after you opened it. Undo still works afterward.
+- **LedgerPDF says when Tesseract is missing.** Reading a scan on a computer
+  without it used to point to a setting or show an engine code.
 - **Crop pages in the open binder.** Crop page… (PDF tools, the Pages menu, or
   right-click a thumbnail) opens on the page you are viewing. Drag the frame or
   type the margins, for one page or all the selected ones. Marks, tapes, notes,

@@ -64,6 +64,32 @@ def _labels(pdf):
     return labels
 
 
+def _open_document_labels(pdf):
+    """Preflight for the open document itself, which is read whole and never sent out.
+
+    A copy to send refuses forms, tags, attachments and private review data,
+    because it could lose or leak them. Here nothing leaves the document, so
+    only what adding text would break is refused: signatures, dynamic forms and
+    pages that share one object.
+    """
+    from .native_editor.content_parser import validate_editable_pdf
+    from .native_editor.models import NativeEditRefusal
+    from .page_labels import explicit_page_labels
+    try:
+        tagged = validate_editable_pdf(pdf)
+    except NativeEditRefusal as exc:
+        if exc.code == 'UNSUPPORTED_SIGNED':
+            _refuse('SIGNED', 'Adding text would break the digital signature.')
+        _refuse('UNSUPPORTED_PDF', 'Choose an unencrypted PDF without a dynamic form.')
+    except (pikepdf.PdfError, ValueError, TypeError, AttributeError, RuntimeError):
+        _refuse('UNSUPPORTED_PDF', 'The PDF structure could not be read.')
+    count = len(pdf.pages)
+    if not count or len({page.obj.objgen for page in pdf.pages}) != count:
+        _refuse('UNSUPPORTED_PDF', 'The PDF reuses a page object.')
+    labels = explicit_page_labels(pdf, [])
+    return [labels.get(index, str(index + 1)) for index in range(count)], tagged
+
+
 def _open_pdf(data):
     try:
         return _open(data)
@@ -289,7 +315,7 @@ def _content(geom, words):
     return ('\n'.join(lines) + '\n').encode('ascii')
 
 
-def _append(pdf, index, geom, words, digest, backend, preview_id):
+def _append(pdf, index, geom, words, digest, backend, preview_id, *, tagged=False):
     page = pdf.pages[index].obj
     original_streams = _original_streams(page)
     resources = _effective_resources(page)
@@ -304,7 +330,11 @@ def _append(pdf, index, geom, words, digest, backend, preview_id):
                                                     BaseFont=Name.Helvetica, Encoding=Name.WinAnsiEncoding))
     local[Name.Font] = pdf.make_indirect(fonts)
     page[Name.Resources] = pdf.make_indirect(local)
-    added = pdf.make_stream(_content(geom, words))
+    content = _content(geom, words)
+    if tagged:
+        # An estimate is not part of the author's reading order.
+        content = b'/Artifact BMC\n' + content + b'EMC\n'
+    added = pdf.make_stream(content)
     page[Name.Contents] = Array([pdf.make_stream(b'q\n'), *original_streams,
                                   pdf.make_stream(b'Q\n'), added])
     page[MARKER] = Dictionary(Version=1, SourceSha256=String(digest),
@@ -467,19 +497,25 @@ def searchable_copy_apply(command):
 
 
 def searchable_copy_batch(command):
-    """Add an invisible OCR layer to multiple pages of a scanned PDF in one new copy."""
+    """Add an invisible OCR layer to multiple pages of a scanned PDF in one new copy.
+
+    `in_place` is the desktop app reading the document it has open. It accepts
+    any document the editor accepts, of any length, and one page that cannot be
+    read is reported instead of ending the run.
+    """
+    in_place = command.get('in_place') is True
     target = command.get('output_path')
     if not isinstance(target, str):
         _refuse('WRITE_FAILED', 'Choose a new output PDF path.')
     data, digest = _snapshot(command.get('path'), command.get('expected_sha256'))
     with _open_pdf(data) as pdf:
-        labels = _labels(pdf)
+        labels, tagged = _open_document_labels(pdf) if in_place else (_labels(pdf), False)
         page_count = len(labels)
         raw_indices = command.get('page_indices')
         if raw_indices is None:
             indices = list(range(page_count))
         else:
-            if not isinstance(raw_indices, list) or len(raw_indices) > MAX_PAGES:
+            if not isinstance(raw_indices, list) or len(raw_indices) > (page_count if in_place else MAX_PAGES):
                 _refuse('UNSUPPORTED_PDF', 'Choose existing physical pages.')
             seen = set()
             for i in raw_indices:
@@ -514,8 +550,8 @@ def searchable_copy_batch(command):
                             pinned_reader = reader
                             break
                         except SearchableRefusal as exc2:
-                            if command.get('backend') is not None or not str(exc2).startswith(
-                                    ('SEARCHABLE_NO_BACKEND:', 'SEARCHABLE_NO_TEXT:')):
+                            if not in_place and (command.get('backend') is not None or not str(exc2).startswith(
+                                    ('SEARCHABLE_NO_BACKEND:', 'SEARCHABLE_NO_TEXT:'))):
                                 raise
                             problems.append(str(exc2))
                     if words is None:
@@ -530,20 +566,47 @@ def searchable_copy_batch(command):
                         skipped.append({'page_index': idx, 'label': label, 'code': code})
                         continue
                 token = _preview_id(digest, idx, pinned_backend, words)
-                _append(pdf, idx, geom, words, digest, pinned_backend, token)
+                _append(pdf, idx, geom, words, digest, pinned_backend, token, tagged=tagged)
                 recognized.append((idx, words, geom))
             finally:
                 rendered_page.close()
                 doc.close()
         if not recognized:
-            _refuse('NO_TEXT', 'No page needed new searchable text, or no text could be read.')
+            codes = {entry['code'] for entry in skipped}
+            if 'NO_BACKEND' in codes:
+                _refuse('NO_BACKEND', 'No local OCR backend is available.')
+            if codes == {'ALREADY_SEARCHABLE'}:
+                _refuse('ALREADY_SEARCHABLE', 'Every page already has searchable text.')
+            _refuse('NO_TEXT', 'No text could be read on the scanned pages.')
         stream = BytesIO()
         pdf.save(stream, object_stream_mode=pikepdf.ObjectStreamMode.disable)
         output = stream.getvalue()
     if len(output) > MAX_SOURCE_BYTES:
         _refuse('UNSUPPORTED_PDF', 'The completed copy exceeds 128 MiB.')
+    failed = set()
     for idx, words, geom in recognized:
-        _verify(data, output, idx, words, geom, images=False)
+        try:
+            _verify(data, output, idx, words, geom, images=False)
+        except SearchableRefusal:
+            if not in_place:
+                raise
+            failed.add(idx)
+    if failed:
+        # Leave out the pages whose text did not land where it was read, and check the rest again.
+        skipped.extend({'page_index': idx, 'label': labels[idx], 'code': 'VERIFY_FAILED'} for idx in sorted(failed))
+        skipped.sort(key=lambda entry: entry['page_index'])
+        recognized = [entry for entry in recognized if entry[0] not in failed]
+        if not recognized:
+            _refuse('NO_TEXT', 'No text could be placed on the scanned pages.')
+        with _open_pdf(data) as pdf:
+            for idx, words, geom in recognized:
+                _append(pdf, idx, geom, words, digest, pinned_backend,
+                        _preview_id(digest, idx, pinned_backend, words), tagged=tagged)
+            stream = BytesIO()
+            pdf.save(stream, object_stream_mode=pikepdf.ObjectStreamMode.disable)
+            output = stream.getvalue()
+        for idx, words, geom in recognized:
+            _verify(data, output, idx, words, geom, images=False)
     try:
         def recheck():
             if _snapshot(command['path'])[1] != digest:

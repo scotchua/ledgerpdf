@@ -51,7 +51,17 @@ tapes that show their addends, and link a figure to the page that supports it.
   on Mac or Ctrl+Shift+S on Windows). Choose a new name to keep the binder
   editable. Further saves update the new copy. For a permanent copy without
   the editable session, choose **Save a copy to send out…** instead.
-- **Edit a copy.** Choose a saved PDF and select a printed text run or one
+- **Edit PDF.** Change text, add text boxes, images and shapes, or move and
+  remove what is there, on the page you have open. **Apply to document** puts
+  the change into the open document, and Undo takes it out again. A change to a
+  figure linked to a tape flags the link so you can link it again.
+- **Read scanned pages.** **Recognize text in scans (OCR)**, under PDF tools,
+  adds searchable text to every scanned page of the open document. The pages
+  look the same. The words are estimates, so check figures against the page.
+- **Your original stays as it was.** The first Save of a PDF you opened suggests
+  a separate file, such as `Lease (edited).pdf`. To replace the original, open
+  the arrow beside Save and choose **Save over original…**, which asks first.
+- **Edit a separate copy.** Under PDF tools, choose a saved PDF and select a printed text run or one
   image use. Find editable text on the page, then replace or remove eligible
   text, or replace, move or resize the image use. Preview every change before saving a
   new PDF, and continue editing the saved copy if needed. The open binder and
@@ -74,7 +84,7 @@ tapes that show their addends, and link a figure to the page that supports it.
   be removed after you save and reopen. You can save a separate cropped PDF
   instead. Content outside the crop remains in the file: cropping is not
   redaction.
-- **Make a scan searchable.** Choose a scanned page, review the words an
+- **Make one scanned page searchable in a copy.** Choose a scanned page, review the words an
   on-device reader recognized, then save a separate PDF. The page image
   stays intact. LedgerPDF labels the searchable words as OCR estimates.
 - **Redact a PDF copy.** Draw up to 64 rectangles across the physical pages

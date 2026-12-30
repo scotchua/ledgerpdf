@@ -64,6 +64,7 @@ export function buildAppMenuTemplate({
       { type: 'separator' },
       item('Save', 'save', 'CmdOrCtrl+S'),
       item('Save Binder As…', 'save-as', 'CmdOrCtrl+Shift+S'),
+      item('Save Over Original…', 'save-over'),
       item('Save a Copy to Send Out…', 'send-out', 'CmdOrCtrl+E'),
       { type: 'separator' },
       item('Print…', 'print', 'CmdOrCtrl+P'),

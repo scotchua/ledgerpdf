@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
+import type { OpenDocumentFile, RecognizedFile, SaveOverOriginalResult } from '../shared/document-edit'
 import type { PdfAccessibilitySelection, PdfAccessibilityReport } from '../shared/pdf-accessibility'
 
 import type { DocumentPropertiesSelection, DocumentPropertiesChanges, DocumentPropertiesPreview,
@@ -448,7 +449,7 @@ const api = {
       validation: SignatureValidationResult
     }
   }> => ipcRenderer.invoke('sig:sign_copy_save', req),
-  pdfToolsRun: (kind: 'sanitize' | 'compress' | 'ocr' | 'pages' | 'stamp' | 'table', options?: unknown): Promise<{ kind: string; output: string; result: unknown } | null> =>
+  pdfToolsRun: (kind: 'sanitize' | 'compress' | 'pages' | 'stamp' | 'table', options?: unknown): Promise<{ kind: string; output: string; result: unknown } | null> =>
     ipcRenderer.invoke('pdfTools:run', kind, options),
   formCopyClose: (sourceId: string): Promise<void> => ipcRenderer.invoke('formCopy:close', sourceId),
   formCopyInvalidate: (sourceId: string): Promise<void> => ipcRenderer.invoke('formCopy:invalidate', sourceId),
@@ -622,7 +623,18 @@ const api = {
   relinkSource: (sourceName: string): Promise<string | null> =>
     ipcRenderer.invoke('dialog:relinkSource', sourceName),
 
-  documentReplaced: (binder: string | null = null): void => ipcRenderer.send('session:documentReplaced', binder),
+  /** Another document took over the window. `files` are the ones it reads. */
+  documentReplaced: (binder: string | null = null, files: string[] = []): void =>
+    ipcRenderer.send('session:documentReplaced', binder, files),
+  /** Read the scanned pages of the open document. Each result names the version to swap in. */
+  recognizeText: (files: Array<OpenDocumentFile & { pages: number[] }>): Promise<RecognizedFile[]> =>
+    ipcRenderer.invoke('document:recognizeText', files),
+  /**
+   * Ask to save over the file the document was opened from. On yes, export with
+   * the same `ticket`, and read the old bytes from `snapshot` from now on.
+   */
+  saveOverOriginal: (original: string, sha256: string, ticket: string): Promise<SaveOverOriginalResult> =>
+    ipcRenderer.invoke('document:saveOverOriginal', original, sha256, ticket),
   setDirty: (dirty: boolean, workspaceDirty: boolean): void => ipcRenderer.send('session:setDirty', dirty, workspaceDirty),
 
   reveal: (filePath: string): Promise<void> => ipcRenderer.invoke('shell:reveal', filePath),
@@ -745,8 +757,9 @@ const api = {
 
   nativeEditorChoosePdf: (): Promise<{ sourceId: string; name: string } | null> =>
     ipcRenderer.invoke('nativeEditor:choosePdf'),
-  nativeEditorOpenOriginal: (request: EditCopyOriginalRequest): Promise<{ sourceId: string; name: string; pageIndex: number; sha256: string }> =>
-    ipcRenderer.invoke('nativeEditor:openOriginal', request),
+  /** `inDocument` opens the open document itself, so a change can go back into it. */
+  nativeEditorOpenOriginal: (request: EditCopyOriginalRequest, inDocument = false): Promise<{ sourceId: string; name: string; pageIndex: number; sha256: string }> =>
+    ipcRenderer.invoke('nativeEditor:openOriginal', request, inDocument),
   nativeEditorChooseImage: (sourceId: string): Promise<{ imageId: string; name: string; sha256: string } | null> =>
     ipcRenderer.invoke('nativeEditor:chooseImage', sourceId),
   nativeEditorInspect: (sourceId: string, pageIndex: number, expectedSha256?: string, scale?: number): Promise<NativeEditorInspectResult> =>
@@ -759,8 +772,8 @@ const api = {
     ipcRenderer.invoke('nativeEditor:preview', sourceId, pageIndex, expectedSha256, operations, scale),
   nativeEditorCancelPreview: (sourceId: string): Promise<{ cancelled: boolean }> =>
     ipcRenderer.invoke('nativeEditor:cancelPreview', sourceId),
-  nativeEditorApply: (sourceId: string, pageIndex: number, expectedSha256: string, operations: NativeEditorOperation[], previewId: string, acknowledgeEvidenceImpact?: boolean): Promise<NativeEditorApplyResult | null> =>
-    ipcRenderer.invoke('nativeEditor:apply', sourceId, pageIndex, expectedSha256, operations, previewId, acknowledgeEvidenceImpact),
+  nativeEditorApply: (sourceId: string, pageIndex: number, expectedSha256: string, operations: NativeEditorOperation[], previewId: string, acknowledgeEvidenceImpact?: boolean, toDocument?: boolean): Promise<NativeEditorApplyResult | null> =>
+    ipcRenderer.invoke('nativeEditor:apply', sourceId, pageIndex, expectedSha256, operations, previewId, acknowledgeEvidenceImpact, toDocument),
   nativeEditorContinueCopy: (sourceId: string, continueId: string): Promise<{ sourceId: string; name: string; sha256: string }> =>
     ipcRenderer.invoke('nativeEditor:continueCopy', sourceId, continueId),
   nativeEditorClose: (sourceId: string): Promise<void> =>

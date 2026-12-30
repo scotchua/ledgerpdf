@@ -1,0 +1,142 @@
+/**
+ * Editing the open document in place, headless. Synthetic data only.
+ *
+ * Covers what an edited version may change in a session (and what it may not),
+ * linked tape figures, saving over the original, and recovery after a crash.
+ *
+ *   npm run verify:document-edit
+ */
+import assert from 'node:assert/strict'
+import {
+  addMark, addSource, BINDER_SOURCE_ID, newSession, parseSession, rebindToBinder, recoverBinderAutosave,
+  replaceSourceFile, repointSourceFile, tapeSourceIdentity, toSaved, type ProbeWire, type Session
+} from '../src/renderer/src/session'
+import { binderPageOriginal, openDocumentPage } from '../src/renderer/src/edit-copy-original'
+import { locatableSources } from '../src/renderer/src/locate-original'
+import { documentFileName, firstSaveName, isPrivateDocumentFile } from '../src/shared/document-edit'
+
+const sha = (digit: string): string => digit.repeat(64)
+const uuid = '01234567-89ab-4cde-8f01-23456789abcd'
+const ORIGINAL = '/synthetic/Cash.pdf'
+const E1 = `/synthetic/.Cash.${uuid}.wpt-working.pdf`
+const E2 = `/synthetic/.Cash.${uuid.replace('0', 'f')}.wpt-working.pdf`
+
+function probe(file: string, digit: string, pages = 3): ProbeWire {
+  return {
+    path: file, n_pages: pages, outline: [],
+    pages: Array.from({ length: pages }, (_, index) => ({ index, rotate: 0, mediabox: [0, 0, 612, 792], cropbox: null })),
+    fingerprint: { sha256: sha(digit), size: 1000, mtime_ns: 1 }
+  }
+}
+const ids = (session: Session): string => session.pages.map((page) => page.id).join()
+
+// ---- names
+assert.equal(isPrivateDocumentFile(E1), true)
+assert.equal(isPrivateDocumentFile(ORIGINAL), false)
+assert.equal(documentFileName(E1), 'Cash.pdf')
+assert.equal(documentFileName(ORIGINAL), 'Cash.pdf')
+
+assert.equal(documentFileName('C:\\Clients\\.Cash.wpt-working.pdf'), 'Cash.pdf')
+for (const file of [ORIGINAL, E1, 'C:\\Synthetic\\CASH.PDF']) {
+  assert.equal(firstSaveName('Cash', [file]), 'Cash (edited).pdf', 'Save never offers the original’s own name')
+}
+assert.equal(firstSaveName('binder', ['/synthetic/Other.pdf']), 'binder.pdf')
+
+// ---- one page changed
+const opened = addSource(newSession(), probe(ORIGINAL, 'a'))
+const source = opened.sources[0]
+const marked = addMark(opened, { page: opened.pages[1].id, kind: 'tick', nx: 0.1, ny: 0.2, size: 24 }).session
+const before = JSON.stringify(marked)
+const edited = replaceSourceFile(marked, source.id, probe(E1, 'b'), [1])
+assert.equal(JSON.stringify(marked), before, 'undo must still see the old document')
+assert.equal(edited.sources[0].path, E1)
+assert.equal(edited.sources[0].name, source.name, 'the document keeps its name')
+assert.deepEqual(edited.sources[0].editedFrom, [sha('a')])
+assert.equal(ids(edited), ids(marked))
+assert.deepEqual(edited.marks, marked.marks)
+assert.deepEqual(tapeSourceIdentity(edited, edited.pages[0]), { fingerprint: sha('a'), sourceIndex: 0 })
+assert.deepEqual(tapeSourceIdentity(edited, edited.pages[1]), { fingerprint: sha('b'), sourceIndex: 1 })
+
+// A second edit keeps the first one's identity on the page it changed.
+const twice = replaceSourceFile(edited, source.id, probe(E2, 'c'), [2])
+assert.deepEqual(twice.pages.map((page) => tapeSourceIdentity(twice, page).fingerprint), [sha('a'), sha('b'), sha('c')])
+assert.deepEqual(twice.sources[0].editedFrom, [sha('a'), sha('b')])
+
+// Recognized text changes nothing a person sees, so every link stays.
+const read = replaceSourceFile(marked, source.id, probe(E1, 'b'), [])
+assert.deepEqual(read.pages.map((page) => tapeSourceIdentity(read, page).fingerprint), [sha('a'), sha('a'), sha('a')])
+
+// ---- refusals
+assert.throws(() => replaceSourceFile(marked, source.id, probe(E1, 'b', 2), [1]), /does not match/)
+assert.throws(() => replaceSourceFile(marked, source.id, probe(E1, 'a'), [1]), /does not match/)
+assert.throws(() => replaceSourceFile(marked, 'missing', probe(E1, 'b'), [1]), /does not match/)
+
+// ---- what the tools are offered
+const page = openDocumentPage(edited, edited.pages[1].id)
+assert.ok(page?.available && page.request.path === E1 && page.request.sha256 === sha('b') && page.request.sourceIndex === 1)
+assert.equal(binderPageOriginal(marked, marked.pages[1].id)?.available, true)
+const separate = binderPageOriginal(edited, edited.pages[1].id)
+assert.ok(separate && !separate.available && /changed in this document/.test(separate.reason))
+assert.equal(locatableSources(marked).length, 1)
+assert.equal(locatableSources(edited).length, 0, 'a private file is never offered as an original')
+
+// ---- saving over the original points the old bytes at the private copy
+const moved = repointSourceFile(marked, ORIGINAL, sha('a'), E1)
+assert.equal(moved.sources[0].path, E1)
+assert.equal(moved.sources[0].fingerprint?.sha256, sha('a'))
+assert.equal(repointSourceFile(edited, ORIGINAL, sha('a'), E2), edited, 'only the file that is replaced moves')
+assert.equal(repointSourceFile(marked, ORIGINAL, sha('f'), E1), marked, 'a different version does not move')
+
+// ---- saved and read again
+const saved = toSaved(edited)
+const parsed = parseSession(JSON.parse(JSON.stringify(saved)))
+assert.ok('session' in parsed)
+assert.deepEqual(parsed.session.sources[0].editedFrom, [sha('a')])
+assert.deepEqual(parsed.session.pages[1].evidenceOrigin, { fingerprint: sha('b'), sourceIndex: 1 })
+
+// ---- crash recovery: the binder was saved after the first edit, then edited again
+const WORKING = '/synthetic/.Cash (edited).wpt-working.pdf'
+const binderProbe = probe(WORKING, 'd')
+const back = rebindToBinder(saved, binderProbe, WORKING, 'Cash (edited).pdf')
+assert.equal(back.error, undefined)
+const recover = (candidate: Session, availableEdits: unknown, embedded = saved): ReturnType<typeof recoverBinderAutosave> =>
+  recoverBinderAutosave({ session: JSON.parse(JSON.stringify(toSaved(candidate))), binderMatches: true, availableEdits },
+    embedded, back.session, binderProbe, WORKING, 'Cash (edited).pdf')
+
+const lateMark = addMark(twice, { page: twice.pages[0].id, kind: 'cross', nx: 0.3, ny: 0.3, size: 24 }).session
+const whole = recover(lateMark, [E2])
+assert.ok('session' in whole && !whole.notRestored, JSON.stringify(whole))
+assert.equal(whole.session.sources[0].path, E2)
+assert.equal(whole.session.marks?.length, 2)
+
+for (const available of [[], undefined, 'nonsense', [E1]]) {
+  const partial = recover(lateMark, available)
+  assert.ok('session' in partial, JSON.stringify(partial))
+  assert.match(partial.notRestored ?? '', /text edits and recognized text since the last save/)
+  assert.equal(partial.session.marks?.length, 2, 'marks survive even when the text edit cannot')
+  assert.equal(partial.session.sources[0].id, BINDER_SOURCE_ID, 'pages come from the saved binder')
+  assert.ok(!partial.session.sources.some((entry) => entry.path === E2))
+  assert.equal(tapeSourceIdentity(partial.session, partial.session.pages[2]).fingerprint, sha('a'),
+    'the page is back to what was saved, and so is its identity')
+}
+
+// Nothing edited since the save: an ordinary recovery, with nothing to report.
+const plain = recover(addMark(edited, { page: edited.pages[0].id, kind: 'cross', nx: 0.3, ny: 0.3, size: 24 }).session, [])
+assert.ok('session' in plain && !plain.notRestored, JSON.stringify(plain))
+assert.equal(plain.session.sources[0].id, BINDER_SOURCE_ID)
+
+// The reopened binder itself was edited.
+const reopened = replaceSourceFile(back.session, BINDER_SOURCE_ID, probe(E2, 'e'), [0])
+const again = recover(reopened, [E2])
+assert.ok('session' in again && !again.notRestored, JSON.stringify(again))
+assert.equal(again.session.sources[0].path, E2)
+const lost = recover(reopened, [])
+assert.ok('session' in lost && lost.notRestored, JSON.stringify(lost))
+assert.equal(lost.session.sources[0].path, WORKING)
+assert.equal(tapeSourceIdentity(lost.session, lost.session.pages[0]).fingerprint, sha('a'))
+
+// An edited file from an unrelated document is refused, not guessed at.
+const foreign = { ...lateMark, sources: lateMark.sources.map((entry) => ({ ...entry, editedFrom: [sha('9')] })) }
+assert.ok('error' in recover(foreign, []))
+
+console.log('verify-document-edit-model: PASS')

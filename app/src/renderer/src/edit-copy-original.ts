@@ -1,4 +1,5 @@
 import type { EditCopyOriginalRequest, EditCopyRecordedOrigin } from '../../shared/edit-copy'
+import { isPrivateDocumentFile } from '../../shared/document-edit'
 import { BINDER_SOURCE_ID, sourceOf, type Session } from './session'
 
 /**
@@ -87,10 +88,34 @@ export function binderPageOriginal(session: Session, pageId: string | null | und
   if (!Number.isSafeInteger(source.nPages) || source.nPages < 1 ||
       !Number.isSafeInteger(page.index) || page.index < 0 || page.index >= source.nPages)
     return no('This page’s source page number does not fit its original PDF.')
+  if (isPrivateDocumentFile(source.path))
+    return no('This page was changed in this document, so it no longer matches its original PDF. Save a copy to send out, then choose that copy here.')
   if (page.evidenceOrigin && (page.evidenceOrigin.fingerprint !== sha256 || page.evidenceOrigin.sourceIndex !== page.index))
     return no('This page’s saved origin disagrees with its original PDF.')
   return {
     available: true, pageId, pageNumber, name: source.name, sourcePage: page.index + 1, sourcePages: source.nPages,
+    request: { path: source.path, sha256, pageCount: source.nPages, sourceIndex: page.index }
+  }
+}
+
+/**
+ * The file the page in view is read from right now: the PDF as it was opened, a
+ * reopened LedgerPDF file, or the version the last edit made. Edit PDF works on
+ * this one, so a change lands in the open document.
+ */
+export function openDocumentPage(session: Session, pageId: string | null | undefined): BinderPageOriginal | null {
+  const position = session.pages.findIndex((page) => page.id === pageId)
+  if (position < 0) return null
+  const page = session.pages[position]
+  const at = { pageId: page.id, pageNumber: position + 1 }
+  const source = sourceOf(session, page)
+  const sha256 = source?.fingerprint?.sha256
+  if (!source || !sha256 || page.index >= source.nPages)
+    return { available: false, ...at, reason: 'This page has no file LedgerPDF can check, so it cannot be edited here.' }
+  if (source.kind !== 'pdf')
+    return { available: false, ...at, reason: 'This page was not added from a PDF, so its text cannot be edited here.' }
+  return {
+    available: true, ...at, name: source.name, sourcePage: page.index + 1, sourcePages: source.nPages,
     request: { path: source.path, sha256, pageCount: source.nPages, sourceIndex: page.index }
   }
 }

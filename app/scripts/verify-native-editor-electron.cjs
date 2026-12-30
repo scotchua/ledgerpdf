@@ -272,12 +272,10 @@ async function run(win, hooks) {
   const editorChooser = "document.querySelector('.ne-header-left button')"
   const chooserFocused = `document.activeElement === ${editorChooser} && ${editorChooser} !== null`
   const openerFocused =
-    "document.activeElement.matches('.pdf-tools-trigger') && !document.querySelector('.ne-overlay') && !document.querySelector('.app').inert"
+    "document.activeElement.matches('.native-editor-trigger') && !document.querySelector('.ne-overlay') && !document.querySelector('.app').inert"
 
   async function openEditor() {
-    await evaluate("document.querySelector('.pdf-tools-trigger').focus()")
-    await pressKey('ArrowDown')
-    await until("document.activeElement.matches('.native-editor-trigger')", 'advanced editor item focused')
+    await evaluate("document.querySelector('.native-editor-trigger').focus()")
     await pressKey('Enter')
     await until("!!document.querySelector('.ne-overlay')", 'Enter opened Edit PDF')
     await until(chooserFocused, 'Choose PDF focused on open')
@@ -297,7 +295,7 @@ async function run(win, hooks) {
   await checkTabWrap()
   await pressKey('Escape')
   // The binder's own document is still being opened here, held by the test.
-  await until(openerFocused, 'Escape returned focus to PDF tools')
+  await until(openerFocused, 'Escape returned focus to Edit PDF')
   assert.equal(hooks.openedOriginals.length, 0, 'Escape closed the editor while its document was still opening')
   hooks.resumeOpening()
   for (let i = 0; i < 300 && !hooks.closedSources.length; i++) await delay(50)
