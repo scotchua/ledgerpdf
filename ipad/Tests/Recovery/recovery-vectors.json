@@ -1,0 +1,249 @@
+{
+  "source": "ipad/ROADMAP.md §4 at 6288ba8 and recovery-cases.md R1–R8",
+  "notation": "A window snapshot is [document identity, active revision or null]. An ordered steps array records actions and expected observations. Each expected alternative includes every window. Unscored fields document open choices without changing the integrity checks.",
+  "documents": {"A": "sample.pdf", "B": "sample.pdf"},
+  "revisions": {"A1": {"document": "A", "complete": true, "rows_cents": [125, -25], "stated_cents": null, "total_cents": 100, "variance_cents": null}, "A2": {"document": "A", "complete": true, "rows_cents": [440, -40, 10], "stated_cents": 400, "total_cents": 410, "variance_cents": 10}, "B1": {"document": "B", "complete": true, "rows_cents": [-80, 30], "stated_cents": 0, "total_cents": -50, "variance_cents": -50}, "A2-prefix": {"document": "A", "complete": false, "rows_cents": [440, -40], "stated_cents": 400, "total_cents": 400, "variance_cents": 0}},
+  "unscored": ["Production document identity and same-document window sharing", "Expiry lifetime, clock semantics, equality at tick 120 and deletion behavior", "Expiry recheck at activation in R6-in-flight", "Candidate visibility and availability after a mismatch or cancellation and cancellation after activation", "Durable store boundaries, format, protection, no backup, discard, purge and undo, migration and device behavior"],
+  "vectors": [
+    {
+      "id": "R1-control",
+      "initial_tick": 100,
+      "initial_windows": {"W1": ["A", null]},
+      "recoverable": ["A1"],
+      "steps": [
+        {"action": "inspect_offer", "window": "W1", "candidate": "A1", "expected": [{"status": "unchanged", "windows": {"W1": ["A", null]}}]},
+        {"action": "resume", "window": "W1", "candidate": "A1", "expected": [{"status": "restored", "windows": {"W1": ["A", "A1"]}}]}
+      ]
+    },
+    {
+      "id": "R2-replaced-before-request",
+      "initial_tick": 100,
+      "initial_windows": {"W1": ["B", "B1"]},
+      "recoverable": ["A2"],
+      "steps": [
+        {"action": "resume", "window": "W1", "candidate": "A2", "expected": [{"status": "blocked", "windows": {"W1": ["B", "B1"]}}]}
+      ]
+    },
+    {
+      "id": "R2-replaced-during-request",
+      "initial_tick": 100,
+      "initial_windows": {"W1": ["A", "A1"]},
+      "recoverable": ["A2"],
+      "steps": [
+        {"action": "begin_resume", "window": "W1", "candidate": "A2", "expected": [{"status": "unchanged", "windows": {"W1": ["A", "A1"]}}]},
+        {"action": "replace_document", "window": "W1", "replacement": ["B", "B1"], "expected": [{"status": "unchanged", "windows": {"W1": ["B", "B1"]}}]},
+        {"action": "finish_resume", "window": "W1", "candidate": "A2", "expected": [{"status": "blocked", "windows": {"W1": ["B", "B1"]}}]}
+      ]
+    },
+    {
+      "id": "R3-terminate-before-staging-replacement",
+      "initial_tick": 100,
+      "initial_windows": {"W1": ["A", null]},
+      "recoverable": ["A1"],
+      "steps": [
+        {"action": "fault_and_relaunch", "fault": "terminate-before-staging", "prior_complete": "A1", "attempted_revision": "A2", "expected": [{"status": "unchanged", "windows": {"W1": ["A", null]}}]},
+        {"action": "resume_after_fault", "window": "W1", "candidate": "A1", "expected": [{"status": "recovery_failure", "windows": {"W1": ["A", null]}}, {"status": "restored", "windows": {"W1": ["A", "A1"]}}]}
+      ]
+    },
+    {
+      "id": "R3-terminate-before-staging-first-save",
+      "initial_tick": 100,
+      "initial_windows": {"W1": ["A", null]},
+      "recoverable": [],
+      "steps": [
+        {"action": "fault_and_relaunch", "fault": "terminate-before-staging", "prior_complete": null, "attempted_revision": "A2", "expected": [{"status": "unchanged", "windows": {"W1": ["A", null]}}]},
+        {"action": "resume_after_fault", "window": "W1", "candidate": null, "expected": [{"status": "recovery_failure", "windows": {"W1": ["A", null]}}, {"status": "no_candidate", "windows": {"W1": ["A", null]}}]}
+      ]
+    },
+    {
+      "id": "R3-terminate-after-staging-replacement",
+      "initial_tick": 100,
+      "initial_windows": {"W1": ["A", null]},
+      "recoverable": ["A1"],
+      "steps": [
+        {"action": "fault_and_relaunch", "fault": "terminate-after-staging", "prior_complete": "A1", "attempted_revision": "A2", "expected": [{"status": "unchanged", "windows": {"W1": ["A", null]}}]},
+        {"action": "resume_after_fault", "window": "W1", "candidate": "A1", "expected": [{"status": "recovery_failure", "windows": {"W1": ["A", null]}}, {"status": "restored", "windows": {"W1": ["A", "A1"]}}]}
+      ]
+    },
+    {
+      "id": "R3-terminate-after-staging-first-save",
+      "initial_tick": 100,
+      "initial_windows": {"W1": ["A", null]},
+      "recoverable": [],
+      "steps": [
+        {"action": "fault_and_relaunch", "fault": "terminate-after-staging", "prior_complete": null, "attempted_revision": "A2", "expected": [{"status": "unchanged", "windows": {"W1": ["A", null]}}]},
+        {"action": "resume_after_fault", "window": "W1", "candidate": null, "expected": [{"status": "recovery_failure", "windows": {"W1": ["A", null]}}, {"status": "no_candidate", "windows": {"W1": ["A", null]}}]}
+      ]
+    },
+    {
+      "id": "R3-terminate-before-publication-replacement",
+      "initial_tick": 100,
+      "initial_windows": {"W1": ["A", null]},
+      "recoverable": ["A1"],
+      "steps": [
+        {"action": "fault_and_relaunch", "fault": "terminate-before-publication", "prior_complete": "A1", "attempted_revision": "A2", "expected": [{"status": "unchanged", "windows": {"W1": ["A", null]}}]},
+        {"action": "resume_after_fault", "window": "W1", "candidate": "A1", "expected": [{"status": "recovery_failure", "windows": {"W1": ["A", null]}}, {"status": "restored", "windows": {"W1": ["A", "A1"]}}]}
+      ]
+    },
+    {
+      "id": "R3-terminate-before-publication-first-save",
+      "initial_tick": 100,
+      "initial_windows": {"W1": ["A", null]},
+      "recoverable": [],
+      "steps": [
+        {"action": "fault_and_relaunch", "fault": "terminate-before-publication", "prior_complete": null, "attempted_revision": "A2", "expected": [{"status": "unchanged", "windows": {"W1": ["A", null]}}]},
+        {"action": "resume_after_fault", "window": "W1", "candidate": null, "expected": [{"status": "recovery_failure", "windows": {"W1": ["A", null]}}, {"status": "no_candidate", "windows": {"W1": ["A", null]}}]}
+      ]
+    },
+    {
+      "id": "R3-terminate-after-publication-replacement",
+      "initial_tick": 100,
+      "initial_windows": {"W1": ["A", null]},
+      "recoverable": ["A2"],
+      "steps": [
+        {"action": "fault_and_relaunch", "fault": "terminate-after-publication", "prior_complete": "A1", "attempted_revision": "A2", "expected": [{"status": "unchanged", "windows": {"W1": ["A", null]}}]},
+        {"action": "resume_after_fault", "window": "W1", "candidate": "A2", "expected": [{"status": "recovery_failure", "windows": {"W1": ["A", null]}}, {"status": "restored", "windows": {"W1": ["A", "A2"]}}]}
+      ]
+    },
+    {
+      "id": "R3-terminate-after-publication-first-save",
+      "initial_tick": 100,
+      "initial_windows": {"W1": ["A", null]},
+      "recoverable": ["A2"],
+      "steps": [
+        {"action": "fault_and_relaunch", "fault": "terminate-after-publication", "prior_complete": null, "attempted_revision": "A2", "expected": [{"status": "unchanged", "windows": {"W1": ["A", null]}}]},
+        {"action": "resume_after_fault", "window": "W1", "candidate": "A2", "expected": [{"status": "recovery_failure", "windows": {"W1": ["A", null]}}, {"status": "restored", "windows": {"W1": ["A", "A2"]}}]}
+      ]
+    },
+    {
+      "id": "R4-exhaustion",
+      "initial_tick": 100,
+      "initial_windows": {"W1": ["A", null]},
+      "recoverable": ["A1"],
+      "steps": [
+        {"action": "fault_and_relaunch", "fault": "synthetic-exhaustion-before-publication", "prior_complete": "A1", "attempted_revision": "A2", "expected": [{"status": "unchanged", "windows": {"W1": ["A", null]}}]},
+        {"action": "resume_after_fault", "window": "W1", "candidate": "A1", "expected": [{"status": "restored", "windows": {"W1": ["A", "A1"]}}, {"status": "recovery_failure", "windows": {"W1": ["A", null]}}]}
+      ]
+    },
+    {
+      "id": "R4-migration",
+      "initial_tick": 100,
+      "initial_windows": {"W1": ["A", null]},
+      "recoverable": ["A1"],
+      "steps": [
+        {"action": "fault_and_relaunch", "fault": "synthetic-migration-interruption-before-publication", "prior_complete": "A1", "attempted_revision": "A2", "expected": [{"status": "unchanged", "windows": {"W1": ["A", null]}}]},
+        {"action": "resume_after_fault", "window": "W1", "candidate": "A1", "expected": [{"status": "restored", "windows": {"W1": ["A", "A1"]}}, {"status": "recovery_failure", "windows": {"W1": ["A", null]}}]}
+      ]
+    },
+    {
+      "id": "R5-before-acceptance",
+      "initial_tick": 100,
+      "initial_windows": {"W1": ["A", "A1"]},
+      "recoverable": ["A2"],
+      "steps": [
+        {"action": "inspect_offer", "window": "W1", "candidate": "A2", "pause": "before-acceptance", "expected": [{"status": "unchanged", "windows": {"W1": ["A", "A1"]}}]},
+        {"action": "cancel", "window": "W1", "expected": [{"status": "cancelled", "windows": {"W1": ["A", "A1"]}}]},
+        {"action": "release_pending_completion", "window": "W1", "expected": [{"status": "unchanged", "windows": {"W1": ["A", "A1"]}}]}
+      ]
+    },
+    {
+      "id": "R5-during-preparation",
+      "initial_tick": 100,
+      "initial_windows": {"W1": ["A", "A1"]},
+      "recoverable": ["A2"],
+      "steps": [
+        {"action": "begin_resume", "window": "W1", "candidate": "A2", "pause": "during-preparation", "expected": [{"status": "unchanged", "windows": {"W1": ["A", "A1"]}}]},
+        {"action": "cancel", "window": "W1", "expected": [{"status": "cancelled", "windows": {"W1": ["A", "A1"]}}]},
+        {"action": "release_pending_completion", "window": "W1", "expected": [{"status": "unchanged", "windows": {"W1": ["A", "A1"]}}]}
+      ]
+    },
+    {
+      "id": "R5-before-activation",
+      "initial_tick": 100,
+      "initial_windows": {"W1": ["A", "A1"]},
+      "recoverable": ["A2"],
+      "steps": [
+        {"action": "begin_resume", "window": "W1", "candidate": "A2", "pause": "before-activation", "expected": [{"status": "unchanged", "windows": {"W1": ["A", "A1"]}}]},
+        {"action": "cancel", "window": "W1", "expected": [{"status": "cancelled", "windows": {"W1": ["A", "A1"]}}]},
+        {"action": "release_pending_completion", "window": "W1", "expected": [{"status": "unchanged", "windows": {"W1": ["A", "A1"]}}]}
+      ]
+    },
+    {
+      "id": "R6-before-expiry",
+      "initial_tick": 100,
+      "initial_windows": {"W1": ["A", "A1"]},
+      "recoverable": ["A2"],
+      "expiry_classifications": {"119": "eligible", "121": "expired"},
+      "steps": [
+        {"action": "resume", "window": "W1", "candidate": "A2", "tick": 119, "expected": [{"status": "restored", "windows": {"W1": ["A", "A2"]}}]}
+      ]
+    },
+    {
+      "id": "R6-expired-before-request",
+      "initial_tick": 100,
+      "initial_windows": {"W1": ["A", "A1"]},
+      "recoverable": ["A2"],
+      "expiry_classifications": {"119": "eligible", "121": "expired"},
+      "steps": [
+        {"action": "resume", "window": "W1", "candidate": "A2", "tick": 121, "expected": [{"status": "blocked", "windows": {"W1": ["A", "A1"]}}]}
+      ]
+    },
+    {
+      "id": "R6-in-flight",
+      "initial_tick": 100,
+      "initial_windows": {"W1": ["A", "A1"]},
+      "recoverable": ["A2"],
+      "expiry_classifications": {"119": "eligible", "121": "expired"},
+      "unscored": "Whether the request must recheck expiry before activation. Both outcomes are listed to check the safety invariant without grading that choice.",
+      "steps": [
+        {"action": "begin_resume", "window": "W1", "candidate": "A2", "tick": 119, "expected": [{"status": "unchanged", "windows": {"W1": ["A", "A1"]}}]},
+        {"action": "finish_resume", "window": "W1", "candidate": "A2", "tick": 121, "expected": [{"status": "restored", "windows": {"W1": ["A", "A2"]}}, {"status": "blocked", "windows": {"W1": ["A", "A1"]}}]}
+      ]
+    },
+    {
+      "id": "R7-two-windows",
+      "initial_tick": 100,
+      "initial_windows": {"W1": ["A", "A1"], "W2": ["B", null]},
+      "recoverable": ["A2", "B1"],
+      "steps": [
+        {"action": "begin_resume", "window": "W1", "candidate": "A2", "expected": [{"status": "unchanged", "windows": {"W1": ["A", "A1"], "W2": ["B", null]}}]},
+        {"action": "focus", "window": "W2", "expected": [{"status": "unchanged", "windows": {"W1": ["A", "A1"], "W2": ["B", null]}}]},
+        {"action": "resume", "window": "W2", "candidate": "B1", "expected": [{"status": "restored", "windows": {"W1": ["A", "A1"], "W2": ["B", "B1"]}}]},
+        {"action": "finish_resume", "window": "W1", "candidate": "A2", "expected": [{"status": "restored", "windows": {"W1": ["A", "A2"], "W2": ["B", "B1"]}}]}
+      ]
+    },
+    {
+      "id": "R7-cancel-first-window",
+      "initial_tick": 100,
+      "initial_windows": {"W1": ["A", "A1"], "W2": ["B", null]},
+      "recoverable": ["A2", "B1"],
+      "steps": [
+        {"action": "begin_resume", "window": "W1", "candidate": "A2", "expected": [{"status": "unchanged", "windows": {"W1": ["A", "A1"], "W2": ["B", null]}}]},
+        {"action": "focus", "window": "W2", "expected": [{"status": "unchanged", "windows": {"W1": ["A", "A1"], "W2": ["B", null]}}]},
+        {"action": "resume", "window": "W2", "candidate": "B1", "expected": [{"status": "restored", "windows": {"W1": ["A", "A1"], "W2": ["B", "B1"]}}]},
+        {"action": "cancel", "window": "W1", "expected": [{"status": "cancelled", "windows": {"W1": ["A", "A1"], "W2": ["B", "B1"]}}]},
+        {"action": "release_pending_completion", "window": "W1", "expected": [{"status": "unchanged", "windows": {"W1": ["A", "A1"], "W2": ["B", "B1"]}}]}
+      ]
+    },
+    {
+      "id": "R8-only-prefix",
+      "initial_tick": 100,
+      "initial_windows": {"W1": ["A", null]},
+      "recoverable": ["A2-prefix"],
+      "steps": [
+        {"action": "inspect_candidate", "window": "W1", "candidate": "A2-prefix", "expected": [{"status": "unchanged", "windows": {"W1": ["A", null]}}]},
+        {"action": "resume_after_fault", "window": "W1", "candidate": null, "expected": [{"status": "recovery_failure", "windows": {"W1": ["A", null]}}]}
+      ]
+    },
+    {
+      "id": "R8-with-prior-revision",
+      "initial_tick": 100,
+      "initial_windows": {"W1": ["A", null]},
+      "recoverable": ["A1", "A2-prefix"],
+      "steps": [
+        {"action": "inspect_candidate", "window": "W1", "candidate": "A2-prefix", "expected": [{"status": "unchanged", "windows": {"W1": ["A", null]}}]},
+        {"action": "resume_after_fault", "window": "W1", "candidate": "A1", "expected": [{"status": "recovery_failure", "windows": {"W1": ["A", null]}}, {"status": "restored", "windows": {"W1": ["A", "A1"]}}]}
+      ]
+    }
+  ]
+}

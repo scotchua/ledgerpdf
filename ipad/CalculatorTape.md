@@ -79,6 +79,12 @@ the same synthetic figures and verify that a balanced manual tape leaves
 the saved 250.00 exception outstanding. Inspect the exported captures for
 the selected line, its highlight and the linked comparison.
 
+## Recovery simulation
+
+Run `bash ipad/Tests/run_recovery_gate.sh` for the [Stage 4A in-memory checks](Tests/Recovery/README.md).
+The simulation uses synthetic checkpoints outside the app. The reader still
+keeps the tape only in the open session.
+
 ## Before field use
 
 - Obtain a retention decision before implementing recovery. Use protected,
