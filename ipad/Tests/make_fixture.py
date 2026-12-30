@@ -9,6 +9,11 @@ from reportlab.pdfgen.canvas import Canvas
 
 
 def make(path: Path) -> None:
+    # Independent DeviceRGB swatch for the host PDFKit thumbnail pipeline.
+    reference = Canvas(str(path) + ".red.pdf", pagesize=(612, 792), invariant=1)
+    reference.setFillColorRGB(1, 0, 0)
+    reference.rect(300, 600, 100, 20, fill=1, stroke=0)
+    reference.save()
     canvas = Canvas(str(path), pagesize=(612, 792), invariant=1)
     for index, title in enumerate(("First", "Second", "Third", "Fourth"), 1):
         canvas.setFont("Helvetica", 18)

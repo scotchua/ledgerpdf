@@ -32,7 +32,7 @@ struct ReaderFindPanel: View {
                 Spacer()
                 Button("Close", systemImage: "xmark") { onClose() }
                     .frame(minHeight: 44)
-                    .keyboardShortcut(.escape)
+                    .keyboardShortcut(.escape, modifiers: [])
                     .accessibilityIdentifier("reader.find.close")
             }
             .padding(.horizontal, 16)

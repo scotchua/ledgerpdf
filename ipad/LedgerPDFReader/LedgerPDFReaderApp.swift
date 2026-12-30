@@ -16,6 +16,7 @@ struct LedgerPDFReaderApp: App {
                 ("--reader-comments-note-fixture", "ledgerpdf-comments-note.pdf"),
                 ("--reader-ink-fixture", "ledgerpdf-ink-test.pdf"),
                 ("--reader-ink-protected-fixture", "ledgerpdf-note-protected-test.pdf"),
+                ("--reader-benchmark", "ledgerpdf-open-benchmark.pdf"),
                 ("--reader-find-fixture", "ledgerpdf-find-test.pdf"),
                 ("--reader-outline-fixture", "ledgerpdf-outline-test.pdf"),
                 ("--reader-highlight-fixture", "ledgerpdf-highlight-test.pdf"),
@@ -33,9 +34,15 @@ struct LedgerPDFReaderApp: App {
             ]
             if let (argument, filename) = fixtures.first(where: { ProcessInfo.processInfo.arguments.contains($0.0) }) {
                 let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-                ReaderView(initialDocument: folder.appendingPathComponent(filename),
+                if ProcessInfo.processInfo.arguments.contains("--reader-matrix") {
+                    ReaderView(initialDocument: folder.appendingPathComponent(filename))
+                        .environment(\.dynamicTypeSize, ProcessInfo.processInfo.arguments.contains("--matrix-large") ? .xxxLarge : .large)
+                        .preferredColorScheme(ProcessInfo.processInfo.arguments.contains("--matrix-dark") ? .dark : .light)
+                } else {
+                    ReaderView(initialDocument: folder.appendingPathComponent(filename),
                            noteTestDestination: argument.hasPrefix("--reader-note-") || argument.hasPrefix("--reader-ink-") || argument == "--reader-highlight-fixture" ? folder : nil,
                            noteTestSourceChangeOnSave: argument == "--reader-note-source-change-fixture")
+                }
             } else {
                 ReaderView()
             }

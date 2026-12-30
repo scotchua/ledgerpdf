@@ -1,10 +1,20 @@
 import SwiftUI
 
+// A disabled editor still displays evidence needed for comparison.
+private struct TapeValueStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.foregroundStyle(.primary).opacity(configuration.isPressed ? 0.7 : 1)
+    }
+}
+
 struct TapePanel: View {
     @Binding var tape: CalculatorTape
+    let docked: Bool
     let onEntry: () -> Void
     let close: () -> Void
+    @Environment(\.colorScheme) private var scheme
     @FocusState private var typing: Bool
+    @Environment(\.dynamicTypeSize) private var textSize
 
     private var status: String {
         guard let delta = tape.difference else { return "Difference" }
@@ -26,26 +36,46 @@ struct TapePanel: View {
 
     var body: some View {
         GeometryReader { bounds in
-            // Keep ordinary entry stable during keyboard transitions. Only
-            // reserve extra space when the validation message needs it.
-            let short = bounds.size.height < (tape.problem == nil ? 234 : 300)
+            // Reserve space for at least one row and the validation line.
+            // Switching modes must not depend on whether input is valid.
+            let short = bounds.size.height < (textSize >= .xxLarge ? 410 : 315)
+            // The dock has a separate variance row. Leave room for both
+            // lines of that row, a committed amount and validation feedback.
+            let columnHeight: CGFloat = short && docked ? (textSize >= .xxLarge ? 290 : 260) : 230
             VStack(spacing: 0) {
-                if !short {
-                    header
-                    comparison
-                } else {
-                    compactComparison
+                VStack(spacing: 0) {
+                    if !short {
+                        header
+                        comparison
+                    } else {
+                        VStack(spacing: 0) {
+                            compactComparison
+                            if docked {
+                                differenceRow(compact: true)
+                                    .padding(.horizontal, 12).padding(.vertical, 2)
+                            }
+                        }
+                        .accessibilityElement(children: .contain)
+                        .accessibilityLabel("Calculator Tape, session only, synthetic use")
+                        .accessibilityIdentifier("tape.heading")
+                        .background(accent.opacity(0.12))
+                    }
                 }
+                .accessibilityElement(children: .contain)
+                .accessibilitySortPriority(3)
                 ScrollViewReader { proxy in
                     ScrollView {
                         VStack(spacing: 0) {
-                            HStack {
-                                Text("LINE")
-                                Text("AMOUNT").frame(maxWidth: .infinity, alignment: .trailing)
-                                Text("RUNNING").frame(maxWidth: .infinity, alignment: .trailing)
+                            if bounds.size.height >= columnHeight {
+                                HStack {
+                                    Text("LINE")
+                                    Text("AMOUNT").frame(maxWidth: .infinity, alignment: .trailing)
+                                    Text("RUNNING").frame(maxWidth: .infinity, alignment: .trailing)
+                                }
+                                .font(.caption.bold()).foregroundStyle(.secondary)
+                                .padding(.leading, 12).padding(.trailing, 44)
+                                .padding(.vertical, short && docked ? 2 : 10)
                             }
-                            .font(.caption.bold()).foregroundStyle(.secondary)
-                            .padding(.leading, 12).padding(.trailing, 44).padding(.vertical, 10)
                             if tape.lines.isEmpty {
                                 Text("Enter an amount below. Use ± for a deduction.")
                                     .font(.subheadline).foregroundStyle(.secondary).padding()
@@ -60,19 +90,25 @@ struct TapePanel: View {
                         if count > old, let id = tape.lines.last?.id { proxy.scrollTo(id, anchor: .bottom) }
                     }
                 }
+                .accessibilityElement(children: .contain)
+                .accessibilitySortPriority(2)
                 Divider()
+                // Keep entry in a sibling group after the scrollable rows.
                 editor
+                    .accessibilityElement(children: .contain)
+                    .accessibilitySortPriority(1)
             }
+            .accessibilityElement(children: .contain)
         }
         .background(Color(uiColor: .secondarySystemGroupedBackground))
         .onChange(of: typing) { _, active in if active { onEntry() } }
     }
 
-    // Keep all three figures together above the keyboard even when there is
-    // only room for one line of controls and the editor.
+    // The drawer needs all three figures on one line. In the side panel
+    // the full variance description sits below the two comparison amounts.
     private var compactComparison: some View {
         HStack(spacing: 4) {
-            compactFigure("Calculated", tape.calculated, id: "tape.total")
+            compactFigure("Total", tape.calculated, id: "tape.total")
             Button {
                 tape.begin(.stated)
                 typing = true
@@ -80,28 +116,32 @@ struct TapePanel: View {
                 compactFigure("Stated", tape.stated, id: "tape.stated.value")
                     .contentShape(Rectangle())
             }
+            .buttonStyle(TapeValueStyle())
             .disabled(tape.editing)
             .accessibilityIdentifier("tape.stated")
-            VStack(spacing: 1) {
-                HStack(spacing: 3) {
-                    if let difference = tape.difference {
-                        Image(systemName: difference == 0 ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                            .foregroundStyle(accent).accessibilityHidden(true)
+            if !docked {
+                VStack(spacing: 1) {
+                    HStack(spacing: 3) {
+                        if let difference = tape.difference {
+                            Image(systemName: difference == 0 ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                .foregroundStyle(accent).accessibilityHidden(true)
+                        }
+                        Text(compactStatus).font(.caption)
                     }
-                    Text(compactStatus).font(.caption)
+                    Text(tape.difference.map { CalculatorTape.amount($0, signed: true) } ?? "—")
+                        .font(.subheadline.bold().monospacedDigit()).minimumScaleFactor(0.5)
+                        .accessibilityIdentifier("tape.delta")
                 }
-                Text(tape.difference.map { CalculatorTape.amount($0, signed: true) } ?? "—")
-                    .font(.subheadline.bold().monospacedDigit())
-                    .accessibilityIdentifier("tape.delta")
+                .frame(maxWidth: .infinity)
             }
-            .frame(maxWidth: .infinity)
             undoButton
             Button(action: close) {
                 Image(systemName: "xmark.circle.fill").frame(width: 44, height: 44)
             }.accessibilityLabel("Hide tape").accessibilityIdentifier("tape.close")
         }
+        .lineLimit(1)
+        .minimumScaleFactor(0.75)
         .padding(.horizontal, 6)
-        .background(accent.opacity(0.12))
     }
 
     private var compactStatus: String {
@@ -113,7 +153,8 @@ struct TapePanel: View {
         VStack(spacing: 1) {
             Text(title).font(.caption)
             Text(cents.map { CalculatorTape.amount($0) } ?? (id == "tape.total" ? "—" : "Unset"))
-                .font(.subheadline.bold().monospacedDigit()).accessibilityIdentifier(id)
+                .font(.subheadline.bold().monospacedDigit()).minimumScaleFactor(0.5)
+                .accessibilityIdentifier(id)
         }
         .frame(maxWidth: .infinity, minHeight: 44)
     }
@@ -130,6 +171,7 @@ struct TapePanel: View {
         HStack(spacing: 4) {
             VStack(alignment: .leading) {
                 Text("Calculator Tape").font(.headline).accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("tape.heading")
                 Text("Session only · Synthetic use").font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
@@ -161,23 +203,41 @@ struct TapePanel: View {
                         .monospacedDigit()
                 }.frame(minHeight: 44).contentShape(Rectangle())
             }
+            .buttonStyle(TapeValueStyle())
             .disabled(tape.editing).accessibilityIdentifier("tape.stated")
             Divider()
-            HStack {
-                if let difference = tape.difference {
-                    Image(systemName: difference == 0 ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                        .foregroundStyle(accent).accessibilityHidden(true)
-                }
-                Text(status).font(.subheadline.bold())
-                Spacer()
-                Text(tape.difference.map { CalculatorTape.amount($0, signed: true) } ?? "—")
-                    .font(.headline.monospacedDigit()).accessibilityIdentifier("tape.delta")
-            }.padding(.top, 7)
+            differenceRow(compact: false).padding(.top, 7)
         }
         .frame(maxWidth: 490)
         .padding(.horizontal, 14).padding(.vertical, 9)
         .frame(maxWidth: .infinity)
         .background(accent.opacity(0.12))
+    }
+
+    private func differenceRow(compact: Bool) -> some View {
+        let description = HStack(spacing: 4) {
+            if let difference = tape.difference {
+                Image(systemName: difference == 0 ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                    .foregroundStyle(accent).accessibilityHidden(true)
+            }
+            Text(status).font(compact ? .caption.bold() : .subheadline.bold())
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        let amount = Text(tape.difference.map { CalculatorTape.amount($0, signed: true) } ?? "—")
+            .font(.headline.monospacedDigit())
+            .lineLimit(1).minimumScaleFactor(0.65).layoutPriority(1)
+            .accessibilityIdentifier("tape.delta")
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 4) {
+                description
+                Spacer(minLength: 0)
+                amount
+            }
+            VStack(spacing: 0) {
+                description.frame(maxWidth: .infinity, alignment: .leading)
+                amount.frame(maxWidth: .infinity, alignment: .trailing)
+            }
+        }
     }
 
     private func row(_ index: Int, _ line: CalculatorTape.Line) -> some View {
@@ -194,9 +254,10 @@ struct TapePanel: View {
                         .frame(maxWidth: .infinity, alignment: .trailing)
                         .foregroundStyle(.primary.opacity(0.8))
                 }
-                .monospacedDigit().padding(.leading, 12).frame(minHeight: 48).contentShape(Rectangle())
+                .monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
+                .padding(.leading, 12).frame(minHeight: 48).contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(TapeValueStyle())
             .accessibilityLabel("Edit line \(index + 1), \(CalculatorTape.amount(line.cents)), running total \(CalculatorTape.amount(line.balance))")
             .accessibilityIdentifier("tape.edit.\(index)")
             Button(role: .destructive) { tape.remove(line.id); announceProblem() } label: {
@@ -212,7 +273,11 @@ struct TapePanel: View {
     private var editor: some View {
         VStack(spacing: 6) {
             if let problem = tape.problem {
-                Text(problem).font(.caption).foregroundStyle(.red)
+                Text(problem).font(.caption)
+                    .foregroundStyle(scheme == .dark ? Color(red: 1, green: 0.52, blue: 0.5)
+                                                     : Color(red: 0.7, green: 0.06, blue: 0.08))
+                    .minimumScaleFactor(0.8)
+                    .accessibilityIdentifier("tape.problem")
             }
             HStack(spacing: 6) {
                 if tape.target != .newLine {
@@ -233,6 +298,7 @@ struct TapePanel: View {
                 TextField("0.00", text: $tape.input)
                     .textFieldStyle(.roundedBorder).multilineTextAlignment(.trailing)
                     .font(.title3.monospacedDigit()).frame(minHeight: 44)
+                    .contentShape(Rectangle()).onTapGesture { typing = true }
                     // The iPad decimal popover intercepts Add after a
                     // hardware shortcut. Use the signed numeric keyboard.
                     .keyboardType(.numbersAndPunctuation).focused($typing)
@@ -242,7 +308,7 @@ struct TapePanel: View {
                     Button(".") { tape.input.append(".") }
                         .frame(width: 44, height: 44).accessibilityLabel("Decimal point")
                 }
-                if typing && tape.target == .newLine && tape.input.isEmpty {
+                if typing {
                     Button { typing = false } label: {
                         Image(systemName: "keyboard.chevron.compact.down").frame(width: 44, height: 44)
                     }.accessibilityLabel("Dismiss keyboard").accessibilityIdentifier("tape.done")

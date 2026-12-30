@@ -12,6 +12,11 @@ import Foundation
         var t = Tape()
         func enter(_ text: String) { t.input = text; t.submit() }
         precondition(t.calculated == nil && t.difference == nil)
+        enter("")
+        precondition(t.problem != nil)
+        t.begin(.stated)
+        precondition(t.target == .stated && t.input.isEmpty && t.problem == nil)
+        t.cancel()
         t.begin(.stated); enter("0")
         precondition(t.difference == nil && t.stated == 0)
         enter("0.10"); enter("+0.2")
@@ -25,6 +30,8 @@ import Foundation
         precondition(t.difference == 100)
         t.begin(.edit(t.lines[1].id)); enter("1.005")
         precondition(t.difference == 100 && t.problem != nil && t.input == "1.005")
+        t.input = "1.005"
+        precondition(t.problem != nil)
         enter("124.50")
         precondition(t.difference == 0)
         t.undo()

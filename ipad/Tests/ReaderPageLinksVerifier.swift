@@ -162,11 +162,14 @@ struct ReaderPageLinksVerifier {
         if CommandLine.arguments.count >= 3 {
             let tapeFile = URL(fileURLWithPath: CommandLine.arguments[2])
             let tape = try LocalPDF.open(url: tapeFile)
-            precondition(tape.sourceSHA256 == "21e12b91f35886560d68699c0417ab3ffd7bedb815866cfbb6c59a2a02da08fa",
+            precondition(tape.sourceSHA256 == "8259ce008707fa76a185f2d4ccec8b78e11c408f96072d3e0e0a06faabfc4e6e",
                          "Genuine tape fixture bytes changed")
             precondition(tape.pageCount == 2)
             let report = try await tape.pageLinks(on: 1)
-            precondition(report.rows.count >= 3)
+            precondition(report.sourceSHA256 == tape.sourceSHA256 && !report.truncated && report.omitted == 0)
+            precondition(report.rows.map(\.annotationOrdinal) == [0, 1, 2])
+            precondition(report.rows.map(\.targetPageIndex) == [1, 1, 0])
+            precondition(report.rows.allSatisfy { $0.targetMode == "FitR" })
             let stated = report.rows.filter { $0.targetMode == "FitR" && $0.targetPageIndex == 0 }
             precondition(stated.count == 1, "The genuine saved stated-total FitR link is missing")
             let area: CGRect

@@ -253,8 +253,13 @@ def make(directory: Path) -> dict[str, Path]:
             if (document_kind, page_kind) == ("valid", "valid"):
                 session_store.embed_session(pdf, session)  # the real writer
             else:
-                good = session_store._envelope_bytes(session, pdf)
-                other = session_store._envelope_bytes(build_other_session(), pdf)
+                # The two independently damaged anchors still belong to one
+                # physical binder. Mirror the writer's page stamps on both.
+                # Match the writer's 32 hex digits, with a stable namespace per fixture.
+                token = hashlib.sha256(filename.encode("utf-8")).hexdigest()[:32]
+                session_store.stamp_page_ids(pdf, [page["id"] for page in session["pages"]], token)
+                good = session_store._envelope_bytes(session, pdf, token)
+                other = session_store._envelope_bytes(build_other_session(), pdf, token)
                 data = {"valid": good, "truncated": _truncated(good), "bad_hash": _bad_hash(good),
                         "other_session": other, "noncanonical": _noncanonical_checksum(good)}
                 anchor(pdf, data[document_kind], pdf.Root, named=True)

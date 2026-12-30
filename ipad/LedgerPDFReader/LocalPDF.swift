@@ -77,6 +77,8 @@ struct InternalLink {
 
 enum LocalPDFError: Error {
     case localFileRequired
+    case missingFile
+    case encryptedPDF
     case regularFileRequired
     case fileTooLarge
     case unreadablePDF
@@ -345,12 +347,26 @@ final class LocalPDF {
         ) { coordinatedURL in
             readResult = Result { try readBoundedSnapshot(coordinatedURL) }
         }
-        if let coordinatorError { throw coordinatorError }
-        guard let readResult else { throw LocalPDFError.unreadablePDF }
-        let bytes = try readResult.get()
+        let bytes: Data
+        do {
+            if let coordinatorError {
+                // File coordination can report a generic read error for a
+                // deleted local URL. Distinguish absence from denied access
+                // without reading contents outside the coordinated snapshot.
+                _ = try FileManager.default.attributesOfItem(atPath: url.path)
+                throw coordinatorError
+            }
+            guard let readResult else { throw LocalPDFError.unreadablePDF }
+            bytes = try readResult.get()
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            throw LocalPDFError.missingFile
+        } catch let error as POSIXError where error.code == .ENOENT {
+            throw LocalPDFError.missingFile
+        }
         guard let provider = CGDataProvider(data: bytes as CFData),
-              let core = CGPDFDocument(provider), core.numberOfPages > 0,
-              !core.isEncrypted else { throw LocalPDFError.unreadablePDF }
+              let core = CGPDFDocument(provider) else { throw LocalPDFError.unreadablePDF }
+        guard !core.isEncrypted else { throw LocalPDFError.encryptedPDF }
+        guard core.numberOfPages > 0 else { throw LocalPDFError.unreadablePDF }
         let legacyNameLookupSafe = safeLegacyNameLookup(snapshot: bytes, core: core)
         guard !hasDocumentAction(core, legacyNameLookupSafe: legacyNameLookupSafe) else {
             throw LocalPDFError.unsafePDFAction
