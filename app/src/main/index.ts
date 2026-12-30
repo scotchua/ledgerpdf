@@ -20,6 +20,8 @@ import { buildAppMenuTemplate } from './app-menu'
 import {
   atomicWriteJson,
   binderRecoveryPathFor,
+  originalRecoveryPathFor,
+  recoveryOwner,
   orderRecovery,
   hideFromUser,
   isPrivateWorkingPdf,
@@ -530,16 +532,20 @@ const unfinishedOpens = new Set<string>()
 /**
  * PDFs a person opened that are not LedgerPDF files, with the bytes they held.
  * Until the first Save such a document has no file of its own, so its autosave
- * sits beside the original, under the original's name.
+ * sits beside the original, under the original's name and this installation's mark.
  */
 const openOriginals = new Map<string, string>()
 /** The autosaves of those documents this window wrote or restored. They go when the document does. */
 const originalAutosaves = new Map<string, symbol>()
 
+let owner: string | undefined
+const originalRecovery = (original: string): string =>
+  originalRecoveryPathFor(original, owner ??= recoveryOwner(path.join(app.getPath('userData'), 'recovery-owner')))
+
 async function dropOriginalAutosave(original: string): Promise<void> {
   const token = originalAutosaves.get(original)
   await orderRecovery(original, async () => {
-    const recovery = binderRecoveryPathFor(original)
+    const recovery = originalRecovery(original)
     await rm(recovery, { force: true })
     await documentEdits.recoveryRemoved(recovery)
   })
@@ -1127,7 +1133,7 @@ async function openBinderAt(target: string, window: WebContents): Promise<unknow
     // An autosave sibling means the app closed without a save. Its date proves
     // nothing: another program may have written the binder since. Hand both to the renderer and let the user choose; never silently
     // prefer one over the other.
-    const pendingAutosave = await readPendingAutosave(target, openedBytes)
+    const pendingAutosave = await readPendingAutosave(target, binderRecoveryPathFor(target), openedBytes)
 
     return {
       kind: 'binder' as const,
@@ -1153,13 +1159,12 @@ async function openBinderAt(target: string, window: WebContents): Promise<unknow
 }
 
 /** The autosave beside this document, or undefined when there is none. */
-function readPendingAutosave(target: string, openedBytes: string | undefined): Promise<unknown> {
+function readPendingAutosave(target: string, recoveryPath: string, openedBytes: string | undefined): Promise<unknown> {
   return orderRecovery(target, async () => {
     // A corrupt recovery is still recovery evidence. Hand a deliberately
     // invalid wrapper to the renderer so it stops and offers Preserve or
     // explicit Discard instead of opening normally and deleting it later.
     const unreadable = { error: 'recovery file cannot be read' }
-    const recoveryPath = binderRecoveryPathFor(target)
     let text: string
     try {
       text = await readFile(recoveryPath, 'utf8')
@@ -1957,11 +1962,8 @@ function registerIpc(): void {
     const target = openedDocumentPath(binder)
     const unsaved = !binderLocks.has(target) && !openWorkingCopies.has(target)
     if (unsaved) originalAutosaves.set(target, Symbol(target))
-    else {
-      assertAllowed(allowedOutputs, binder, 'binder path')
-      originalAutosaves.delete(target)
-    }
-    const recovery = binderRecoveryPathFor(target)
+    else assertAllowed(allowedOutputs, binder, 'binder path')
+    const recovery = unsaved ? originalRecovery(target) : binderRecoveryPathFor(target)
     // The bytes this work was built on: recovery never lands on another binder.
     const binderSha256 = unsaved ? openOriginals.get(target) : knownBinderBytes.get(target)
     const snapshot = { binder: target, savedAt: new Date().toISOString(), ...(binderSha256 ? { binderSha256 } : {}),
@@ -2115,7 +2117,8 @@ function registerIpc(): void {
     assertTrustedIpc(event)
     const target = openedDocumentPath(binder)
     if (!binderLocks.has(target) && !openWorkingCopies.has(target)) return dropOriginalAutosave(target)
-    originalAutosaves.delete(target)
+    // Saved over the original: the work done before that save is in the file now.
+    if (originalAutosaves.has(target)) await dropOriginalAutosave(target)
     await orderRecovery(target, async () => {
       await rm(binderRecoveryPathFor(target), { force: true })
       await documentEdits.recoveryRemoved(binderRecoveryPathFor(target))
@@ -2138,7 +2141,7 @@ function registerIpc(): void {
     const sha256 = await sha256OfFile(target)
     if (!sha256) throw new Error('The PDF could not be read.')
     // Work this window already agreed to discard is not offered again.
-    const pendingAutosave = originalAutosaves.has(target) ? undefined : await readPendingAutosave(target, sha256)
+    const pendingAutosave = originalAutosaves.has(target) ? undefined : await readPendingAutosave(target, originalRecovery(target), sha256)
     openOriginals.set(target, sha256)
     return { sha256, ...(pendingAutosave !== undefined ? { pendingAutosave } : {}) }
   })

@@ -270,6 +270,17 @@ def recover_unsaved(root):
         shutil.copytree(kept, folder)
         shutil.copy(root / 'unsaved-edits.json', profile / 'document-edits.json')
 
+    # Someone else opening the same PDF from a shared folder neither sees that work nor removes it.
+    crashed()
+    left = {name: digest(folder / name) for name in private(folder)}
+    assert len(left) == 2, left
+    with hidden_electron(APP, None, root / 'profile-other', {'WPT_DEV_OPEN': str(source)}) as page:
+        wait_open(page)
+        close_editor(change(page, 'Rent for March is due.', 'Rent for May is paid.'))
+        page.wait_for_timeout(3000)
+        assert len(private(folder)) == 4, private(folder)
+    assert {name: digest(folder / name) for name in private(folder)} == left
+
     crashed()
     with hidden_electron(APP, source, profile, {'WPT_DEV_RECOVERY_RESPONSE': 'recover'}) as page:
         wait_open(page)
