@@ -138,6 +138,8 @@ enum ReaderFootingReader {
         let geometryMatches: Bool
         let payloadHash: String
         let recordedGeometry: String
+        let pageToken: String?
+        let identityMetadata: [[UInt8]: SHA256.Digest]
     }
 
     static func read(snapshot: Data, sourceSHA256: String) throws -> ReaderFootingReport {
@@ -194,7 +196,7 @@ enum ReaderFootingReader {
         let actual = try geometryDigest(core)
         let outcomes = [try evaluate(documentCarrier, pageCount: pageCount, actualGeometry: actual),
                         try evaluate(pageCarrier, pageCount: pageCount, actualGeometry: actual)]
-        return assemble(outcomes, names: ["document", "page"], sourceSHA256: sourceSHA256, pageCount: pageCount)
+        return try assemble(outcomes, names: ["document", "page"], sourceSHA256: sourceSHA256, pdf: core)
     }
 
     static func digestHex(_ data: Data) -> String {
@@ -392,10 +394,25 @@ enum ReaderFootingReader {
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
+    /// Same-sized pages can change places without changing the geometry hash.
+    /// Verify the desktop writer's direct page stamps in saved order. Only
+    /// page-level navigation is supported here.
+    private static func pageStampsMatch(_ pdf: CGPDFDocument, pageIDs: [String], token: String?) throws -> Bool {
+        guard let token, isLowerHex(token, count: 32), pageIDs.count == pdf.numberOfPages else { return false }
+        for (index, id) in pageIDs.enumerated() {
+            if index & 0xFF == 0 { try Task.checkCancellation() }
+            var stamp: CGPDFStringRef?
+            guard let dictionary = pdf.page(at: index + 1)?.dictionary,
+                  CGPDFDictionaryGetString(dictionary, "WPT_Page", &stamp), let stamp, let value = text(stamp),
+                  value.utf8.elementsEqual("\(token):\(id)".utf8) else { return false }
+        }
+        return true
+    }
+
     // MARK: Envelope and session validation
 
-    private static func isLowerHex64(_ value: String) -> Bool {
-        value.utf8.count == 64 && value.utf8.allSatisfy { ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66) }
+    private static func isLowerHex(_ value: String, count: Int) -> Bool {
+        value.utf8.count == count && value.utf8.allSatisfy { ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66) }
     }
 
     private static func evaluate(_ carrier: Carrier, pageCount: Int, actualGeometry: String?) throws -> Outcome {
@@ -425,10 +442,10 @@ enum ReaderFootingReader {
               envelope.value("wpt_session_version")?.intValue == envelopeVersion else {
             return .invalid("its envelope version is unsupported")
         }
-        guard let recordedHash = envelope.value("payload_sha256")?.stringValue, isLowerHex64(recordedHash),
+        guard let recordedHash = envelope.value("payload_sha256")?.stringValue, isLowerHex(recordedHash, count: 64),
               let fingerprint = envelope.value("binder_fingerprint")?.objectValue,
               fingerprint.value("algo")?.stringValue == "page-geometry-v1",
-              let recordedGeometry = fingerprint.value("sha256")?.stringValue, isLowerHex64(recordedGeometry),
+              let recordedGeometry = fingerprint.value("sha256")?.stringValue, isLowerHex(recordedGeometry, count: 64),
               let session = envelope.value("session")?.objectValue,
               let range = document.topLevelRanges.first(where: { $0.key.utf8.elementsEqual("session".utf8) })?.range else {
             return .invalid("its envelope is incomplete")
@@ -479,10 +496,18 @@ enum ReaderFootingReader {
         }
         let geometryMatches = actualGeometry != nil && recordedGeometry == actualGeometry &&
             pages.count == pageCount
+        // The session checksum excludes these envelope fields. Compare their
+        // exact JSON values across the two copies before trusting either one.
+        var identityMetadata: [[UInt8]: SHA256.Digest] = [:]
+        for member in document.topLevelRanges where member.key.utf8.elementsEqual("page_token".utf8) ||
+            member.key.utf8.starts(with: "evidence_".utf8) {
+            identityMetadata[Array(member.key.utf8)] = raw[member.range].withUnsafeBytes { SHA256.hash(data: $0) }
+        }
         return .valid(SavedSession(
             pageIDs: pageIDs, registerPresent: registerPresent,
             findings: findings, unreadable: unreadable, truncated: truncated,
-            geometryMatches: geometryMatches, payloadHash: recordedHash, recordedGeometry: recordedGeometry))
+            geometryMatches: geometryMatches, payloadHash: recordedHash, recordedGeometry: recordedGeometry,
+            pageToken: envelope.value("page_token")?.stringValue, identityMetadata: identityMetadata))
     }
 
     /// The removal snapshot is only meaningful from the detached-finding format.
@@ -582,7 +607,8 @@ enum ReaderFootingReader {
     // MARK: Assembly
 
     private static func assemble(_ outcomes: [Outcome], names: [String], sourceSHA256: String,
-                                 pageCount: Int) -> ReaderFootingReport {
+                                 pdf: CGPDFDocument) throws -> ReaderFootingReport {
+        let pageCount = pdf.numberOfPages
         func report(_ conclusion: ReaderFootingConclusion, _ headline: String, _ notices: [String],
                     _ rows: [ReaderFootingRow] = []) -> ReaderFootingReport {
             ReaderFootingReport(sourceSHA256: sourceSHA256, pageCount: pageCount, conclusion: conclusion,
@@ -601,7 +627,8 @@ enum ReaderFootingReader {
             return report(.cannotConfirm, "Cannot confirm footing status.", failures)
         }
         if valid.count == 2 && (valid[0].payloadHash != valid[1].payloadHash ||
-                                valid[0].recordedGeometry != valid[1].recordedGeometry) {
+                                valid[0].recordedGeometry != valid[1].recordedGeometry ||
+                                valid[0].identityMetadata != valid[1].identityMetadata) {
             return report(.cannotConfirm, "Cannot confirm footing status.", [
                 "The two saved copies of the session disagree.",
                 "No jump or clean conclusion is offered."
@@ -611,7 +638,8 @@ enum ReaderFootingReader {
         var positions: [[UInt8]: [Int]] = [:]
         for (index, id) in session.pageIDs.enumerated() { positions[Array(id.utf8), default: []].append(index) }
         let pageIDsUnique = positions.values.allSatisfy { $0.count == 1 }
-        let mappingTrusted = session.geometryMatches && pageIDsUnique
+        let mappingTrusted = try (session.geometryMatches && pageIDsUnique &&
+                                  pageStampsMatch(pdf, pageIDs: session.pageIDs, token: session.pageToken))
         var idCounts: [[UInt8]: Int] = [:]
         for finding in session.findings { idCounts[Array(finding.id.utf8), default: 0] += 1 }
 
@@ -649,6 +677,9 @@ enum ReaderFootingReader {
         }
         if !pageIDsUnique {
             notices.append("The saved page list repeats a page ID. Jumps are turned off.")
+        }
+        if session.geometryMatches && pageIDsUnique && !mappingTrusted {
+            notices.append("The saved page identities could not be verified. Jumps are turned off.")
         }
         if idCounts.values.contains(where: { $0 > 1 }) {
             notices.append("Some finding IDs are repeated. Those rows cannot be opened.")

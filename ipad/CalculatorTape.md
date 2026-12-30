@@ -14,6 +14,30 @@ Set **Stated** to compare, or clear its field and choose Unset. An empty tape
 has no calculated total. The signed difference is calculated minus stated.
 A balanced calculation has no effect on saved footing exceptions.
 
+## Check a figure against its source
+
+1. Finish or cancel the current tape entry. Open **Find** with Command–F.
+2. Search for the complete amount, including any minus sign. Select the
+   particular result on the page. Two identical amounts can refer to
+   different transactions.
+3. Choose **Use in Tape**. Compare the highlight, page and surrounding text
+   with the printed figure. Choose **Add to Tape** or **Set stated total**.
+   Replacing an existing stated amount requires an explicit choice.
+4. Tap the page link to return to that occurrence. **Back** restores the
+   previous reading position. Changing the amount removes its link. Undo
+   restores the amount and link together.
+
+Only plain, unambiguous native text amounts can be linked. Enter unsupported
+formats manually after checking the sign and precision. An OCR estimate,
+a partial amount or the same occurrence twice cannot supply a second entry.
+The user confirms the printed value. The app checks the native text and its
+location within one immutable PDF snapshot. It does not independently prove
+that the text is visible or that it represents the correct transaction.
+
+Manual entries have no source link. Links live only in this window and are
+discarded along with the tape. Saved desktop evidence is unavailable for
+source jumps. A saved footing finding may still open its verified page.
+
 ## Checks
 
 From the repository root on macOS, run
@@ -42,6 +66,19 @@ The synthetic invoice amounts are 125.50 and 124.50. Entering the first
 twice against 250.00 gives +1.00. Correct the second line, then undo. Verify
 the original file hash before and after the run.
 
+For Stage 3, use a separate booted iPad simulator with empty fixture paths.
+Use the engine environment and pinned dependencies from the reader suite.
+
+```sh
+bash ipad/Tests/run_source_gate.sh "$sim_id"
+```
+
+The host verifier checks four rotations, offset crops, duplicate figures,
+edited amounts, stale revisions and Back at 1× and 2×. The UI tests use
+the same synthetic figures and verify that a balanced manual tape leaves
+the saved 250.00 exception outstanding. Inspect the exported captures for
+the selected line, its highlight and the linked comparison.
+
 ## Before field use
 
 - Obtain a retention decision before implementing recovery. Use protected,
@@ -49,10 +86,9 @@ the original file hash before and after the run.
   the source snapshot digest. Require an explicit resume or discard decision,
   expiry rules and removal of undo history. Test termination, device lock,
   offline reopen, two windows and changed bytes under an identical filename.
-- Link a confirmed row to the exact source digest, physical page index,
-  normalized CropBox region and rotation. Keep manually entered amounts
-  distinct from verified evidence. Test duplicate amounts, repeated labels,
-  cropped and rotated pages and return navigation.
+- Verify saved evidence independently across platforms, including stale
+  text and mismatched geometry. Confirm the source and destination on
+  physical devices before using links with real documents.
 - Save only to an explicitly selected, separate copy. Validate both desktop
   session anchors and schema versions, preserve unrelated content and open
   findings, and refuse ambiguous or inconsistent metadata. Reopen copies in

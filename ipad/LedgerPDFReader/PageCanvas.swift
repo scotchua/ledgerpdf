@@ -428,9 +428,10 @@ final class PDFPageCanvasView: UIView, UIScrollViewDelegate {
               scroll.bounds.width > 0, scroll.bounds.height > 0,
               scroll.zoomScale.isFinite, scroll.zoomScale > 0 else { return nil }
         let zoom = scroll.zoomScale
+        // UIScrollView's bounds origin already includes its content offset.
         let visual = CGPoint(
-            x: (scroll.contentOffset.x + scroll.bounds.midX - surface.frame.minX) / zoom,
-            y: (scroll.contentOffset.y + scroll.bounds.midY - surface.frame.minY) / zoom
+            x: (scroll.bounds.midX - surface.frame.minX) / zoom,
+            y: (scroll.bounds.midY - surface.frame.minY) / zoom
         )
         let unrotated = CGPoint(x: visual.x, y: pageSize.height - visual.y)
             .applying(page.transform(for: .cropBox).inverted())
@@ -450,6 +451,10 @@ final class PDFPageCanvasView: UIView, UIScrollViewDelegate {
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--reader-tape-gates") {
             scroll.accessibilityValue = viewportStore?.current.map { String(describing: $0.relativeZoom) }
+        } else if ProcessInfo.processInfo.arguments.contains("--reader-source-fixture") {
+            scroll.accessibilityValue = viewportStore?.current.map {
+                "\($0.pageIndex) \($0.relativeZoom) \($0.center.x) \($0.center.y) \(findHighlight.normalizedRects.count)"
+            }
         }
         #endif
     }
@@ -504,6 +509,15 @@ final class PDFPageCanvasView: UIView, UIScrollViewDelegate {
         switch anchor {
         case .page:
             zoomTo(bounds.width / pageSize.width)
+            #if DEBUG
+            if ProcessInfo.processInfo.arguments.contains("--reader-source-fixture"),
+               ProcessInfo.processInfo.arguments.contains("--reader-source-double") {
+                zoomTo(2 * bounds.width / pageSize.width)
+                position(pagePoint(CGPoint(x: crop.midX, y: crop.midY)),
+                         horizontalAt: bounds.midX, verticalAt: bounds.midY)
+                return
+            }
+            #endif
             setClampedOffset(.zero)
         case .fitRect(let raw):
             let rect = pageRect(raw)

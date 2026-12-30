@@ -10,7 +10,9 @@ private struct TapeValueStyle: ButtonStyle {
 struct TapePanel: View {
     @Binding var tape: CalculatorTape
     let docked: Bool
+    let sourceProblem: String?
     let onEntry: () -> Void
+    let onSource: (TapeSource) -> Void
     let close: () -> Void
     @Environment(\.colorScheme) private var scheme
     @FocusState private var typing: Bool
@@ -81,7 +83,7 @@ struct TapePanel: View {
                                     .font(.subheadline).foregroundStyle(.secondary).padding()
                             }
                             ForEach(Array(tape.lines.enumerated()), id: \.element.id) { index, line in
-                                row(index, line)
+                                row(index, line, short: short)
                             }
                         }.frame(maxWidth: 520)
                     }
@@ -119,17 +121,21 @@ struct TapePanel: View {
             .buttonStyle(TapeValueStyle())
             .disabled(tape.editing)
             .accessibilityIdentifier("tape.stated")
+            if let source = tape.statedSource {
+                sourceLink(source, for: "stated total", id: "tape.source.statedJump", compact: true)
+            }
             if !docked {
                 VStack(spacing: 1) {
                     HStack(spacing: 3) {
                         if let difference = tape.difference {
                             Image(systemName: difference == 0 ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                .font(.caption2)
                                 .foregroundStyle(accent).accessibilityHidden(true)
                         }
-                        Text(compactStatus).font(.caption)
+                        Text(compactStatus).font(.caption).minimumScaleFactor(0.6)
                     }
                     Text(tape.difference.map { CalculatorTape.amount($0, signed: true) } ?? "—")
-                        .font(.subheadline.bold().monospacedDigit()).minimumScaleFactor(0.5)
+                        .font(.subheadline.bold().monospacedDigit()).minimumScaleFactor(tape.statedSource == nil ? 0.5 : 0.4)
                         .accessibilityIdentifier("tape.delta")
                 }
                 .frame(maxWidth: .infinity)
@@ -153,7 +159,7 @@ struct TapePanel: View {
         VStack(spacing: 1) {
             Text(title).font(.caption)
             Text(cents.map { CalculatorTape.amount($0) } ?? (id == "tape.total" ? "—" : "Unset"))
-                .font(.subheadline.bold().monospacedDigit()).minimumScaleFactor(0.5)
+                .font(.subheadline.bold().monospacedDigit()).minimumScaleFactor(tape.statedSource == nil ? 0.5 : 0.4)
                 .accessibilityIdentifier(id)
         }
         .frame(maxWidth: .infinity, minHeight: 44)
@@ -192,19 +198,24 @@ struct TapePanel: View {
                 Text(tape.calculated.map { CalculatorTape.amount($0) } ?? "—")
                     .font(.title3.bold().monospacedDigit()).accessibilityIdentifier("tape.total")
             }
-            Button {
-                tape.begin(.stated)
-                typing = true
-            } label: {
-                HStack {
-                    Label("Stated", systemImage: "pencil")
-                    Spacer()
-                    Text(tape.stated.map { CalculatorTape.amount($0) } ?? "Unset")
-                        .monospacedDigit()
-                }.frame(minHeight: 44).contentShape(Rectangle())
+            HStack(spacing: 6) {
+                Button {
+                    tape.begin(.stated)
+                    typing = true
+                } label: {
+                    HStack {
+                        Label("Stated", systemImage: "pencil")
+                        Spacer()
+                        Text(tape.stated.map { CalculatorTape.amount($0) } ?? "Unset")
+                            .monospacedDigit()
+                    }.frame(minHeight: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(TapeValueStyle())
+                .disabled(tape.editing).accessibilityIdentifier("tape.stated")
+                if let source = tape.statedSource {
+                    sourceLink(source, for: "stated total", id: "tape.source.statedJump", compact: true)
+                }
             }
-            .buttonStyle(TapeValueStyle())
-            .disabled(tape.editing).accessibilityIdentifier("tape.stated")
             Divider()
             differenceRow(compact: false).padding(.top, 7)
         }
@@ -240,44 +251,82 @@ struct TapePanel: View {
         }
     }
 
-    private func row(_ index: Int, _ line: CalculatorTape.Line) -> some View {
-        HStack(spacing: 0) {
-            Button {
-                tape.begin(.edit(line.id))
-                typing = true
-            } label: {
-                HStack {
-                    Text("\(index + 1)").foregroundStyle(.secondary).font(.caption)
-                    Text(CalculatorTape.amount(line.cents, signed: true))
-                        .frame(maxWidth: .infinity, alignment: .trailing)
-                    Text(CalculatorTape.amount(line.balance))
-                        .frame(maxWidth: .infinity, alignment: .trailing)
-                        .foregroundStyle(.primary.opacity(0.8))
+    private func row(_ index: Int, _ line: CalculatorTape.Line, short: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 0) {
+                Button {
+                    tape.begin(.edit(line.id))
+                    typing = true
+                } label: {
+                    HStack {
+                        Text("\(index + 1)").foregroundStyle(.secondary).font(.caption)
+                        Text(CalculatorTape.amount(line.cents, signed: true))
+                            .frame(maxWidth: .infinity, alignment: .trailing)
+                        Text(CalculatorTape.amount(line.balance))
+                            .frame(maxWidth: .infinity, alignment: .trailing)
+                            .foregroundStyle(.primary.opacity(0.8))
+                    }
+                    .monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
+                    .padding(.leading, 12).frame(minHeight: 48).contentShape(Rectangle())
                 }
-                .monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
-                .padding(.leading, 12).frame(minHeight: 48).contentShape(Rectangle())
+                .buttonStyle(TapeValueStyle())
+                .accessibilityLabel("Edit line \(index + 1), \(CalculatorTape.amount(line.cents)), running total \(CalculatorTape.amount(line.balance))")
+                .accessibilityIdentifier("tape.edit.\(index)")
+                .disabled(tape.editing)
+                if short, let source = line.source {
+                    sourceLink(source, for: "line \(index + 1)", id: "tape.source.\(index)", compact: true)
+                }
+                Button(role: .destructive) { tape.remove(line.id); announceProblem() } label: {
+                    Image(systemName: "minus.circle").frame(width: 44, height: 44)
+                }.accessibilityLabel("Delete line \(index + 1)")
+                .disabled(tape.editing)
             }
-            .buttonStyle(TapeValueStyle())
-            .accessibilityLabel("Edit line \(index + 1), \(CalculatorTape.amount(line.cents)), running total \(CalculatorTape.amount(line.balance))")
-            .accessibilityIdentifier("tape.edit.\(index)")
-            Button(role: .destructive) { tape.remove(line.id); announceProblem() } label: {
-                Image(systemName: "minus.circle").frame(width: 44, height: 44)
-            }.accessibilityLabel("Delete line \(index + 1)")
+            if !short, let source = line.source {
+                sourceLink(source, for: "line \(index + 1)", id: "tape.source.\(index)", compact: false)
+                    .padding(.leading, 12)
+            }
         }
-        .disabled(tape.editing)
         .background(tape.target == .edit(line.id) ? Color.teal.opacity(0.18) : Color.clear)
         .overlay(alignment: .bottom) { Divider() }
         .id(line.id)
     }
 
+    private func sourceLink(_ source: TapeSource, for item: String, id: String, compact: Bool) -> some View {
+        let page = source.pageIndex + 1
+        return Button { onSource(source) } label: {
+            Group {
+                if compact {
+                    VStack(spacing: 1) {
+                        Image(systemName: "link")
+                        Text("p. \(page)").font(.caption2.monospacedDigit())
+                            .lineLimit(1).minimumScaleFactor(0.5)
+                    }
+                    .frame(width: 44)
+                } else {
+                    Label("Page \(page)", systemImage: "link")
+                        .font(.footnote.weight(.semibold))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
+                }
+            }
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .hoverEffect(.highlight)
+        .accessibilityLabel("Go to source for \(item), physical page \(page), \(source.text)")
+        .accessibilityIdentifier(id)
+    }
+
     private var editor: some View {
         VStack(spacing: 6) {
-            if let problem = tape.problem {
+            if let problem = tape.problem ?? sourceProblem {
                 Text(problem).font(.caption)
                     .foregroundStyle(scheme == .dark ? Color(red: 1, green: 0.52, blue: 0.5)
                                                      : Color(red: 0.7, green: 0.06, blue: 0.08))
                     .minimumScaleFactor(0.8)
-                    .accessibilityIdentifier("tape.problem")
+                    .accessibilityIdentifier(tape.problem == nil ? "tape.source.jumpError" : "tape.problem")
             }
             HStack(spacing: 6) {
                 if tape.target != .newLine {

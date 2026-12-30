@@ -15,8 +15,10 @@ struct ReaderFindPanel: View {
     let onPrevious: () -> Void
     let onNext: () -> Void
     let onHighlight: () -> Void
+    let onTape: () -> Void
     let onClose: () -> Void
 
+    @Environment(\.isEnabled) private var isEnabled
     @FocusState private var queryFocused: Bool
 
     private var matches: [OfflineFindMatch] { report?.matches ?? [] }
@@ -39,15 +41,33 @@ struct ReaderFindPanel: View {
             .padding(.top, 12)
 
             HStack(spacing: 8) {
-                TextField("Find native text", text: $query)
-                    .textFieldStyle(.roundedBorder)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .submitLabel(.search)
-                    .focused($queryFocused)
-                    .onSubmit { onReturn(query) }
-                    .frame(minHeight: 44)
-                    .accessibilityIdentifier("reader.find.query")
+                HStack(spacing: 0) {
+                    TextField("Find native text", text: $query)
+                        .textFieldStyle(.plain)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .submitLabel(.search)
+                        .focused($queryFocused)
+                        .onSubmit { onReturn(query) }
+                        .frame(minHeight: 44)
+                        .accessibilityIdentifier("reader.find.query")
+                    if !query.isEmpty {
+                        Button {
+                            query = ""
+                            queryFocused = true
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Clear search")
+                        .accessibilityIdentifier("reader.find.clear")
+                    }
+                }
+                .padding(.leading, 8)
+                .background(Color(uiColor: .systemBackground), in: RoundedRectangle(cornerRadius: 8))
                 Button("Find") { onSubmit(query) }
                     .frame(minHeight: 44)
                     .disabled(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -73,28 +93,52 @@ struct ReaderFindPanel: View {
                         .accessibilityIdentifier("reader.find.status")
                     Spacer(minLength: 0)
                 }
-                HStack(spacing: 8) {
+                HStack(spacing: 5) {
                     Button(action: onHighlight) {
-                        Label("Highlight result", systemImage: "highlighter")
-                            .frame(minWidth: 44, minHeight: 44)
+                        Image(systemName: "highlighter")
+                            .frame(width: 44, height: 44)
                             .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
                     .disabled(!hasSelection || isSearching)
+                    .accessibilityLabel("Highlight result")
                     .accessibilityHint("Preview this occurrence in a separate highlighted PDF.")
                     .accessibilityIdentifier("reader.find.highlight")
-                    Spacer()
-                    Button("Previous", systemImage: "chevron.up") { onPrevious() }
-                        .disabled(!hasSelection)
+                    Button {
+                        queryFocused = false
+                        onTape()
+                    } label: {
+                        ViewThatFits(in: .horizontal) {
+                            Label("Use in Tape", systemImage: "plus.forwardslash.minus").fixedSize()
+                            Text("Use in Tape").fixedSize(horizontal: false, vertical: true)
+                        }
+                        .font(.subheadline.weight(.semibold))
                         .frame(minHeight: 44)
-                        .accessibilityIdentifier("reader.find.previous")
-                    Button("Next", systemImage: "chevron.down") { onNext() }
-                        .disabled(matches.isEmpty)
-                        .frame(minHeight: 44)
-                        .accessibilityIdentifier("reader.find.next")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(!hasSelection || isSearching)
+                    .accessibilityLabel("Use in Tape")
+                    .accessibilityHint("Review the selected amount before linking it to Calculator Tape.")
+                    .accessibilityIdentifier("reader.find.tape")
+                    Spacer(minLength: 0)
+                    Button(action: onPrevious) {
+                        Image(systemName: "chevron.up").frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!hasSelection)
+                    .accessibilityLabel("Previous match")
+                    .accessibilityIdentifier("reader.find.previous")
+                    Button(action: onNext) {
+                        Image(systemName: "chevron.down").frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(matches.isEmpty)
+                    .accessibilityLabel("Next match")
+                    .accessibilityIdentifier("reader.find.next")
                 }
             }
-            .buttonStyle(.bordered)
-            .controlSize(.large)
             .padding(.horizontal, 16)
             .padding(.bottom, 8)
 
@@ -134,6 +178,7 @@ struct ReaderFindPanel: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Result \(index + 1) of \(matches.count), \(location(for: match)), \(match.snippet)")
+                        .accessibilityAddTraits(match.id == selectedMatchID ? .isSelected : [])
                         .accessibilityIdentifier("reader.find.result.\(index + 1)")
                     }
                     if !isSearching && report != nil && matches.isEmpty {
@@ -149,7 +194,8 @@ struct ReaderFindPanel: View {
             .accessibilityIdentifier("reader.find.results")
         }
         .background(.regularMaterial)
-        .onAppear { queryFocused = true }
+        // Reopening existing hits should leave them above the software keyboard.
+        .onAppear { if isEnabled && matches.isEmpty { queryFocused = true } }
     }
 
     private var statusText: String {

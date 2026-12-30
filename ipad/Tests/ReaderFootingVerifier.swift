@@ -111,7 +111,38 @@ struct ReaderFootingVerifier {
                      geometry.rows.allSatisfy { !$0.navigable }, "Moved pages must not be navigated to")
         let ordinary = try await open("ledgerpdf-footing-ordinary.pdf").footingExceptions()
         precondition(ordinary.conclusion == .noSession && ordinary.rows.isEmpty)
+        try await verifyPageIdentity(in: directory, viewport: viewport)
         print("ReaderFootingVerifier passed")
+    }
+
+    static func verifyPageIdentity(in directory: URL, viewport: NavigationViewport) async throws {
+        func open(_ variant: String) throws -> LocalPDF {
+            try LocalPDF.open(url: directory.appendingPathComponent("ledgerpdf-footing-\(variant).pdf"))
+        }
+        for variant in ["same-size-swap", "missing-stamp", "nonstring-stamp", "foreign-stamp", "duplicate-stamp",
+                        "insert-page", "delete-page", "legacy-no-token"] {
+            let reader = try open(variant)
+            let result = try await reader.footingExceptions()
+            precondition(result.conclusion == .outstanding && result.rows.map(\.findingID) == ["fx_1", "fx_2"], variant)
+            precondition(result.rows[0].detail.contains("$250.00") && result.rows[0].followUps.count == 1, variant)
+            precondition(result.rows.allSatisfy { !$0.navigable }, "Unverified page stamps allowed a jump: \(variant)")
+            precondition(reader.go(toFootingException: result.rows[0], in: result, from: viewport) == nil, variant)
+            precondition(reader.currentPageIndex == 0 && !reader.canGoBack, variant)
+        }
+        for variant in ["same-size-swap-empty", "legacy-no-token-empty", "token-conflict", "evidence-conflict", "future-format"] {
+            let result = try await open(variant).footingExceptions()
+            precondition(result.conclusion == .cannotConfirm && result.rows.isEmpty, variant)
+            if variant.hasSuffix("-conflict") {
+                precondition(result.notices.contains { $0.contains("disagree") }, variant)
+            }
+        }
+        for variant in ["only-document", "only-page"] {
+            let result = try await open(variant).footingExceptions()
+            precondition(result.conclusion == .outstanding && result.rows.count == 2, variant)
+            precondition(result.rows[0].location == .live(pageIndex: 2) && result.rows[0].navigable, variant)
+            precondition(!result.rows[1].navigable, variant)
+        }
+        print("Verified saved page stamps, conflicting and surviving carriers, and unsupported format")
     }
 
     static func verifyStrictJSON() throws {

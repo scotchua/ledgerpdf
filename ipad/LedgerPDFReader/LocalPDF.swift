@@ -95,6 +95,7 @@ final class LocalPDF {
 
     private let snapshot: Data
     let sourceSHA256: String
+    let tapeSessionID = UUID()
     private let sourceURL: URL
     let document: PDFDocument
     private let coreDocument: CGPDFDocument
