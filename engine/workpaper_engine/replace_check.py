@@ -23,14 +23,20 @@ def _filled(value):
 
 
 def _attached(value, follow, depth=0):
-    """The attached files under this object. `follow` also goes through references to other objects."""
+    """The attachments under this object. `follow` also goes through references to other objects.
+
+    Two attachments can hold the same bytes under different names, so each one
+    is known by its name and description as well as by the file inside it.
+    """
     if depth > MAX_DEPTH or not isinstance(value, (Array, Dictionary, Stream)):
         return set()
     found = set()
     if not isinstance(value, Array):
         files = value.get("/EF")
         if isinstance(files, Dictionary):
-            found |= {file.objgen for file in files.values()}
+            says = tuple(sorted((key, str(said)) for key, said in value.items()
+                                if not isinstance(said, (Array, Dictionary, Stream))))
+            found |= {(says, file.objgen) for file in files.values()}
     children = list(value) if isinstance(value, Array) else [
         child for key, child in value.items() if key not in ELSEWHERE]
     for child in children:

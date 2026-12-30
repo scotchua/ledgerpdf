@@ -633,6 +633,8 @@ const api = {
   notInCopy: (file: string, kept: number[]): Promise<string[]> => ipcRenderer.invoke('document:notInCopy', file, kept),
   /** The document's name while it has work no save or autosave holds, or null once it has none. */
   noteUnsavedWork: (name: string | null): void => ipcRenderer.send('document:unsavedWork', name),
+  /** The private files the open document and its undo history still read. */
+  editsInUse: (files: string[]): void => ipcRenderer.send('document:editsInUse', files),
   /** Another document took over the window. `files` are the ones it reads. */
   documentReplaced: (binder: string | null = null, files: string[] = []): void =>
     ipcRenderer.send('session:documentReplaced', binder, files),

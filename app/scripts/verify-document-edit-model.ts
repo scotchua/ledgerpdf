@@ -8,7 +8,7 @@
  */
 import assert from 'node:assert/strict'
 import {
-  addMark, addSource, BINDER_SOURCE_ID, deletePages, newSession, originalHashes, originalPagesKept, parseSession, rebindToBinder, recoverBinderAutosave,
+  addMark, addSource, BINDER_SOURCE_ID, deletePages, lineage, newSession, originalHashes, originalPagesKept, originalPaths, parseSession, rebindToBinder, recoverBinderAutosave,
   recoverOriginalAutosave, replaceSourceFile, repointSourceFile, tapeSourceIdentity, toSaved, type ProbeWire, type Session
 } from '../src/renderer/src/session'
 import { binderPageOriginal, openDocumentPage } from '../src/renderer/src/edit-copy-original'
@@ -28,6 +28,7 @@ function probe(file: string, digit: string, pages = 3): ProbeWire {
     fingerprint: { sha256: sha(digit), size: 1000, mtime_ns: 1 }
   }
 }
+const fresh0 = (): Session => addSource(newSession(), probe(ORIGINAL, 'a'))
 const ids = (session: Session): string => session.pages.map((page) => page.id).join()
 
 // ---- names
@@ -189,6 +190,28 @@ mixed(recoverBoth(onOther(both), [E1], savedAgain,
 const bothLost = recoverBoth(onOther(editedAgain), [])
 assert.ok('session' in bothLost && /text edits/.test(bothLost.notRestored ?? ''), JSON.stringify(bothLost))
 assert.ok(bothLost.session.sources.every((entry) => entry.path === WORKING))
+
+// The first edit was saved and undone, and a different one was made from the same earlier page.
+const branched = replaceSourceFile(addSource(marked, probe(OTHER, '7', 2)), marked.sources[0].id, probe(E2, 'c'), [1])
+assert.ok(!branched.sources[0].editedFrom?.includes(sha('b')), 'it does not come from the edit that was saved')
+mixed(recoverBoth(onOther(branched), [E2]), E2, 'c')
+const branchedLost = recoverBoth(onOther(branched), [])
+assert.ok('session' in branchedLost && /text edits/.test(branchedLost.notRestored ?? ''), JSON.stringify(branchedLost))
+assert.equal(branchedLost.session.marks?.length, 2, 'the mark on the other file comes back either way')
+
+// ---- where the originals were is remembered too, and never a private file
+const madeOf = [ORIGINAL, OTHER]
+const recalled = { ...savedBoth, ...lineage(savedBoth, fresh0(), both) }
+assert.deepEqual([...originalPaths(recalled)].sort(), madeOf)
+let kept = recalled
+for (let round = 0; round < 3; round++) {
+  const stored = parseSession(JSON.parse(JSON.stringify(toSaved(kept))))
+  assert.ok('session' in stored)
+  kept = rebindToBinder(stored.session, probe(WORKING, 'e', 5), WORKING, 'Second.pdf').session
+  assert.deepEqual([...(kept.originalPaths ?? [])].sort(), madeOf, 'after every save and reopen')
+}
+assert.deepEqual(originalPaths({ ...newSession(), originalPaths: ['', 7, E1, WORKING, ORIGINAL] as string[] }), [ORIGINAL])
+assert.deepEqual(lineage(newSession()), {})
 
 // ---- a saved copy still knows its originals, however often it is saved and reopened
 for (const hash of [sha('a'), sha('b'), sha('7')]) {

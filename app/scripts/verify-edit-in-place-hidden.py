@@ -314,6 +314,13 @@ def recover_unsaved(root):
         close_editor(panel)
     assert digest(source) == before and private(folder) == [] and kept(profile) == [], kept(profile)
 
+    # Recovered and then closed at once without saving: it was discarded, so it is not offered again.
+    crash.put_back()
+    with hidden_electron(APP, source, profile, {'WPT_DEV_RECOVERY_RESPONSE': 'recover'}) as page:
+        page.locator('.thumb-num').first.wait_for(timeout=60000)
+        status(page, 'Recovered unsaved changes in Rent.pdf')
+    assert kept(profile) == [], ('discarded right after recovery', kept(profile))
+
     # The PDF changed since: nothing of the old work is shown, and its pages go.
     crash.put_back()
     folder.chmod(0o700)
@@ -474,6 +481,90 @@ def removed_pages(root):
     print('PASS a file whose pages were removed is still never replaced', flush=True)
 
 
+def long_ago(root):
+    """An original is remembered after the undo history has forgotten it."""
+    folder = root / 'long-ago'
+    folder.mkdir()
+    first, second, copy = folder / 'Rent.pdf', folder / 'Lease.pdf', folder / 'Both.pdf'
+    make_source(first)
+    make_source(second)
+    before = {file: digest(file) for file in (first, second)}
+    with hidden_electron(APP, None, root / 'profile-long-ago', {
+        'WPT_DEV_OPEN': os.pathsep.join([str(first), str(second)]),
+        'WPT_DEV_BINDER_SAVE_SEQUENCE': json.dumps([str(first), str(first), str(copy)]),
+    }) as page:
+        wait_open(page)
+        thumbs = page.locator('.thumb-num')
+        expect(thumbs).to_have_count(4, timeout=30000)
+        thumbs.nth(0).click()
+        thumbs.nth(1).click(modifiers=['Shift'])
+        page.keyboard.press('Delete')
+        expect(thumbs).to_have_count(2, timeout=15000)
+        thumbs.nth(0).click()
+        for _ in range(55):
+            page.keyboard.press(']')
+        send_out(page)
+        status(page, 'That is the original PDF')
+        page.keyboard.press(f'{MOD}+s')
+        status(page, 'use Save over original')
+        page.keyboard.press(f'{MOD}+s')
+        until(page, lambda: copy.exists() and copy.stat().st_size, 'not saved')
+        status(page, 'Saved')
+    with hidden_electron(APP, copy, root / 'profile-long-ago', {
+        'WPT_DEV_BINDER_SAVE_SEQUENCE': json.dumps([str(first)]),
+    }) as page:
+        wait_open(page)
+        send_out(page)
+        status(page, 'That is the original PDF')
+    assert {file: digest(file) for file in before} == before
+    print('PASS an original is still protected after 50 more changes', flush=True)
+
+
+def given_up(root):
+    """An edit that was undone and replaced by another one leaves no private copy behind."""
+    folder, profile = root / 'given-up', root / 'profile-given-up'
+    folder.mkdir()
+    source, copy = folder / 'Rent.pdf', folder / 'Rent (edited).pdf'
+    crash = Crash(root, 'given-up', folder, profile)
+    make_source(source)
+    with hidden_electron(APP, None, profile, {
+        'WPT_DEV_OPEN': str(source), 'WPT_DEV_BINDER_SAVE_SEQUENCE': json.dumps([str(copy)]),
+    }) as page:
+        wait_open(page)
+        close_editor(change(page, 'Rent for March is due.', 'Rent for April is paid.'))
+        first, = edited_versions(profile)
+        page.keyboard.press(f'{MOD}+s')
+        until(page, lambda: copy.exists() and copy.stat().st_size, 'not saved')
+        status(page, 'Saved')
+        page.keyboard.press(f'{MOD}+z')
+        close_editor(change(page, 'Rent for March is due.', 'Rent for May is late.'))
+        wait_autosave(page, profile, folder)
+        until(page, lambda: not first.exists(), ('the edit given up is still there', edited_versions(profile)))
+        may, = edited_versions(profile)
+        # A second edit on top keeps the first, because Undo goes back to it.
+        close_editor(change(page, 'Rent for May is late.', 'Rent for June is early.'))
+        page.wait_for_timeout(3000)
+        assert may.exists() and len(edited_versions(profile)) == 2, edited_versions(profile)
+        page.keyboard.press(f'{MOD}+z')
+        page.locator('.native-editor-trigger').click()
+        panel = page.get_by_role('dialog', name='Edit PDF')
+        panel.get_by_role('button', name='Paragraph: Rent for May is late.').wait_for(timeout=60000)
+        close_editor(panel)
+        page.wait_for_timeout(2500)
+        wait_autosave(page, profile, folder)
+        crash.take()
+    crash.put_back()
+    # The saved copy has the first edit. The one made instead of it comes back.
+    with hidden_electron(APP, copy, profile, {'WPT_DEV_RECOVERY_RESPONSE': 'recover'}) as page:
+        wait_open(page)
+        page.locator('.native-editor-trigger').click()
+        panel = page.get_by_role('dialog', name='Edit PDF')
+        panel.get_by_role('button', name='Paragraph: Rent for May is late.').wait_for(timeout=60000)
+        close_editor(panel)
+    assert kept(profile) == [], kept(profile)
+    print('PASS an edit that was given up is deleted, and the one made instead survives a crash', flush=True)
+
+
 def reopened_copy(root):
     """A saved edited copy still knows its original after it is closed and opened, even twice."""
     folder, profile = root / 'reopened', root / 'profile-reopened'
@@ -502,8 +593,23 @@ def reopened_copy(root):
                 until(page, lambda: again.exists() and again.stat().st_size, 'not saved again')
                 page.wait_for_timeout(1500)
         assert digest(source) == before
+    # Another program changed the original since. It is newer work, and still the original.
+    with pikepdf.open(source, allow_overwriting_input=True) as pdf:
+        pdf.Root.Changed = True
+        pdf.save(source)
+    newer = digest(source)
+    with hidden_electron(APP, again, profile, {
+        'WPT_DEV_BINDER_SAVE_SEQUENCE': json.dumps([str(source), str(source)]),
+    }) as page:
+        wait_open(page)
+        send_out(page)
+        status(page, 'That is the original PDF')
+        page.keyboard.press('Escape')
+        page.keyboard.press(f'{MOD}+Shift+s')
+        status(page, 'use Save over original')
+    assert digest(source) == newer
     assert private(folder) == [] and kept(profile) == [], (private(folder), kept(profile))
-    print('PASS a reopened copy still protects its original', flush=True)
+    print('PASS a reopened copy still protects its original, even one changed since', flush=True)
 
 
 def main():
@@ -511,7 +617,8 @@ def main():
     with hidden_test_directory('ledgerpdf-edit-in-place-') as root:
         root = root.resolve()
         chosen = sys.argv[1:]
-        for part in (edit_and_save, replace_original, recover, recover_unsaved, say_what_was_lost, keep_original, removed_pages, reopened_copy):
+        for part in (edit_and_save, replace_original, recover, recover_unsaved, say_what_was_lost, keep_original, removed_pages,
+                     long_ago, given_up, reopened_copy):
             if not chosen or part.__name__ in chosen:
                 part(root)
 

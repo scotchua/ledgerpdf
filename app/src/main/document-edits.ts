@@ -15,6 +15,8 @@ interface Entry {
 }
 
 const SHA256 = /^[0-9a-f]{64}$/
+/** What a stopped write leaves in the app's folder: the engine's copy of a PDF, or an autosave's. */
+const UNFINISHED = /^(?:\.ledgerpdf-edit-[a-z0-9_]{8}|\.\.[0-9a-f]{64}\.wpt-recovery\.json\.\d+\.[0-9a-f-]{36}\.tmp)$/
 /** The names `create` makes. */
 const LISTED = /^\..+\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.wpt-working\.pdf$/
 
@@ -51,6 +53,8 @@ export class DocumentEdits {
   private readonly replaced = new Set<string>()
   /** Files the open document or its undo history may still read. */
   private inUse = new Set<string>()
+  /** Those the window has said it reads. A new one is not in the document until then. */
+  private shown = new Set<string>()
   /** Files the engine has not finished. Deleting one now would only let it come back. */
   private readonly writing = new Set<string>()
   /** The open document has work that no save or autosave holds. */
@@ -178,9 +182,20 @@ export class DocumentEdits {
     await this.prune()
   }
 
+  /** An undo step was given up, so the document may no longer read a file it did. `files` are all it still reads. */
+  async stillUsed(files: readonly string[]): Promise<void> {
+    const now = new Set(files.map((file) => path.resolve(file)).filter((file) => this.entries.has(file)))
+    const gone = [...this.shown].filter((file) => !now.has(file))
+    this.shown = now
+    if (!gone.length) return
+    for (const file of gone) this.inUse.delete(file)
+    await this.prune()
+  }
+
   /** Another document took over, or none did. Only `files` are still in use. */
   async keepOnly(files: readonly string[]): Promise<void> {
     this.inUse = new Set(files.map((file) => path.resolve(file)).filter((file) => this.entries.has(file)))
+    this.shown = new Set(this.inUse)
     await this.noteUnsaved(undefined).catch(() => {})
     await this.prune()
   }
@@ -204,7 +219,10 @@ export class DocumentEdits {
       }
       changed = true
     }
-    if (changed) await this.write()
+    if (!changed) return
+    await this.write()
+    // The autosave may have been the last thing that needed a file.
+    if (!replacing) void this.prune()
   }
 
   /** The autosave is gone. */
@@ -246,6 +264,7 @@ export class DocumentEdits {
       // The folder is the app's, so a file with one of its names is too, listed or not.
       for (const name of await readdir(home)) {
         const file = path.join(home, name)
+        if (UNFINISHED.test(name) && await isPlainFile(file)) await rm(file, { force: true }).catch(() => {})
         if (!LISTED.test(name) || this.entries.has(file)) continue
         const { recovery, ...rest } = listed.files.get(file) ?? {}
         // An autosave still waiting to be offered keeps its files.

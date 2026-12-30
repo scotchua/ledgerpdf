@@ -117,6 +117,7 @@ const SHAPE_WORDS: Record<string, string> = {
 const PART_WORDS: Record<string, string> = {
   stamps: 'Change the custom stamp list',
   originals: 'Change which files are protected as originals',
+  originalPaths: 'Change where the protected originals are',
   graphicAssets: 'Change the graphic stamp library',
   statusDefs: 'Change the page status choices',
   statusParts: 'Change how page statuses are drawn',

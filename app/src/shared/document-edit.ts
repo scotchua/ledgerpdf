@@ -24,6 +24,8 @@ export interface RecognizedFile {
   /** Pages that already had text, or that could not be read. */
   alreadySearchable: number
   unread: number
+  /** Scanned pages it did not get to in the time allowed. Reading again picks them up. */
+  outOfTime: number
   /** Plain words for a file that could not be read at all. */
   error?: string
 }

@@ -9,7 +9,7 @@ import {
 
 interface Dependencies {
   assertTrusted: (event: IpcMainInvokeEvent) => void
-  runEngine: (command: unknown) => Promise<{ ok: boolean; error?: string; result?: unknown }>
+  runEngine: (command: unknown, options: { timeoutMs: number }) => Promise<{ ok: boolean; error?: string; result?: unknown }>
   authorizeOriginal: (path: string) => string
   isActiveWorkingCopy: (canonical: string) => boolean
   document: DocumentFiles
@@ -27,6 +27,9 @@ interface BatchResult {
   pages?: unknown[]
   skipped?: Array<{ code?: unknown }>
 }
+
+/** Long enough for a slow computer to read this many pages. What was read by then is kept. */
+const readingSeconds = (pages: number): number => Math.min(30 * 60, 4 * 60 + 15 * pages)
 
 /** What the engine's refusal means for this file. Undefined means it only had nothing to do. */
 function reason(raw: string | undefined): string | undefined {
@@ -59,7 +62,7 @@ export function registerDocumentOcrIpc(deps: Dependencies): void {
     try {
       const out: RecognizedFile[] = []
       for (const file of files) {
-        const nothing = { from: file.path, recognized: 0, alreadySearchable: 0, unread: 0 }
+        const nothing = { from: file.path, recognized: 0, alreadySearchable: 0, unread: 0, outOfTime: 0 }
         const boundary = {
           authorizeOriginal: deps.authorizeOriginal,
           isActiveWorkingCopy: deps.isActiveWorkingCopy,
@@ -70,10 +73,13 @@ export function registerDocumentOcrIpc(deps: Dependencies): void {
           const verified = await verifyOpenDocumentOriginal(
             { path: file.path, sha256: file.sha256, pageCount: file.pageCount, sourceIndex: 0 }, boundary)
           target = await deps.document.create(verified.canonical)
+          const seconds = readingSeconds(file.pages.length)
           const res = await deps.runEngine({
             cmd: 'searchable_copy_batch', path: verified.canonical, output_path: target,
-            expected_sha256: verified.sha256, page_indices: [...new Set(file.pages)], in_place: true
-          })
+            expected_sha256: verified.sha256, page_indices: [...new Set(file.pages)], in_place: true,
+            time_limit_seconds: seconds
+            // The rest is for the last page, for checking every page it read and for writing the file.
+          }, { timeoutMs: (2 * seconds + 5 * 60) * 1000 })
           if (!res.ok) {
             await deps.document.discard([target])
             const why = reason(res.error)
@@ -91,8 +97,9 @@ export function registerDocumentOcrIpc(deps: Dependencies): void {
           await deps.document.accept(target)
           const skipped = result.skipped ?? []
           const already = skipped.filter((page) => page.code === 'ALREADY_SEARCHABLE').length
+          const outOfTime = skipped.filter((page) => page.code === 'OUT_OF_TIME').length
           out.push({ from: file.path, path: target, recognized: result.pages?.length ?? 0,
-            alreadySearchable: already, unread: skipped.length - already })
+            alreadySearchable: already, unread: skipped.length - already - outOfTime, outOfTime })
         } catch (error) {
           if (target) await deps.document.discard([target])
           out.push({ ...nothing, error: error instanceof OpenDocumentOriginalError

@@ -179,6 +179,32 @@ pdf.save(${JSON.stringify(original)})`])
     assert.equal(shown.pending(), false)
     assert.equal(await make().startUp(), undefined, 'the document was closed on purpose')
 
+    // An undo step that was given up lets go of its file. One the window has not shown yet is not judged.
+    const steps = make()
+    const [one, two] = [await save(steps), await save(steps)]
+    await steps.stillUsed([one])
+    assert.ok(existsSync(one) && existsSync(two), 'the second is on its way into the document')
+    await steps.stillUsed([one, two])
+    await steps.recoveryNames(recovery, [two])
+    await steps.stillUsed([one])
+    assert.deepEqual(steps.openEdits().map((edit) => edit.path), [one], 'no agent may read it any more')
+    assert.ok(existsSync(two), 'the last autosave still needs it')
+    await steps.recoveryNames(recovery, [one])
+    await steps.stillUsed([one])
+    await steps.discard([])
+    assert.ok(existsSync(one) && !existsSync(two), 'deleted once the next autosave is written')
+    await steps.recoveryRemoved(recovery)
+    await steps.keepOnly([])
+    assert.deepEqual(privateFiles(), [])
+
+    // What a write leaves behind when the app or the engine is stopped in the middle of it.
+    const halves = ['.ledgerpdf-edit-ab12_x9z', `..${'a'.repeat(64)}.wpt-recovery.json.4242.${randomUUID()}.tmp`]
+    const others = ['.ledgerpdf-edit-notes.pdf', 'Notes.tmp']
+    for (const file of [...halves, ...others]) await writeFile(path.join(folder, file), 'synthetic')
+    await make().startUp()
+    assert.deepEqual([...halves, ...others].filter((file) => existsSync(path.join(folder, file))), others)
+    for (const file of others) await rm(path.join(folder, file))
+
     // Nothing is deleted while something may still be reading it.
     let settle
     const waiting = make({ settled: () => new Promise((resolve) => { settle = resolve }) })
@@ -243,9 +269,10 @@ pdf.save(${JSON.stringify(original)})`])
     return JSON.parse(run.stdout)
   }
   const commands = []
+  const allowed = []
   const shared = {
     assertTrusted: () => {},
-    runEngine: async (command) => { commands.push(command); return engine(command) },
+    runEngine: async (command, options) => { commands.push(command); allowed.push(options?.timeoutMs); return engine(command) },
     authorizeOriginal: (file) => {
       if (!opened.has(file)) throw new Error('refused')
       return file
@@ -316,6 +343,13 @@ pdf.save(${JSON.stringify(original)})`])
   assert.ok(edits.owns(read.path) && opened.has(read.path))
   assert.deepEqual(commands.at(-1).page_indices, [0, 1])
   assert.equal(commands.at(-1).expected_sha256, digest(more.output))
+
+  // The engine stops by itself, well before the app would stop it and lose every page.
+  assert.ok(commands.at(-1).time_limit_seconds >= 240 && allowed.at(-1) > commands.at(-1).time_limit_seconds * 1000)
+  engine = batch({ pages: [{}], skipped: [{ code: 'OUT_OF_TIME' }] })
+  const [partly] = await call('document:recognizeText', [page(more.output)])
+  assert.deepEqual([partly.recognized, partly.unread, partly.outOfTime], [1, 0, 1])
+  await edits.discard([partly.path])
 
   const kept = privateFiles()
   engine = batch('WorkpaperError: SEARCHABLE_NO_BACKEND: No local OCR backend is available.')

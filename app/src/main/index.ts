@@ -486,8 +486,23 @@ const textList = (raw: unknown): string[] => Array.isArray(raw) ? raw.filter((it
 
 /** The PDF an edited document was made from is replaced only through Save over original. */
 const IS_ORIGINAL = 'That is the original PDF, and it was not changed. Choose a different name, or use Save over original.'
-const assertNotOriginal = (output: string, originals: string[]): Promise<void> =>
-  assertNotOneOf(output, new Set(originals), IS_ORIGINAL)
+/**
+ * `originals` can be places a saved file only remembers. One that is gone, or on
+ * a drive that is not connected, must not stop a save, so it is compared by name.
+ */
+async function assertNotOriginal(output: string, originals: string[]): Promise<void> {
+  const target = await stat(output, { bigint: true }).catch(() => null)
+  if (!target) return // nothing there to replace
+  // An edited copy can be moved together with its original.
+  const beside = [...binderLocks.keys()].flatMap((binder) => originals.map((file) =>
+    path.join(path.dirname(binder), file.split(/[\\/]/).pop() ?? '')))
+  const same = await Promise.all([...new Set([...originals, ...beside])].map(async (file) => {
+    if (file === output) return true
+    const other = await stat(file, { bigint: true }).catch(() => null)
+    return !!other && other.dev === target.dev && other.ino === target.ino
+  }))
+  if (same.includes(true)) throw new Error(IS_ORIGINAL)
+}
 
 /** Refuse a destination that is one of these files, whatever name or link leads to it. */
 async function assertNotOneOf(output: string, protectedPaths: ReadonlySet<string>, message: string): Promise<void> {
@@ -667,7 +682,7 @@ interface EngineErr {
 /** Spawn the Python engine for one bounded JSON command. */
 async function runEngine(
   command: unknown,
-  opts?: { signal?: AbortSignal; checkpointPath?: string; outputPaths?: string[] }
+  opts?: { signal?: AbortSignal; checkpointPath?: string; outputPaths?: string[]; timeoutMs?: number }
 ): Promise<EngineOk | EngineErr> {
   const engine = engineCommand()
   const result = await runJsonCommand<(EngineOk | EngineErr) & { warnings?: string }>({
@@ -678,7 +693,8 @@ async function runEngine(
     command,
     signal: opts?.signal,
     checkpointPath: opts?.checkpointPath,
-    outputPaths: opts?.outputPaths
+    outputPaths: opts?.outputPaths,
+    timeoutMs: opts?.timeoutMs
   })
   // Engine stderr on a successful call is a warning, not noise — a discarded
   // PageCopyWarning is how dropped form fields stayed invisible.
@@ -1810,8 +1826,8 @@ function registerIpc(): void {
       const replaces = agreed && agreed.ticket === ticket && agreed.windowId === mine.windowId && agreed.output === output
       // Every file the document or its undo history was made from is still the
       // person's original, whether or not a page of it is being saved now. Only
-      // Save over original may replace one. A saved binder no longer knows where
-      // its originals are, so those are recognized by what they hold.
+      // Save over original may replace one. A saved binder remembers where its
+      // originals were and what they held, and either one is enough.
       if (!(retain && (replaces || knownBinderBytes.has(output)))) {
         const { files, sha256s } = (history ?? {}) as { files?: unknown; sha256s?: unknown }
         await assertNotOriginal(output, [
@@ -2394,6 +2410,12 @@ function registerIpc(): void {
     void documentEdits.keepOnly(Array.isArray(files) ? files.filter((file) => typeof file === 'string') : [])
     if (typeof binder === 'string') unfinishedOpens.delete(path.resolve(binder))
     agentSessionCanonical.clear()
+  })
+
+  /** The private files the open document and its undo history still read. */
+  ipcMain.on('document:editsInUse', (event, files: unknown) => {
+    assertTrustedIpc(event)
+    void documentEdits.stillUsed(textList(files))
   })
 
   ipcMain.on('session:setDirty', (_e, dirty: unknown, workspaceDirty: unknown) => {

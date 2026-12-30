@@ -84,6 +84,18 @@ def test_a_file_attached_to_a_page_goes_with_that_page(tmp_path, direct):
     assert _check(tmp_path, _page_file(direct), kept_pages=[0, 1])["blocked"] == []
 
 
+def test_one_file_attached_under_two_names_is_two_attachments(tmp_path):
+    def change(pdf):
+        data = pdf.make_stream(b"synthetic")
+        for page, name in zip(pdf.pages, ("January.txt", "February.txt")):
+            page.obj.Annots = Array([pdf.make_indirect(Dictionary(
+                Type=Name.Annot, Subtype=Name.FileAttachment, Rect=Array([10, 10, 30, 30]),
+                FS=pdf.make_indirect(Dictionary(Type=Name.Filespec, F=String(name), EF=Dictionary(F=data)))))])
+    for kept in ([0], [1]):
+        assert _check(tmp_path, change, kept_pages=kept)["blocked"] == ["attached files"]
+    assert _check(tmp_path, change, kept_pages=[0, 1])["blocked"] == []
+
+
 def test_an_editable_save_keeps_a_file_attached_to_a_kept_page(tmp_path):
     from workpaper_engine.binder import export_binder
     _check(tmp_path, _page_file(False))

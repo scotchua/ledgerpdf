@@ -797,6 +797,24 @@ export function originalHashes(...sessions: Session[]): string[] {
 
 const isSha256 = (hash: unknown): hash is string => typeof hash === 'string' && /^[0-9a-f]{64}$/.test(hash)
 
+/** Where those files were. A copy LedgerPDF made for itself is not one of them. */
+export function originalPaths(...sessions: Session[]): string[] {
+  return [...new Set(sessions.flatMap((session) => [
+    ...(Array.isArray(session.originalPaths) ? session.originalPaths : []), ...session.sources.map((source) => source.path)
+  ]))].filter(isOriginalPath)
+}
+
+const isOriginalPath = (file: unknown): file is string => typeof file === 'string' && file.length > 0 && file.length <= 4096 &&
+  !/\.wpt-working\.pdf$/i.test(file)
+
+/** What a saved file or an autosave has to remember about the files it was made from. */
+export type Lineage = Pick<Session, 'originals' | 'originalPaths'>
+export function lineage(...sessions: Session[]): Lineage {
+  const originals = originalHashes(...sessions)
+  const paths = originalPaths(...sessions)
+  return { ...(originals.length ? { originals } : {}), ...(paths.length ? { originalPaths: paths } : {}) }
+}
+
 /** The pages (0-based) of one original file that are still in the document, edited or not. */
 export function originalPagesKept(session: Session, sha256: string): number[] {
   const own = new Set(session.sources.filter((source) =>
@@ -947,6 +965,8 @@ export interface Session {
    * pages from itself, so this is all that says a file beside it is an original.
    */
   originals?: string[]
+  /** Where those files were, so that one another program has changed since is still recognized. */
+  originalPaths?: string[]
   /** Monotonic id counter — keeps ids unique and stable across save/reopen. */
   seq: number
   /** User-renamed bookmarks, keyed by BookmarkNode.key. Absent = use the
@@ -1356,8 +1376,7 @@ export function rebindToBinder(
   })
 
   const { titles: _titles, bookmarkPages: _pages, bookmarks: _bookmarks, ...rest } = session
-  const originals = originalHashes(session)
-  return { session: { ...rest, ...(originals.length ? { originals } : {}), sources: [source], pages } }
+  return { session: { ...rest, ...lineage(session), sources: [source], pages } }
 }
 
 export type AutosaveRecovery =
@@ -1586,9 +1605,8 @@ function rebaseRecovery(candidate: Session, embedded: Session, rebound: Session,
     if (carried.incomplete) missing.push('changes to existing bookmarks')
     outline = carried.outline
   }
-  const originals = originalHashes(candidate, embedded, rebound)
   return {
-    session: { ...rest, ...outline, ...(originals.length ? { originals } : {}), pages, sources: [...rebound.sources,
+    session: { ...rest, ...outline, ...lineage(candidate, embedded, rebound), pages, sources: [...rebound.sources,
       ...kept.sources.filter((source) => own.has(source.id)).map((source) => ({ ...source, id: ownId(source.id) }))] },
     ...(missing.length ? { notRestored: missing.join(' and ') } : {})
   }
@@ -1611,6 +1629,9 @@ function recoverFileEdits(candidate: Session, embedded: Session, rebound: Sessio
   // Undo can also go back past the last save. The saved file was then made from the one the autosave shows.
   const undone = (source: SourceDoc, file: SourceDoc | undefined): boolean =>
     !!source.fingerprint && !!file?.editedFrom?.includes(source.fingerprint.sha256)
+  // Or it went back and a different edit was made. Both then come from the same earlier version.
+  const tied = (source: SourceDoc, file: SourceDoc | undefined): boolean => !!file && (undone(source, file) ||
+    !!source.editedFrom?.some((earlier) => earlier === file.fingerprint?.sha256 || file.editedFrom?.includes(earlier)))
   const edited = new Set(candidate.sources.filter((source) => {
     const files = [embedded, rebound].map((baseline) => savedAs(baseline, source))
     return used.has(source.id) && !files.some((file) => file && sameSourceFile(source, file)) &&
@@ -1619,10 +1640,8 @@ function recoverFileEdits(candidate: Session, embedded: Session, rebound: Sessio
   if (!edited.size) return { session: candidate, whole: false }
 
   // A file nobody can tie to the saved binder is refused, even one that is still there.
-  const related = (source: SourceDoc): boolean => [embedded, rebound].some((baseline) => {
-    const file = savedAs(baseline, source)
-    return !!file && (!!source.editedFrom?.includes(file.fingerprint?.sha256 ?? '') || undone(source, file))
-  })
+  const related = (source: SourceDoc): boolean =>
+    [embedded, rebound].some((baseline) => tied(source, savedAs(baseline, source)))
   const editedIds = new Set([...edited].map((source) => source.id))
   const saved = (page: BinderPage): boolean => [embedded, rebound].some((baseline) =>
     baseline.pages.some((other) => other.id === page.id))
@@ -1646,7 +1665,7 @@ function recoverFileEdits(candidate: Session, embedded: Session, rebound: Sessio
       return file ? [{ source: file, baseline }] : []
     })
     if (!saves.length) continue
-    const from = saves.find((one) => source.editedFrom?.includes(one.source.fingerprint?.sha256 ?? '') || undone(source, one.source))
+    const from = saves.find((one) => tied(source, one.source))
     if (!from) return { error: 'its pages cannot be matched to the saved binder' }
     restored.set(source.id, from)
   }
@@ -4759,6 +4778,7 @@ export function parseSession(raw: unknown): { session: Session } | { error: stri
         : s.calculatorMemoryCents !== undefined ? MEMORY_SESSION_VERSION
         : usesGraphicStamps(s) ? GRAPHIC_SESSION_VERSION : TEXT_SESSION_VERSION,
       ...(Array.isArray(s.originals) ? { originals: [...new Set(s.originals.filter(isSha256))] } : {}),
+      ...(Array.isArray(s.originalPaths) ? { originalPaths: [...new Set(s.originalPaths.filter(isOriginalPath))] } : {}),
       ...(s.graphicAssets ? { graphicAssets: s.graphicAssets } : {}),
       ...(s.graphicStamps ? { graphicStamps: s.graphicStamps } : {}),
       ...(exceptions?.success ? { footingExceptions: exceptions.data } : {}),

@@ -152,7 +152,8 @@ import {
   parseSession,
   parseAmount,
   recoverBinderAutosave,
-  originalHashes,
+  lineage,
+  type Lineage,
   originalPagesKept,
   recoverOriginalAutosave,
   keepKnownPages,
@@ -286,9 +287,17 @@ export default function App(): React.JSX.Element {
   }, [session.sources])
   /** The binder PDF being edited. The document itself, not a companion file. */
   const [binderPath, setBinderPath] = useState<string | null>(null)
-  /** The PDF this document was opened from, until it is saved over. Only a person's word replaces it. */
   /** The document whose autosave this window wrote, so only that one is removed. */
   const autosavedBinder = useRef<string | null>(null)
+  /**
+   * Every file this document was ever made from. The undo history forgets after
+   * 50 changes, and a page can be removed, but neither makes an original safe to
+   * replace.
+   */
+  const madeFrom = useRef<Lineage>({})
+  const remembering = (entry: Session): Session =>
+    ({ ...entry, ...lineage(entry, { ...newSession(), ...madeFrom.current }, ...past.current, ...future.current) })
+  /** The PDF this document was opened from, until it is saved over. Only a person's word replaces it. */
   const [openedOriginal, setOpenedOriginal] = useState<{ path: string; sha256: string; recovered?: true } | null>(null)
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [currentId, setCurrentId] = useState<string | null>(null)
@@ -915,12 +924,16 @@ export default function App(): React.JSX.Element {
   const footingStore = useMemo(() => ({
     read: () => liveRefs.current.session,
     commit: (base: Session, next: Session): boolean => {
-      flushSync(() => setSession((prev) => (prev === base ? next : prev)))
-      if (liveRefs.current.session !== next) return false
-      tapeGesture.current = null
-      past.current = [...past.current.slice(-49), base]
-      future.current = []
-      return true
+      // The history changes together with the document, as in `apply`: what runs
+      // when the document changes reads both.
+      flushSync(() => setSession((prev) => {
+        if (prev !== base) return prev
+        tapeGesture.current = null
+        past.current = [...past.current.slice(-49), base]
+        future.current = []
+        return next
+      }))
+      return liveRefs.current.session === next
     }
   }), [])
   /**
@@ -1164,6 +1177,8 @@ export default function App(): React.JSX.Element {
   const keepRecovered = (crash: RecoveredOriginal): void => {
     setOpenedOriginal({ path: crash.path, sha256: crash.sha256, recovered: true })
     autosavedBinder.current = crash.path
+    // From here on it is this window's work, so choosing Discard right away discards it.
+    void window.wpt.autosaveBinder(crash.path, remembering(crash.session)).catch(() => {})
   }
 
   const importPaths = useCallback(
@@ -1614,8 +1629,10 @@ export default function App(): React.JSX.Element {
       if ('error' in applied) return setStatus(`No text was added. ${applied.error}`)
       const read = sum((result) => result.recognized)
       const unread = sum((result) => result.unread)
+      const later = sum((result) => result.outOfTime)
       setStatus(`Text recognized on ${read} page${read === 1 ? '' : 's'}. It is an estimate, so check figures against the page.` +
         (unread ? ` ${unread} page${unread === 1 ? '' : 's'} could not be read.` : '') +
+        (later ? ` Time ran out before ${later} more page${later === 1 ? '' : 's'}. Run it again to read ${later === 1 ? 'it' : 'them'}.` : '') +
         (failed ? ` ${failures.length === 1 ? 'One file was' : `${failures.length} files were`} skipped. ${failed}` : '') + pictures + ` ${MOD}Z to undo.`)
     } catch (error) {
       setStatus(`No text was added. ${plainError(error, 'The scanned pages could not be read.')}`)
@@ -2834,6 +2851,21 @@ export default function App(): React.JSX.Element {
    */
   // Until the first Save, a PDF that was opened keeps its autosave under its own name.
   const autosaveHome = binderPath ?? openedOriginal?.path ?? null
+  const editsShown = useRef('')
+  useLayoutEffect(() => {
+    madeFrom.current = lineage({ ...newSession(), ...madeFrom.current }, session)
+    // A redo that was given up, or a step older than the undo history, no longer needs its private file.
+    // Whatever is changing the document finishes first, so its history is complete when it is read here.
+    const timer = window.setTimeout(() => {
+      const edits = [...new Set([liveRefs.current.session, ...past.current, ...future.current]
+        .flatMap((entry) => entry.sources.map((source) => source.path)).filter((file) => file.endsWith('.wpt-working.pdf')))].sort()
+      const shown = edits.join('\n')
+      if (shown === editsShown.current) return
+      editsShown.current = shown
+      window.wpt.editsInUse(edits)
+    }, 0)
+    return () => window.clearTimeout(timer)
+  }, [session])
   /** The document exactly as it was opened: there is no work in it to keep. */
   const untouched = useRef<string | null>(null)
   const autosaveFailed = useRef(false)
@@ -2863,7 +2895,7 @@ export default function App(): React.JSX.Element {
     }
     const timer = window.setTimeout(() => {
       autosavedBinder.current = autosaveHome
-      void window.wpt.autosaveBinder(autosaveHome, session).then(() => {
+      void window.wpt.autosaveBinder(autosaveHome, remembering(session)).then(() => {
         autosaveFailed.current = false
         if (liveRefs.current.session === session) window.wpt.noteUnsavedWork(null)
       }, () => {
@@ -2901,15 +2933,16 @@ export default function App(): React.JSX.Element {
       setBusy(true)
       setStatus(flatten ? 'Preparing copy…' : 'Saving…')
       try {
+        const kept = remembering(target)
         const res = await window.wpt.exportBinder(
-          toExportSpec(target, out, { pageCounts, flatten, embedSession: !flatten,
+          toExportSpec(kept, out, { pageCounts, flatten, embedSession: !flatten,
             includeVariance: includeTapeVariance,
             ...(flatten && bookmarkIndexPreviewId ? { bookmarkIndexPreviewId } : {}),
             ...(accessible ? { accessible: true, ...(accessibleMeta ? { accessibleMeta } : {}) } : {}) }),
           ticket,
           {
-            files: [...new Set([target, ...past.current, ...future.current].flatMap((entry) => entry.sources.map((source) => source.path)))],
-            sha256s: originalHashes(target, ...past.current, ...future.current)
+            files: kept.originalPaths ?? [],
+            sha256s: kept.originals ?? []
           }
         )
         if (res.ok) {
@@ -3148,6 +3181,8 @@ export default function App(): React.JSX.Element {
       liveRefs.current.documentId = liveDocumentId.current
       past.current = []
       future.current = []
+      madeFrom.current = {}
+      editsShown.current = ''
       lastSaved.current = clean ? JSON.stringify(next) : `${JSON.stringify(next)} `
       workingSourceOwner.current = path
       setSession(next)

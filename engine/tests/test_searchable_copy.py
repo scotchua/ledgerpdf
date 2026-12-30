@@ -589,6 +589,31 @@ def test_in_place_a_page_that_cannot_take_text_does_not_end_the_run(tmp_path, mo
         assert str(pdf.pages[bad].obj.Resources.Font[target.FONT_NAME].BaseFont) == '/Courier'
 
 
+def test_in_place_keeps_what_it_read_when_time_runs_out(tmp_path, monkeypatch):
+    source, output = tmp_path/'open.pdf', tmp_path/'out.pdf'
+    _multi_fixture(source, 4)
+    clock = [0.0]
+    monkeypatch.setattr(target.time, 'monotonic', lambda: clock[0])
+
+    def slow(*_):
+        clock[0] += 40
+        return _words()
+    result = _in_place(monkeypatch, source, output, slow, time_limit_seconds=60)
+    assert [page['page_index'] for page in result['pages']] == [0, 1]
+    assert [(entry['page_index'], entry['code']) for entry in result['skipped']] == [(2, 'OUT_OF_TIME'), (3, 'OUT_OF_TIME')]
+    with pikepdf.open(output) as pdf:
+        assert [target.MARKER in page.obj for page in pdf.pages] == [True, True, False, False]
+    # The next run goes on from there, and always gets at least one page further.
+    again = _in_place(monkeypatch, output, tmp_path/'again.pdf', slow, time_limit_seconds=0)
+    assert [page['page_index'] for page in again['pages']] == [2]
+
+    def nothing(*_):
+        clock[0] += 40
+        target._refuse('READ_FAILED', 'synthetic')
+    with pytest.raises(target.SearchableRefusal, match='SEARCHABLE_READ_FAILED'):
+        _in_place(monkeypatch, source, tmp_path/'none.pdf', nothing, time_limit_seconds=0)
+
+
 def test_in_place_keeps_the_page_limit(tmp_path, monkeypatch):
     source, output = tmp_path/'long.pdf', tmp_path/'out.pdf'
     with pikepdf.new() as pdf:

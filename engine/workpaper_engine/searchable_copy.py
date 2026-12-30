@@ -13,6 +13,7 @@ import json
 import math
 from pathlib import Path
 import tempfile
+import time
 
 import pikepdf
 from pikepdf import Array, Dictionary, Name, Stream, String
@@ -517,9 +518,12 @@ def searchable_copy_batch(command):
 
     `in_place` is the desktop app reading the document it has open. It accepts
     any document the editor accepts, up to the usual page limit, and one page that
-    cannot be read is reported instead of ending the run.
+    cannot be read is reported instead of ending the run. After
+    `time_limit_seconds` it starts no further page and keeps what it has read.
     """
     in_place = command.get('in_place') is True
+    limit = command.get('time_limit_seconds') if in_place else None
+    started, tried = time.monotonic(), False
     target = command.get('output_path')
     if not isinstance(target, str):
         _refuse('WRITE_FAILED', 'Choose a new output PDF path.')
@@ -547,6 +551,9 @@ def searchable_copy_batch(command):
         pinned_reader = None
         for idx in indices:
             label = labels[idx]
+            if limit is not None and tried and time.monotonic() - started > limit:
+                skipped.append({'page_index': idx, 'label': label, 'code': 'OUT_OF_TIME'})
+                continue
             try:
                 geom, doc, rendered_page = _page_preflight(pdf, data, idx, page_count)
             except SearchableRefusal as exc:
@@ -560,6 +567,7 @@ def searchable_copy_batch(command):
                     raise
                 skipped.append({'page_index': idx, 'label': label, 'code': 'PAGE_FAILED'})
                 continue
+            tried = True
             try:
                 if pinned_backend is None:
                     problems = []
@@ -603,7 +611,7 @@ def searchable_copy_batch(command):
             codes = {entry['code'] for entry in skipped}
             if 'NO_BACKEND' in codes:
                 _refuse('NO_BACKEND', 'No local OCR backend is available.')
-            if 'READ_FAILED' in codes:
+            if codes & {'READ_FAILED', 'OUT_OF_TIME'}:
                 _refuse('READ_FAILED', 'The local OCR program failed or took too long on the scanned pages.')
             if codes == {'ALREADY_SEARCHABLE'}:
                 _refuse('ALREADY_SEARCHABLE', 'Every page already has searchable text.')
