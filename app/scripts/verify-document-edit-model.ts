@@ -8,7 +8,7 @@
  */
 import assert from 'node:assert/strict'
 import {
-  addMark, addSource, BINDER_SOURCE_ID, newSession, parseSession, rebindToBinder, recoverBinderAutosave,
+  addMark, addSource, BINDER_SOURCE_ID, deletePages, newSession, originalHashes, originalPagesKept, parseSession, rebindToBinder, recoverBinderAutosave,
   recoverOriginalAutosave, replaceSourceFile, repointSourceFile, tapeSourceIdentity, toSaved, type ProbeWire, type Session
 } from '../src/renderer/src/session'
 import { binderPageOriginal, openDocumentPage } from '../src/renderer/src/edit-copy-original'
@@ -154,6 +154,60 @@ const undoneKept = recoverBinderAutosave(
   savedTwice, backTwice.session, binderProbe, WORKING, 'Cash (edited).pdf')
 assert.ok('session' in undoneKept && !undoneKept.notRestored, JSON.stringify(undoneKept))
 assert.equal(undoneKept.session.sources[0].path, E1)
+
+// ---- one file of the binder edited or undone past the save, the other unchanged
+const OTHER = '/synthetic/Other.pdf'
+const both = addSource(edited, probe(OTHER, '7', 2))
+const savedBoth = toSaved(both)
+const bothProbe = probe(WORKING, 'd', 5)
+const backBoth = rebindToBinder(savedBoth, bothProbe, WORKING, 'Cash (edited).pdf')
+assert.equal(backBoth.error, undefined)
+const recoverBoth = (candidate: Session, availableEdits: string[], embedded = savedBoth, reopened = backBoth.session) =>
+  recoverBinderAutosave({ session: JSON.parse(JSON.stringify(toSaved(candidate))), binderMatches: true, availableEdits },
+    embedded, reopened, bothProbe, WORKING, 'Cash (edited).pdf')
+const mixed = (result: ReturnType<typeof recoverBinderAutosave>, file: string, own: string): void => {
+  assert.ok('session' in result && !result.notRestored, JSON.stringify(result))
+  const { session } = result
+  assert.equal(ids(session), ids(both), 'every page is back in its place')
+  assert.deepEqual(session.pages.map((entry) => session.sources.find((one) => one.id === entry.source)?.path),
+    [file, file, file, WORKING, WORKING], 'edited pages from their own file, the others from the saved binder')
+  assert.deepEqual(session.pages.map((entry) => entry.index), [0, 1, 2, 3, 4])
+  assert.equal(session.marks?.length, 2)
+  assert.equal(tapeSourceIdentity(session, session.pages[1]).fingerprint, sha(own))
+  assert.equal(tapeSourceIdentity(session, session.pages[3]).fingerprint, sha('7'))
+  assert.ok('session' in parseSession(JSON.parse(JSON.stringify(toSaved(session)))))
+}
+const onOther = (session: Session): Session =>
+  addMark(session, { page: session.pages[3].id, kind: 'cross', nx: 0.3, ny: 0.3, size: 24 }).session
+const editedAgain = replaceSourceFile(both, both.sources[0].id, probe(E2, 'c'), [1])
+mixed(recoverBoth(onOther(editedAgain), [E2]), E2, 'c')
+// Undo back to the first edit, after the second one was saved.
+const savedAgain = toSaved(editedAgain)
+mixed(recoverBoth(onOther(both), [E1], savedAgain,
+  rebindToBinder(savedAgain, bothProbe, WORKING, 'Cash (edited).pdf').session), E1, 'b')
+// The edited file is gone: its pages are as they were saved, and that is said.
+const bothLost = recoverBoth(onOther(editedAgain), [])
+assert.ok('session' in bothLost && /text edits/.test(bothLost.notRestored ?? ''), JSON.stringify(bothLost))
+assert.ok(bothLost.session.sources.every((entry) => entry.path === WORKING))
+
+// ---- a saved copy still knows its originals, however often it is saved and reopened
+for (const hash of [sha('a'), sha('b'), sha('7')]) {
+  assert.ok(originalHashes(savedBoth).includes(hash) && originalHashes(backBoth.session).includes(hash))
+  const stored = parseSession(JSON.parse(JSON.stringify(toSaved(backBoth.session))))
+  assert.ok('session' in stored)
+  const second = rebindToBinder(stored.session, probe(WORKING, 'e', 5), WORKING, 'Second.pdf').session
+  assert.ok(originalHashes(second).includes(hash), 'after a second save and reopen')
+  const recovered = recoverBoth(onOther(editedAgain), [E2])
+  assert.ok('session' in recovered && originalHashes(recovered.session).includes(hash), 'after recovery')
+}
+assert.deepEqual(originalHashes({ ...newSession(), originals: ['x', 7, sha('a')] as string[] }), [sha('a')], 'a damaged list is not trusted')
+assert.equal(firstSaveName('Rent', ['/synthetic/Rent.pdf']), 'Rent (edited).pdf')
+
+// ---- which of the original's pages are still in the document
+assert.deepEqual(originalPagesKept(both, sha('a')), [0, 1, 2], 'an edited page is still the original’s')
+assert.deepEqual(originalPagesKept(deletePages(both, [both.pages[1].id]), sha('a')), [0, 2])
+assert.deepEqual(originalPagesKept(both, sha('7')), [0, 1])
+assert.deepEqual(originalPagesKept(both, sha('9')), [])
 
 // ---- crash before the first Save
 const fresh = addSource(newSession(), probe(ORIGINAL, 'a'))

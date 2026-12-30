@@ -336,9 +336,11 @@ facts are ours to state and be held to.
 - **FTC Safeguards Rule (16 CFR Part 314) and the WISP it requires.**
   *To consider:* how a local tool fits the written information security program
   you maintain, and which controls it supplies against which it leaves to you.
-  *The facts:* binders, working copies and recovery files sit in the engagement
-  folder you chose rather than a temp directory or a vendor's storage, owner-only
-  on POSIX and inheriting folder permissions on Windows. The app does not encrypt
+  *The facts:* binders, their working copies and their recovery files sit in the
+  engagement folder you chose rather than a temp directory or a vendor's storage,
+  owner-only on POSIX and inheriting folder permissions on Windows. Pages you
+  edit, and unsaved work on a PDF you have not saved yet, are kept in the app's
+  own data folder under your user account until you close the document. The app does not encrypt
   files itself, enforce retention, or provide access control or administration.
   IRS Pubs 4557 and 5708 are useful starting points.
 - **Circular 230 (31 CFR Part 10).** *To consider:* how you supervise

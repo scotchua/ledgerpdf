@@ -598,3 +598,50 @@ def test_in_place_keeps_the_page_limit(tmp_path, monkeypatch):
     with pytest.raises(target.SearchableRefusal, match='SEARCHABLE_TOO_MANY_PAGES'):
         _in_place(monkeypatch, source, output, page_indices=[0])
     assert not output.exists()
+
+
+def _reader(text='SCAN'):
+    return lambda png: ([{'t': text, 'conf': 90.0, 'box': [0.2, 0.2, 0.3, 0.23]}], None)
+
+
+@pytest.mark.parametrize('bad', [0, 1, 2])
+def test_in_place_one_page_that_cannot_be_drawn_does_not_end_the_run(tmp_path, monkeypatch, bad):
+    source, output = tmp_path/'open.pdf', tmp_path/'out.pdf'
+    _multi_fixture(source, 3)
+    drawn, render = [], target.pdfium.PdfPage.render
+
+    def broken(self, *args, **options):
+        if options.get('draw_annots') is False:
+            drawn.append(1)
+            if len(drawn) - 1 == bad:
+                raise target.pdfium.PdfiumError('synthetic')
+        return render(self, *args, **options)
+    monkeypatch.setattr(target.pdfium.PdfPage, 'render', broken)
+    monkeypatch.setattr(target, '_backends', lambda *_: [('tesseract', _reader())])
+    command = {'path': str(source), 'output_path': str(output)}
+    result = target.searchable_copy_batch({**command, 'in_place': True})
+    assert [page['page_index'] for page in result['pages']] == [index for index in range(3) if index != bad]
+    assert [(page['page_index'], page['code']) for page in result['skipped']] == [(bad, 'PAGE_FAILED')]
+    with target.pdfium.PdfDocument(str(output)) as made:
+        for index in range(3):
+            assert ('SCAN' in made[index].get_textpage().get_text_range()) is (index != bad)
+
+
+@pytest.mark.parametrize('problem, code', [
+    ('OCR timed out', 'READ_FAILED'), ('OCR failed: synthetic', 'READ_FAILED'), ('tesseract not found', 'NO_BACKEND')])
+def test_only_a_missing_program_is_reported_as_missing(tmp_path, monkeypatch, problem, code):
+    source, output = tmp_path/'open.pdf', tmp_path/'out.pdf'
+    _multi_fixture(source, 2)
+    monkeypatch.setattr(target, '_backends', lambda *_: [('tesseract', lambda png: ([], problem))])
+    for in_place in (True, False):
+        with pytest.raises(target.SearchableRefusal, match=f'SEARCHABLE_{code}:'):
+            target.searchable_copy_batch({'path': str(source), 'output_path': str(output), 'in_place': in_place})
+    assert not output.exists()
+
+
+def test_a_reader_that_is_not_there_is_missing_not_failing(tmp_path, monkeypatch):
+    from PIL import Image
+    png = tmp_path/'page.png'
+    Image.new('L', (10, 10), 255).save(png)
+    monkeypatch.setenv('WPT_TESSERACT', str(tmp_path/'no-such-program'))
+    assert target.ocr._tesseract_pass(str(png)) == ([], target.ocr.NOT_INSTALLED)

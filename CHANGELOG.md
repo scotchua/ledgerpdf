@@ -12,7 +12,7 @@ Versioning once a stable compatibility promise is published.
   you, with Undo and Redo, and you save when you are done.
 - **Read scans in the open document.** **Recognize text in scans (OCR)** adds
   searchable text to every scanned page without making a separate file. Pages
-  look the same, and one page that cannot be read no longer stops the rest. It
+  look the same, and a page or file that cannot be read no longer stops the rest. It
   reads PDFs of up to 500 pages.
 - **Save keeps your original.** The first Save of a PDF you opened suggests a
   separate "(edited)" file in the same folder. **Save over original…** is a new
@@ -20,11 +20,14 @@ Versioning once a stable compatibility promise is published.
   file after you opened it. Undo still works afterward. It also refuses when the
   original is digitally signed or has attached files, layers, a password or a
   dynamic form, which a saved LedgerPDF file cannot keep. Saving a separate copy
-  of such a file says what the copy does not have. No other command, including
-  **Save a copy to send out**, can replace the original.
+  of such a file says what the copy does not have. No other command can replace
+  an original, including **Save**, **Save As** and **Save a copy to send out**. A
+  saved file remembers its originals, so this holds after you reopen it too.
 - **Unsaved edits survive a crash.** If LedgerPDF stops before the first Save of
-  a PDF you opened, opening that PDF again offers your work back. Anything that
-  could not be kept is named.
+  a PDF you opened, opening that PDF again offers your work back, even from a
+  folder you can only read. LedgerPDF says so if your last changes could not be
+  kept. Edited pages wait in LedgerPDF's own data folder, not beside your file,
+  and are deleted when you close the document.
 - **LedgerPDF says when Tesseract is missing.** Reading a scan on a computer
   without it used to point to a setting or show an engine code.
 - **Crop pages in the open binder.** Crop page… (PDF tools, the Pages menu, or
@@ -119,6 +122,8 @@ Versioning once a stable compatibility promise is published.
   Tools sheet.
 ### Fixed
 
+- **A PDF in a folder you can only read opens.** Opening one from the desktop or
+  the Open button used to fail, because LedgerPDF tried to lock it first.
 - On a small window the message at the bottom could break into one-letter lines
   and cover most of the page. It now takes a row of its own when it needs one.
 - **Unsaved work is no longer dropped without asking.** Closing or choosing another

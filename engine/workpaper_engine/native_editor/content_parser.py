@@ -823,28 +823,12 @@ def validate_editable_pdf(pdf: pikepdf.Pdf) -> bool:
             "UNSUPPORTED_XFA",
             "Dynamic XFA forms are not supported for native PDF editing.",
         )
-    from ..comment_status_copy import has_signed_field
-    if has_signed_field(pdf):
+    from ..comment_status_copy import has_signature
+    if has_signature(pdf):
         raise NativeEditRefusal(
             "UNSUPPORTED_SIGNED",
-            "Signed PDFs cannot be edited natively without invalidating digital signatures.",
+            "PDFs with a digital signature or a signature field cannot be edited natively.",
         )
-    for page in pdf.pages:
-        for annot in page.obj.get(Name("/Annots"), []):
-            if isinstance(annot, Dictionary) and annot.get(Name("/Subtype")) == Name("/Widget"):
-                if annot.get(Name("/FT")) == Name("/Sig"):
-                    raise NativeEditRefusal(
-                        "UNSUPPORTED_SIGNED",
-                        "PDFs containing digital signature fields cannot be edited natively.",
-                    )
-    for obj in pdf.objects:
-        if isinstance(obj, (Dictionary, Stream)) and (
-            Name("/ByteRange") in obj or obj.get(Name("/Type")) == Name("/Sig")
-        ):
-            raise NativeEditRefusal(
-                "UNSUPPORTED_SIGNED",
-                "Signed PDFs cannot be edited natively without invalidating digital signatures.",
-            )
 
     mark_info = root.get(Name("/MarkInfo"))
     is_marked = isinstance(mark_info, Dictionary) and bool(mark_info.get(Name("/Marked"), False))

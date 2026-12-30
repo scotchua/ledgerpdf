@@ -1,23 +1,21 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { copyFile, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { copyFile, lstat, mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { constants, createReadStream, existsSync, realpathSync } from 'node:fs'
 import path from 'node:path'
 import { documentFileName } from '../shared/document-edit'
 
-/** What one run of the app wrote down about a private file, so the next run can clean up after a crash. */
+/** What one run of the app wrote down about a private file, so the next run knows whether to keep it. */
 interface Entry {
   /** The autosave that needs this file, if one named it. */
   recovery?: string
-  /** The bytes this app wrote. A later run deletes the file only if it still holds them. */
+  /** The bytes this app wrote. Missing when it stopped before the file was finished. */
   sha256?: string
   /** The file the person opened that this one was made from. */
   origin?: string
-  /** The open document shows this file, and nothing on disk would bring it back after a crash. */
-  unsaved?: boolean
 }
 
 const SHA256 = /^[0-9a-f]{64}$/
-/** The names `create` makes. A binder's working copy has no id and is never listed. */
+/** The names `create` makes. */
 const LISTED = /^\..+\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.wpt-working\.pdf$/
 
 async function sha256(file: string): Promise<string | undefined> {
@@ -30,33 +28,43 @@ async function sha256(file: string): Promise<string | undefined> {
   }
 }
 
+/** Whether this is a file itself, not a link to one somewhere else. */
+async function isPlainFile(file: string): Promise<boolean> {
+  try { return (await lstat(file)).isFile() } catch { return false }
+}
+
 /**
  * The private files the open document is made of once it has been edited.
  *
  * They hold client pages, so none may outlive the document. A file stays while
  * the open document or its undo history uses it, or while an autosave names it.
- * Everything else is deleted. A list on disk names them all, because a crash
- * gives this run no chance to delete anything: the next start does it.
+ * Everything else is deleted, at the next start if a crash prevented it.
+ *
+ * They all live in one folder that belongs to the app, and nothing outside that
+ * folder is ever deleted or offered back. The list beside them says what each
+ * one is for. It is an ordinary file that could be damaged or changed, so it
+ * never decides by itself what belongs to LedgerPDF.
  */
 export class DocumentEdits {
   private readonly entries = new Map<string, Entry>()
-  /** Files this run made itself, so their bytes need no second look before they are deleted. */
-  private readonly mine = new Set<string>()
+  /** Files in the folder that are no longer the ones this app wrote there. They are left alone. */
+  private readonly replaced = new Set<string>()
   /** Files the open document or its undo history may still read. */
   private inUse = new Set<string>()
   /** Files the engine has not finished. Deleting one now would only let it come back. */
   private readonly writing = new Set<string>()
+  /** The open document has work that no save or autosave holds. */
+  private unsaved: string | undefined
   private ledger: Promise<unknown> = Promise.resolve()
   private cleaning: Promise<unknown> = Promise.resolve()
 
   constructor(private readonly options: {
     /** Where the list of private files is kept. */
     ledger: () => string
-    /** Used when a document's own folder cannot be written to. */
-    fallbackDir: () => string
+    /** The app's own folder for them. */
+    dir: () => string
     /** Resolves once nothing that began earlier can still be reading these files. */
     settled?: () => Promise<unknown>
-    hide?: (file: string) => Promise<void>
   }) {}
 
   /** Whether this file belongs to the open document. Takes a native canonical path. */
@@ -64,14 +72,22 @@ export class DocumentEdits {
     return this.entries.has(path.resolve(file))
   }
 
-  /** Whether anything is left that has to be deleted before the app may quit. */
+  /** Whether anything is left that has to be cleaned up before the app may quit. */
   pending(): boolean {
-    return this.entries.size > 0
+    return this.unsaved !== undefined || [...this.entries.keys()].some((file) => !this.replaced.has(file))
+  }
+
+  /** The folder, made if it is missing. A link in its place would lead somewhere the app does not own. */
+  private async home(): Promise<string> {
+    const dir = this.options.dir()
+    await mkdir(dir, { recursive: true, mode: 0o700 })
+    if (!(await lstat(dir)).isDirectory()) throw new Error('LedgerPDF could not use its folder for edited pages.')
+    return realpathSync.native(dir)
   }
 
   private async write(): Promise<void> {
     const file = this.options.ledger()
-    const text = JSON.stringify({ files: Object.fromEntries(this.entries) })
+    const text = JSON.stringify({ files: Object.fromEntries(this.entries), ...(this.unsaved ? { unsaved: this.unsaved } : {}) })
     const work = this.ledger.then(async () => {
       await mkdir(path.dirname(file), { recursive: true })
       const next = `${file}.next`
@@ -82,45 +98,31 @@ export class DocumentEdits {
     return work
   }
 
-  private async read(): Promise<Map<string, Entry>> {
-    const out = new Map<string, Entry>()
+  private async read(home: string): Promise<{ files: Map<string, Entry>; unsaved?: string }> {
+    const files = new Map<string, Entry>()
     try {
-      const raw = JSON.parse(await readFile(this.options.ledger(), 'utf8')) as { files?: Record<string, Entry> }
+      const raw = JSON.parse(await readFile(this.options.ledger(), 'utf8')) as { files?: Record<string, Entry>; unsaved?: unknown }
       for (const [file, entry] of Object.entries(raw.files ?? {})) {
-        if (!path.isAbsolute(file) || !LISTED.test(path.basename(file))) continue
-        out.set(path.resolve(file), {
+        if (path.dirname(file) !== home || !LISTED.test(path.basename(file))) continue
+        files.set(file, {
           ...(typeof entry?.recovery === 'string' ? { recovery: entry.recovery } : {}),
           ...(typeof entry?.sha256 === 'string' && SHA256.test(entry.sha256) ? { sha256: entry.sha256 } : {}),
-          ...(typeof entry?.origin === 'string' ? { origin: entry.origin } : {}),
-          ...(entry?.unsaved === true ? { unsaved: true } : {})
+          ...(typeof entry?.origin === 'string' ? { origin: entry.origin } : {})
         })
       }
-    } catch { /* no list yet, or an unreadable one: there is nothing this run may delete */ }
-    return out
+      return { files, ...(typeof raw.unsaved === 'string' && raw.unsaved ? { unsaved: raw.unsaved } : {}) }
+    } catch {
+      return { files } // no list yet, or an unreadable one
+    }
   }
 
-  /**
-   * A new name for a private file beside `near`, listed before it exists. The
-   * document's own folder is used so that an agent approved for the folder can
-   * read the open document, the same as a binder's working copy.
-   */
-  async create(near: string, name = documentFileName(near)): Promise<string> {
+  /** A new name for a private file made from `near`, listed before it exists. */
+  async create(near: string): Promise<string> {
+    const name = documentFileName(near)
     const stem = path.basename(name, path.extname(name)).replace(/^\.+/, '').slice(0, 80) || 'document'
-    const file = `.${stem}.${randomUUID()}.wpt-working.pdf`
-    let dir = path.dirname(path.resolve(near))
-    try {
-      dir = realpathSync.native(dir)
-      const probe = path.join(dir, `.${randomUUID()}.wpt-write-test`)
-      await writeFile(probe, '', { flag: 'wx' })
-      await rm(probe, { force: true })
-    } catch {
-      await mkdir(this.options.fallbackDir(), { recursive: true, mode: 0o700 })
-      dir = realpathSync.native(this.options.fallbackDir())
-    }
-    const target = path.join(dir, file)
+    const target = path.join(await this.home(), `.${stem}.${randomUUID()}.wpt-working.pdf`)
     const from = path.resolve(near)
     this.entries.set(target, { origin: this.entries.get(from)?.origin ?? from })
-    this.mine.add(target)
     this.inUse.add(target)
     this.writing.add(target)
     await this.write()
@@ -129,7 +131,6 @@ export class DocumentEdits {
 
   /** Call once the engine has written the file. */
   async written(file: string): Promise<void> {
-    await this.options.hide?.(file)
     const target = path.resolve(file)
     const bytes = await sha256(target)
     const entry = this.entries.get(target)
@@ -142,27 +143,16 @@ export class DocumentEdits {
     if (!this.inUse.has(target)) await this.prune()
   }
 
-  /** The files a person opened that these were made from. */
-  origins(files: readonly string[]): string[] {
-    return [...new Set(files.flatMap((file) => this.entries.get(path.resolve(file))?.origin ?? []))]
+  /** Each private file of the open document and its undo history, with the file a person opened that it was made from. */
+  openEdits(): Array<{ path: string; origin: string }> {
+    return [...this.entries].flatMap(([file, { origin }]) => origin && this.inUse.has(file) ? [{ path: file, origin }] : [])
   }
 
-  /**
-   * The document now shows these edits and no save or autosave holds them yet.
-   * If this run ends here, the next one can at least say what was lost.
-   */
-  async noteUnsaved(files: readonly string[]): Promise<void> {
-    const shown = new Set(files.map((file) => path.resolve(file)))
-    let changed = false
-    for (const [file, entry] of this.entries) {
-      // One whose autosave could not be written stays unsaved.
-      const unsaved = shown.has(file) && (!entry.recovery || entry.unsaved === true)
-      if (unsaved === (entry.unsaved === true)) continue
-      const { unsaved: _was, ...rest } = entry
-      this.entries.set(file, unsaved ? { ...rest, unsaved } : rest)
-      changed = true
-    }
-    if (changed) await this.write()
+  /** The open document has work nothing on disk holds yet, or no longer does. A crash now is reported at the next start. */
+  async noteUnsaved(name: string | undefined): Promise<void> {
+    if (this.unsaved === name) return
+    this.unsaved = name
+    await this.write()
   }
 
   /** Copy a file the document was opened from, so it can be replaced on disk. */
@@ -191,6 +181,7 @@ export class DocumentEdits {
   /** Another document took over, or none did. Only `files` are still in use. */
   async keepOnly(files: readonly string[]): Promise<void> {
     this.inUse = new Set(files.map((file) => path.resolve(file)).filter((file) => this.entries.has(file)))
+    await this.noteUnsaved(undefined).catch(() => {})
     await this.prune()
   }
 
@@ -203,14 +194,14 @@ export class DocumentEdits {
     const named = new Set(files.map((file) => path.resolve(file)))
     let changed = false
     for (const [file, entry] of this.entries) {
-      if (replacing && !named.has(file)) continue
-      const { recovery: held, unsaved, ...rest } = entry
-      const next: Entry = named.has(file)
-        // Until the autosave is on disk, nothing would bring this file back.
-        ? { ...rest, recovery, ...(unsaved && replacing ? { unsaved } : {}) }
-        : held === recovery ? { ...rest, ...(unsaved ? { unsaved } : {}) } : entry
-      if (next.recovery === held && next.unsaved === unsaved) continue
-      this.entries.set(file, next)
+      if (named.has(file)) {
+        if (entry.recovery === recovery) continue
+        this.entries.set(file, { ...entry, recovery })
+      } else {
+        if (replacing || entry.recovery !== recovery) continue
+        const { recovery: _gone, ...rest } = entry
+        this.entries.set(file, rest)
+      }
       changed = true
     }
     if (changed) await this.write()
@@ -223,8 +214,9 @@ export class DocumentEdits {
   }
 
   /**
-   * The files an autosave needs that are still exactly what it recorded. Only a
-   * file this installation listed counts, never one the autosave merely names.
+   * The files an autosave needs that are still exactly what this app wrote. The
+   * autosave only asks: the file has to be in the app's own folder, listed for
+   * this autosave, and hold the bytes that both of them recorded.
    */
   async available(recovery: string, sources: unknown): Promise<string[]> {
     const out: string[] = []
@@ -233,43 +225,55 @@ export class DocumentEdits {
       const expected = fingerprint?.sha256
       if (typeof file !== 'string' || typeof expected !== 'string' || !SHA256.test(expected)) continue
       const target = path.resolve(file)
-      if (this.entries.get(target)?.recovery === recovery && await sha256(target) === expected) out.push(target)
+      const entry = this.entries.get(target)
+      if (entry?.recovery === recovery && entry.sha256 === expected && await isPlainFile(target) &&
+        await sha256(target) === expected) out.push(target)
     }
     return out
   }
 
   /**
    * At start, before anything opens: delete what a crash left behind. Returns the
-   * names of documents whose last edits no autosave holds, so they can be reported.
+   * name of a document whose last changes no save or autosave holds, so it can
+   * be reported once.
    */
-  async startUp(): Promise<string[]> {
-    for (const [file, entry] of await this.read()) if (!this.entries.has(file)) this.entries.set(file, entry)
-    const lost = new Set<string>()
-    for (const [file, entry] of this.entries) {
-      if (entry.unsaved) lost.add(documentFileName(entry.origin ?? file))
-      const { unsaved: _unsaved, recovery, ...rest } = entry
-      // An autosave still waiting to be offered keeps its files.
-      this.entries.set(file, { ...rest, ...(recovery && existsSync(recovery) ? { recovery } : {}) })
-    }
+  async startUp(): Promise<string | undefined> {
+    let lost: string | undefined
+    try {
+      const home = await this.home()
+      const listed = await this.read(home)
+      lost = listed.unsaved
+      // The folder is the app's, so a file with one of its names is too, listed or not.
+      for (const name of await readdir(home)) {
+        const file = path.join(home, name)
+        if (!LISTED.test(name) || this.entries.has(file)) continue
+        const { recovery, ...rest } = listed.files.get(file) ?? {}
+        // An autosave still waiting to be offered keeps its files.
+        this.entries.set(file, { ...rest, ...(recovery && existsSync(recovery) ? { recovery } : {}) })
+      }
+      await this.write()
+    } catch { /* the folder cannot be used now: edits will say so, and the next start tries again */ }
     await this.prune()
-    return [...lost]
+    return lost
   }
 
   private prune(): Promise<void> {
     const work = this.cleaning.then(async () => {
-      const unused = (): string[] => [...this.entries]
-        .filter(([file, entry]) => !entry.recovery && !this.inUse.has(file) && !this.writing.has(file)).map(([file]) => file)
+      const unused = (): string[] => [...this.entries].filter(([file, entry]) =>
+        !entry.recovery && !this.inUse.has(file) && !this.writing.has(file) && !this.replaced.has(file)).map(([file]) => file)
       if (!unused().length) return
       await this.options.settled?.()
       let changed = false
       for (const file of unused()) {
         try {
-          // The list came from an earlier run and could have been damaged or
-          // changed. A name proves nothing: only the bytes written then do.
-          const { sha256: wrote } = this.entries.get(file) ?? {}
-          if (this.mine.has(file) || (wrote && await sha256(file) === wrote)) await rm(file, { force: true })
+          const wrote = this.entries.get(file)?.sha256
+          if (existsSync(file) && (!await isPlainFile(file) || (wrote && await sha256(file) !== wrote))) {
+            // Something else took its place since. It stays, and stays listed so that the next start knows too.
+            this.replaced.add(file)
+            continue
+          }
+          await rm(file, { force: true })
           this.entries.delete(file)
-          this.mine.delete(file)
           changed = true
         } catch { /* still open somewhere: the list keeps it for the next start */ }
       }

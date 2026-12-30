@@ -520,9 +520,12 @@ const api = {
   chooseBinderOutput: (suggested: string, ticket?: string): Promise<string | null> =>
     ipcRenderer.invoke('dialog:saveBinderAs', suggested, ticket),
 
-  /** The `ticket` of the Save As that picked this name for this very save, if one did. */
-  exportBinder: (spec: unknown, ticket?: string): Promise<{ ok: boolean; result?: unknown; error?: string }> =>
-    ipcRenderer.invoke('engine:export', spec, ticket),
+  /**
+   * The `ticket` of the Save As that picked this name for this very save, if one did.
+   * `history` is every file the document or its undo history was made from, so none is replaced.
+   */
+  exportBinder: (spec: unknown, ticket?: string, history?: { files: string[]; sha256s: string[] }): Promise<{ ok: boolean; result?: unknown; error?: string }> =>
+    ipcRenderer.invoke('engine:export', spec, ticket, history),
 
   /**
    * Open a saved binder, or an older `.wptsession.json` so it can be converted.
@@ -623,13 +626,13 @@ const api = {
   relinkSource: (sourceName: string): Promise<string | null> =>
     ipcRenderer.invoke('dialog:relinkSource', sourceName),
 
-  /** A PDF was opened as a new document. Says what a crash left beside it, if anything. */
+  /** A PDF was opened as a new document. Says what a crash left, if anything. */
   openOriginal: (file: string): Promise<{ sha256: string; pendingAutosave?: unknown }> =>
     ipcRenderer.invoke('document:openOriginal', file),
-  /** What a separate copy of this original will not have. */
-  notInCopy: (file: string): Promise<string[]> => ipcRenderer.invoke('document:notInCopy', file),
-  /** The edits on screen that no save or autosave holds yet. */
-  noteUnsavedEdits: (files: string[]): void => ipcRenderer.send('document:unsavedEdits', files),
+  /** What a separate copy of this original will not have. `kept` are the original's pages (0-based) still in it. */
+  notInCopy: (file: string, kept: number[]): Promise<string[]> => ipcRenderer.invoke('document:notInCopy', file, kept),
+  /** The document's name while it has work no save or autosave holds, or null once it has none. */
+  noteUnsavedWork: (name: string | null): void => ipcRenderer.send('document:unsavedWork', name),
   /** Another document took over the window. `files` are the ones it reads. */
   documentReplaced: (binder: string | null = null, files: string[] = []): void =>
     ipcRenderer.send('session:documentReplaced', binder, files),
@@ -639,9 +642,10 @@ const api = {
   /**
    * Ask to save over the file the document was opened from. On yes, export with
    * the same `ticket`, and read the old bytes from `snapshot` from now on.
+   * `kept` are the original's pages (0-based) still in the document.
    */
-  saveOverOriginal: (original: string, sha256: string, ticket: string): Promise<SaveOverOriginalResult> =>
-    ipcRenderer.invoke('document:saveOverOriginal', original, sha256, ticket),
+  saveOverOriginal: (original: string, sha256: string, ticket: string, kept: number[]): Promise<SaveOverOriginalResult> =>
+    ipcRenderer.invoke('document:saveOverOriginal', original, sha256, ticket, kept),
   setDirty: (dirty: boolean, workspaceDirty: boolean): void => ipcRenderer.send('session:setDirty', dirty, workspaceDirty),
 
   reveal: (filePath: string): Promise<void> => ipcRenderer.invoke('shell:reveal', filePath),

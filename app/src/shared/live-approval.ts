@@ -116,6 +116,7 @@ const SHAPE_WORDS: Record<string, string> = {
 /** Top-level parts that need only one plain sentence. */
 const PART_WORDS: Record<string, string> = {
   stamps: 'Change the custom stamp list',
+  originals: 'Change which files are protected as originals',
   graphicAssets: 'Change the graphic stamp library',
   statusDefs: 'Change the page status choices',
   statusParts: 'Change how page statuses are drawn',

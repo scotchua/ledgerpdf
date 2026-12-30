@@ -28,6 +28,10 @@ binder is reopened or you remove it. These files can contain client information
 and inherit the protections of the engagement folder.
 
 The app’s per-user data directory stores preferences and a recent-binder list.
+While a document you edited is open, its `document-edits` folder also holds
+private copies of that PDF and the unsaved work on a PDF you have not saved yet.
+Those files contain client information. They are deleted when you close the
+document. After a crash they stay until you open that document again.
 Recent entries can include complete filesystem paths, including client or
 engagement names present in those paths. Clearing recents removes the list from
 the app. Uninstalling the application does not delete your binders and may leave

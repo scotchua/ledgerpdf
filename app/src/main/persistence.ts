@@ -7,8 +7,8 @@
  * file is kept beside it as a one-generation recovery copy.
  */
 
-import { randomBytes, randomUUID } from 'node:crypto'
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
+import { realpathSync } from 'node:fs'
 import { open, readFile, rename, rm } from 'node:fs/promises'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
@@ -81,26 +81,12 @@ export function binderRecoveryPathFor(binder: string): string {
 
 /**
  * The autosave of a PDF that was opened and never saved. It has no lock, so two
- * people can have the same PDF open from one folder. `owner` keeps them apart.
+ * people can have the same PDF open from one folder, and the folder may not be
+ * writable. So it goes in the app's own folder, under a name made from the
+ * file's exact path. Two different files never share one.
  */
-export function originalRecoveryPathFor(original: string, owner: string): string {
-  const file = path.resolve(original)
-  return path.join(path.dirname(file), `.${path.basename(file, path.extname(file))}.${owner}.wpt-recovery.json`)
-}
-
-/** This installation's own mark, made once. It says nothing about the person or the computer. */
-export function recoveryOwner(file: string): string {
-  const read = (): string | undefined => {
-    try { return /^[0-9a-f]{16}$/.exec(readFileSync(file, 'utf8'))?.[0] } catch { return undefined }
-  }
-  const known = read()
-  if (known) return known
-  const made = randomBytes(8).toString('hex')
-  try {
-    mkdirSync(path.dirname(file), { recursive: true })
-    writeFileSync(file, made, { mode: 0o600 })
-  } catch { /* this run still has its own mark; the next one makes another */ }
-  return made
+export function originalRecoveryPathFor(original: string, dir: string): string {
+  return path.join(dir, `.${createHash('sha256').update(realpathSync.native(original)).digest('hex')}.wpt-recovery.json`)
 }
 
 const pendingRecovery = new Map<string, Promise<void>>()

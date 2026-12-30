@@ -57,6 +57,10 @@ MIN_CONFIDENCE = 40.0
 # ------------------------------------------------------------------ tesseract
 
 
+# The one problem that means the program is missing, not that it failed on a page.
+NOT_INSTALLED = "tesseract not found"
+
+
 def _tesseract_exe() -> str | None:
     forced = os.environ.get("WPT_TESSERACT")
     if forced:
@@ -96,7 +100,7 @@ def _tesseract_env(png_path: str) -> dict[str, str]:
 def _tesseract_pass(png_path: str, layout: str = "block") -> tuple[list[dict], str | None]:
     exe = _tesseract_exe()
     if not exe:
-        return [], "tesseract not found"
+        return [], NOT_INSTALLED
     from PIL import Image
 
     with Image.open(png_path) as image:
@@ -115,6 +119,8 @@ def _tesseract_pass(png_path: str, layout: str = "block") -> tuple[list[dict], s
         )
     except subprocess.TimeoutExpired:
         return [], "OCR timed out"
+    except FileNotFoundError:
+        return [], NOT_INSTALLED
     except OSError as exc:
         return [], f"OCR failed to run: {exc}"
     if done.returncode != 0:

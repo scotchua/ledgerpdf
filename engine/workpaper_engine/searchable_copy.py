@@ -174,17 +174,21 @@ def _recognize(page, name, read):
     # Existing reviewer marks are preserved in the output, but OCR estimates
     # only the underlying scanned page.  Annotation appearance is not source
     # evidence and must never become machine-recognized page text.
-    bitmap = page.render(scale=ocr._scale_for(page), draw_annots=False)
     try:
-        image = bitmap.to_pil().convert('L')
-    finally:
-        bitmap.close()
+        bitmap = page.render(scale=ocr._scale_for(page), draw_annots=False)
+        try:
+            image = bitmap.to_pil().convert('L')
+        finally:
+            bitmap.close()
+    except Exception as exc:
+        _refuse('PAGE_FAILED', f'This page could not be drawn for reading: {type(exc).__name__}.')
     with tempfile.TemporaryDirectory() as tmp:
         png = Path(tmp) / 'page.png'
         image.save(png)
         raw, problem = read(str(png))
     if problem:
-        _refuse('NO_BACKEND', f'{name} could not read this page: {problem[:160]}')
+        _refuse('NO_BACKEND' if problem == ocr.NOT_INSTALLED else 'READ_FAILED',
+                f'{name} could not read this page: {problem[:160]}')
     words = []
     for item in raw:
         conf = item.get('conf')
@@ -207,6 +211,18 @@ def _recognize(page, name, read):
     if not words:
         _refuse('NO_TEXT', 'No words met the local OCR confidence floor of 40/100.')
     return words
+
+
+# With no reader chosen, these let the next one try.
+TRY_NEXT = ('SEARCHABLE_NO_BACKEND:', 'SEARCHABLE_READ_FAILED:', 'SEARCHABLE_NO_TEXT:')
+
+
+def _why_unread(problems):
+    """One code for a page no reader could read. Only a missing program is NO_BACKEND."""
+    codes = {problem.split(':')[0].replace('SEARCHABLE_', '', 1) for problem in problems}
+    if codes <= {'NO_BACKEND'}:
+        return 'NO_BACKEND'
+    return next((code for code in ('READ_FAILED', 'PAGE_FAILED') if code in codes), 'NO_TEXT')
 
 
 def _preview_id(digest, index, backend, words):
@@ -441,14 +457,11 @@ def _copy(command, *, apply):
                 except SearchableRefusal as exc:
                     # Match ordinary OCR's local fallback when no backend was
                     # selected. A pinned backend never silently changes.
-                    if command.get('backend') is not None or not str(exc).startswith(
-                            ('SEARCHABLE_NO_BACKEND:', 'SEARCHABLE_NO_TEXT:')):
+                    if command.get('backend') is not None or not str(exc).startswith(TRY_NEXT):
                         raise
                     problems.append(str(exc))
             else:
-                code = 'NO_BACKEND' if all(problem.startswith('SEARCHABLE_NO_BACKEND:')
-                                           for problem in problems) else 'NO_TEXT'
-                _refuse(code, '; '.join(problems)[:300])
+                _refuse(_why_unread(problems), '; '.join(problems)[:300])
         finally:
             page.close()
             document.close()
@@ -538,10 +551,15 @@ def searchable_copy_batch(command):
                 geom, doc, rendered_page = _page_preflight(pdf, data, idx, page_count)
             except SearchableRefusal as exc:
                 code = str(exc).split(':')[0].replace('SEARCHABLE_', '', 1)
-                if code in ('ALREADY_SEARCHABLE', 'UNSUPPORTED_PDF'):
+                if in_place or code in ('ALREADY_SEARCHABLE', 'UNSUPPORTED_PDF'):
                     skipped.append({'page_index': idx, 'label': label, 'code': code})
                     continue
                 raise
+            except Exception:
+                if not in_place:
+                    raise
+                skipped.append({'page_index': idx, 'label': label, 'code': 'PAGE_FAILED'})
+                continue
             try:
                 if pinned_backend is None:
                     problems = []
@@ -553,13 +571,12 @@ def searchable_copy_batch(command):
                             pinned_reader = reader
                             break
                         except SearchableRefusal as exc2:
-                            if not in_place and (command.get('backend') is not None or not str(exc2).startswith(
-                                    ('SEARCHABLE_NO_BACKEND:', 'SEARCHABLE_NO_TEXT:'))):
+                            if not in_place and (command.get('backend') is not None or
+                                                 not str(exc2).startswith(TRY_NEXT)):
                                 raise
                             problems.append(str(exc2))
                     if words is None:
-                        code = 'NO_BACKEND' if all(p.startswith('SEARCHABLE_NO_BACKEND:') for p in problems) else 'NO_TEXT'
-                        skipped.append({'page_index': idx, 'label': label, 'code': code})
+                        skipped.append({'page_index': idx, 'label': label, 'code': _why_unread(problems)})
                         continue
                 else:
                     try:
@@ -586,6 +603,8 @@ def searchable_copy_batch(command):
             codes = {entry['code'] for entry in skipped}
             if 'NO_BACKEND' in codes:
                 _refuse('NO_BACKEND', 'No local OCR backend is available.')
+            if 'READ_FAILED' in codes:
+                _refuse('READ_FAILED', 'The local OCR program failed or took too long on the scanned pages.')
             if codes == {'ALREADY_SEARCHABLE'}:
                 _refuse('ALREADY_SEARCHABLE', 'Every page already has searchable text.')
             _refuse('NO_TEXT', 'No text could be read on the scanned pages.')
@@ -598,7 +617,7 @@ def searchable_copy_batch(command):
     for idx, words, geom in recognized:
         try:
             _verify(data, output, idx, words, geom, images=False)
-        except SearchableRefusal:
+        except Exception:
             if not in_place:
                 raise
             failed.add(idx)

@@ -13,6 +13,7 @@ from hashlib import sha256
 from pathlib import Path
 import io
 import json
+import os
 import shutil
 import sys
 
@@ -55,12 +56,30 @@ def text(file, page):
 
 
 def private(folder):
+    """A saved binder's own working files sit beside it. Nothing else may."""
     return sorted(p.name for p in folder.iterdir() if p.name.startswith('.') and 'wpt' in p.name)
 
 
-def edited_versions(folder):
-    # A saved binder has its own working copy, whose name carries no id.
-    return [name for name in private(folder) if name.endswith('.wpt-working.pdf') and name.count('-') >= 5]
+def kept(profile):
+    """Edited pages, and the autosave of a PDF never saved, in the app's own folder."""
+    folder = profile / 'document-edits'
+    return sorted(p for p in folder.iterdir() if 'wpt' in p.name) if folder.exists() else []
+
+
+def edited_versions(profile):
+    return [p for p in kept(profile) if p.name.endswith('.wpt-working.pdf')]
+
+
+def autosaves(profile):
+    return [p for p in kept(profile) if p.name.endswith('.wpt-recovery.json')]
+
+
+def until(page, ready, what, seconds=60):
+    for _ in range(seconds * 4):
+        if ready():
+            return
+        page.wait_for_timeout(250)
+    raise AssertionError(what)
 
 
 def wait_open(page):
@@ -120,9 +139,10 @@ def edit_and_save(root):
         close_editor(panel)
         status(page, 'Page changed.')
         assert digest(source) == before
-        versions = edited_versions(folder)
+        versions = edited_versions(root / 'profile-edit')
         assert len(versions) == 1, versions
-        assert 'April is paid' in text(folder / versions[0], 0)
+        assert 'April is paid' in text(versions[0], 0)
+        assert private(folder) == [], private(folder)
 
         page.keyboard.press(f'{MOD}+z')
         page.locator('.native-editor-trigger').click()
@@ -149,7 +169,7 @@ def edit_and_save(root):
         assert 'April is paid' in text(copy, 0) and '4,125.00' in text(copy, 1), (text(copy, 0), text(copy, 1))
         page.screenshot(path=str(SHOTS / 'saved.png'))
         print('PASS Save makes a separate edited copy and leaves the original alone', flush=True)
-    assert private(folder) == [], private(folder)
+    assert private(folder) == [] and kept(root / 'profile-edit') == [], (private(folder), kept(root / 'profile-edit'))
 
 
 def replace_original(root):
@@ -166,7 +186,7 @@ def replace_original(root):
         save_over(page)
         status(page, 'The original was not changed')
         assert digest(source) == before
-    assert digest(source) == before and private(folder) == [], private(folder)
+    assert digest(source) == before and private(folder) == [] and kept(root / 'profile-cancel') == []
 
     with hidden_electron(APP, None, root / 'profile-over', {
         'WPT_DEV_OPEN': str(source), 'WPT_DEV_SAVE_OVER_RESPONSE': 'replace',
@@ -195,13 +215,50 @@ def replace_original(root):
             page.wait_for_timeout(250)
         page.wait_for_timeout(1500)
         assert 'March is due' in text(source, 0), text(source, 0)
-    assert private(folder) == [], private(folder)
+    assert private(folder) == [] and kept(root / 'profile-over') == [], (private(folder), kept(root / 'profile-over'))
     print('PASS the original is replaced only after a yes, and undo still works', flush=True)
 
 
+class Crash:
+    """What a crash leaves: the document's folder and the app's own files, put back as they were."""
+
+    def __init__(self, root, name, folder, profile):
+        self.folder, self.profile, self.at = folder, profile, root / f'kept-{name}'
+
+    def take(self):
+        # Its lock goes stale by itself, so it is left out rather than waited for.
+        shutil.copytree(self.folder, self.at / 'folder', ignore=shutil.ignore_patterns('*.wpt-lock'))
+        if (self.profile / 'document-edits').exists():
+            shutil.copytree(self.profile / 'document-edits', self.at / 'edits')
+        shutil.copy(self.profile / 'document-edits.json', self.at / 'list.json')
+
+    def put_back(self):
+        for source, target in ((self.at / 'folder', self.folder), (self.at / 'edits', self.profile / 'document-edits')):
+            if target.exists():
+                target.chmod(0o700)
+            shutil.rmtree(target, ignore_errors=True)
+            if source.exists():
+                shutil.copytree(source, target)
+        shutil.copy(self.at / 'list.json', self.profile / 'document-edits.json')
+
+
+def unsaved(profile):
+    """The document the next start would say lost work, if the app stopped now."""
+    file = profile / 'document-edits.json'
+    return json.loads(file.read_text()).get('unsaved') if file.exists() else None
+
+
+def wait_autosave(page, profile, folder=None):
+    until(page, lambda: (autosaves(profile) if folder is None
+                         else any(name.endswith('.wpt-recovery.json') for name in private(folder))) and
+          unsaved(profile) is None, ('no autosave', kept(profile), unsaved(profile)))
+    page.wait_for_timeout(500)
+
+
 def recover(root):
-    folder, profile, kept = root / 'crash', root / 'profile-crash', root / 'kept'
+    folder, profile = root / 'crash', root / 'profile-crash'
     folder.mkdir()
+    crash = Crash(root, 'crash', folder, profile)
     source, copy = folder / 'Rent.pdf', folder / 'Rent (edited).pdf'
     make_source(source)
     with hidden_electron(APP, None, profile, {
@@ -209,24 +266,12 @@ def recover(root):
     }) as page:
         wait_open(page)
         page.keyboard.press(f'{MOD}+s')
-        for _ in range(240):
-            if copy.exists() and copy.stat().st_size:
-                break
-            page.wait_for_timeout(250)
+        until(page, lambda: copy.exists() and copy.stat().st_size, 'not saved')
         page.wait_for_timeout(1500)
         close_editor(change(page, 'Rent for March is due.', 'Rent for April is paid.'))
-        for _ in range(120):
-            if any(name.endswith('.wpt-recovery.json') for name in private(folder)):
-                break
-            page.wait_for_timeout(250)
-        page.wait_for_timeout(1500)
-        # What a crash leaves: the autosave, the edited version and the app's list of its files.
-        # Its lock goes stale by itself, so it is left out rather than waited for.
-        shutil.copytree(folder, kept, ignore=shutil.ignore_patterns('*.wpt-lock'))
-        shutil.copy(profile / 'document-edits.json', root / 'document-edits.json')
-    shutil.rmtree(folder)
-    shutil.copytree(kept, folder)
-    shutil.copy(root / 'document-edits.json', profile / 'document-edits.json')
+        wait_autosave(page, profile, folder)
+        crash.take()
+    crash.put_back()
     with hidden_electron(APP, copy, profile, {'WPT_DEV_RECOVERY_RESPONSE': 'recover'}) as page:
         wait_open(page)
         page.locator('.native-editor-trigger').click()
@@ -234,54 +279,31 @@ def recover(root):
         panel.get_by_role('button', name='Paragraph: Rent for April is paid.').wait_for(timeout=60000)
         page.screenshot(path=str(SHOTS / 'recovered.png'))
         close_editor(panel)
-    assert edited_versions(folder) == [], private(folder)
+    assert kept(profile) == [], kept(profile)
     print('PASS an unsaved edit comes back after a crash', flush=True)
-
-
-def wait_autosave(page, folder):
-    for _ in range(120):
-        if any(name.endswith('.wpt-recovery.json') for name in private(folder)):
-            break
-        page.wait_for_timeout(250)
-    else:
-        raise AssertionError(('no autosave', private(folder)))
-    page.wait_for_timeout(1500)
 
 
 def recover_unsaved(root):
     """A PDF that was edited and never saved: its work comes back when the PDF is opened again."""
-    folder, profile, kept = root / 'unsaved', root / 'profile-unsaved', root / 'kept-unsaved'
+    folder, profile = root / 'unsaved', root / 'profile-unsaved'
     folder.mkdir()
+    crash = Crash(root, 'unsaved', folder, profile)
     source = folder / 'Rent.pdf'
     make_source(source)
     before = digest(source)
+    # The folder can only be read, as a shared one may be. That must not cost anyone their work.
+    folder.chmod(0o500)
     with hidden_electron(APP, None, profile, {'WPT_DEV_OPEN': str(source)}) as page:
         wait_open(page)
         page.wait_for_timeout(2500)
-        assert private(folder) == [], ('looking at a PDF writes nothing beside it', private(folder))
+        assert kept(profile) == [] and unsaved(profile) is None, 'looking at a PDF writes nothing'
         close_editor(change(page, 'Rent for March is due.', 'Rent for April is paid.'))
-        wait_autosave(page, folder)
-        shutil.copytree(folder, kept)
-        shutil.copy(profile / 'document-edits.json', root / 'unsaved-edits.json')
-    assert private(folder) == [], ('closing without saving leaves nothing', private(folder))
+        wait_autosave(page, profile)
+        assert private(folder) == [], private(folder)
+        crash.take()
+    assert kept(profile) == [], ('closing without saving leaves nothing', kept(profile))
 
-    def crashed():
-        shutil.rmtree(folder)
-        shutil.copytree(kept, folder)
-        shutil.copy(root / 'unsaved-edits.json', profile / 'document-edits.json')
-
-    # Someone else opening the same PDF from a shared folder neither sees that work nor removes it.
-    crashed()
-    left = {name: digest(folder / name) for name in private(folder)}
-    assert len(left) == 2, left
-    with hidden_electron(APP, None, root / 'profile-other', {'WPT_DEV_OPEN': str(source)}) as page:
-        wait_open(page)
-        close_editor(change(page, 'Rent for March is due.', 'Rent for May is paid.'))
-        page.wait_for_timeout(3000)
-        assert len(private(folder)) == 4, private(folder)
-    assert {name: digest(folder / name) for name in private(folder)} == left
-
-    crashed()
+    crash.put_back()
     with hidden_electron(APP, source, profile, {'WPT_DEV_RECOVERY_RESPONSE': 'recover'}) as page:
         wait_open(page)
         status(page, 'Recovered unsaved changes in Rent.pdf')
@@ -290,18 +312,61 @@ def recover_unsaved(root):
         panel.get_by_role('button', name='Paragraph: Rent for April is paid.').wait_for(timeout=60000)
         page.screenshot(path=str(SHOTS / 'recovered-unsaved.png'))
         close_editor(panel)
-    assert digest(source) == before and private(folder) == [], private(folder)
+    assert digest(source) == before and private(folder) == [] and kept(profile) == [], kept(profile)
 
-    crashed()
+    # The PDF changed since: nothing of the old work is shown, and its pages go.
+    crash.put_back()
+    folder.chmod(0o700)
+    with pikepdf.open(source, allow_overwriting_input=True) as pdf:
+        pdf.Root.Changed = True
+        pdf.save(source)
+    with hidden_electron(APP, source, profile, {'WPT_DEV_RECOVERY_RESPONSE': 'saved'}) as page:
+        wait_open(page)
+        assert kept(profile) == [], kept(profile)
+
+    crash.put_back()
     with hidden_electron(APP, source, profile, {'WPT_DEV_RECOVERY_RESPONSE': 'saved'}) as page:
         wait_open(page)
         page.locator('.native-editor-trigger').click()
         panel = page.get_by_role('dialog', name='Edit PDF')
         panel.get_by_role('button', name='Paragraph: Rent for March is due.').wait_for(timeout=60000)
         close_editor(panel)
-        assert not any(name.endswith('.wpt-recovery.json') for name in private(folder)), private(folder)
-    assert digest(source) == before and private(folder) == [], private(folder)
-    print('PASS edits to a PDF that was never saved come back after a crash', flush=True)
+        assert autosaves(profile) == [], kept(profile)
+    folder.chmod(0o700)
+    assert digest(source) == before and private(folder) == [] and kept(profile) == [], kept(profile)
+    print('PASS edits to a PDF that was never saved come back after a crash, even from a folder that is read-only', flush=True)
+
+
+def say_what_was_lost(root):
+    """Work no autosave holds yet is written down at once, so the next start can say it was lost."""
+    folder, profile = root / 'lost', root / 'profile-lost'
+    folder.mkdir()
+    source, copy = folder / 'Rent.pdf', folder / 'Rent (edited).pdf'
+    make_source(source)
+    with hidden_electron(APP, None, profile, {
+        'WPT_DEV_OPEN': str(source), 'WPT_DEV_BINDER_SAVE_SEQUENCE': json.dumps([str(copy)]),
+    }) as page:
+        wait_open(page)
+        close_editor(change(page, 'Rent for March is due.', 'Rent for April is paid.'))
+        page.keyboard.press(f'{MOD}+s')
+        until(page, lambda: copy.exists() and copy.stat().st_size, 'not saved')
+        status(page, 'Saved')
+        until(page, lambda: unsaved(profile) is None, unsaved(profile))
+        page.wait_for_timeout(2000)
+        # Undo past the save goes back to the original file itself, so no private file is on screen.
+        page.keyboard.press(f'{MOD}+z')
+        page.wait_for_timeout(300)
+        assert unsaved(profile) == 'Rent (edited).pdf', unsaved(profile)
+        assert not any(name.endswith('.wpt-recovery.json') for name in private(folder)), 'too late to show the gap'
+        held = (profile / 'document-edits.json').read_text()
+        wait_autosave(page, profile, folder)
+    assert unsaved(profile) is None and kept(profile) == []
+    (profile / 'document-edits.json').write_text(held)
+    with hidden_electron(APP, None, profile, {}) as page:
+        page.wait_for_timeout(1500)
+        assert '[recovery] some work was not kept' in (root / 'electron.log').read_text()
+        assert unsaved(profile) is None, 'said once'
+    print('PASS work lost before the first autosave is reported at the next start', flush=True)
 
 
 def send_out(page):
@@ -324,8 +389,11 @@ def keep_original(root):
     source, copy = folder / 'Rent.pdf', folder / 'Rent (edited).pdf'
     make_source(source)
     before = digest(source)
+    # Picking the original in a Save window is not asking to replace it, so even a scripted yes is never reached.
+    picked = [source, source, source, copy, source, source]
     with hidden_electron(APP, None, root / 'profile-send', {
-        'WPT_DEV_OPEN': str(source), 'WPT_DEV_BINDER_SAVE_SEQUENCE': json.dumps([str(source), str(copy), str(source)]),
+        'WPT_DEV_OPEN': str(source), 'WPT_DEV_BINDER_SAVE_SEQUENCE': json.dumps([str(file) for file in picked]),
+        'WPT_DEV_SAVE_OVER_RESPONSE': 'replace',
     }) as page:
         wait_open(page)
         close_editor(change(page, 'Rent for March is due.', 'Rent for April is paid.'))
@@ -333,8 +401,16 @@ def keep_original(root):
         status(page, 'That is the original PDF you opened')
         assert digest(source) == before
         page.keyboard.press(f'{MOD}+s')
+        status(page, 'use Save over original')
+        page.keyboard.press(f'{MOD}+Shift+s')
+        page.wait_for_timeout(2500)
+        status(page, 'use Save over original')
+        assert digest(source) == before
+        page.keyboard.press(f'{MOD}+s')
         status(page, 'Saved')
         page.wait_for_timeout(1500)
+        page.keyboard.press(f'{MOD}+Shift+s')
+        status(page, 'use Save over original')
         send_out(page)
         status(page, 'original PDF')
         assert digest(source) == before
@@ -368,12 +444,74 @@ def keep_original(root):
     print('PASS Save over original refuses a signed PDF and one with attached files', flush=True)
 
 
+def removed_pages(root):
+    """A file whose pages were all removed is still an original: Undo needs it, and no copy may replace it."""
+    folder = root / 'removed'
+    folder.mkdir()
+    first, second = folder / 'Rent.pdf', folder / 'Lease.pdf'
+    make_source(first)
+    make_source(second)
+    before = {file: digest(file) for file in (first, second)}
+    with hidden_electron(APP, None, root / 'profile-removed', {
+        'WPT_DEV_OPEN': os.pathsep.join([str(first), str(second)]),
+        'WPT_DEV_BINDER_SAVE_SEQUENCE': json.dumps([str(first), str(first)]),
+    }) as page:
+        wait_open(page)
+        close_editor(change(page, 'Rent for March is due.', 'Rent for April is paid.'))
+        thumbs = page.locator('.thumb-num')
+        expect(thumbs).to_have_count(4, timeout=30000)
+        thumbs.nth(0).click()
+        thumbs.nth(1).click(modifiers=['Shift'])
+        page.keyboard.press('Delete')
+        expect(thumbs).to_have_count(2, timeout=15000)
+        send_out(page)
+        status(page, 'That is the original PDF')
+        page.keyboard.press(f'{MOD}+s')
+        status(page, 'That is the original PDF')
+        page.wait_for_timeout(1000)
+        assert {file: digest(file) for file in before} == before
+    assert private(folder) == [] and kept(root / 'profile-removed') == []
+    print('PASS a file whose pages were removed is still never replaced', flush=True)
+
+
+def reopened_copy(root):
+    """A saved edited copy still knows its original after it is closed and opened, even twice."""
+    folder, profile = root / 'reopened', root / 'profile-reopened'
+    folder.mkdir()
+    source, copy, again = folder / 'Rent.pdf', folder / 'Rent (edited).pdf', folder / 'Rent 2.pdf'
+    make_source(source)
+    before = digest(source)
+    with hidden_electron(APP, None, profile, {
+        'WPT_DEV_OPEN': str(source), 'WPT_DEV_BINDER_SAVE_SEQUENCE': json.dumps([str(copy)]),
+    }) as page:
+        wait_open(page)
+        close_editor(change(page, 'Rent for March is due.', 'Rent for April is paid.'))
+        page.keyboard.press(f'{MOD}+s')
+        until(page, lambda: copy.exists() and copy.stat().st_size, 'not saved')
+        status(page, 'Saved')
+    for opened, picks in ((copy, [source, again]), (again, [source])):
+        with hidden_electron(APP, opened, profile, {
+            'WPT_DEV_BINDER_SAVE_SEQUENCE': json.dumps([str(pick) for pick in picks]),
+        }) as page:
+            wait_open(page)
+            send_out(page)
+            status(page, 'That is the original PDF')
+            page.keyboard.press('Escape')
+            if len(picks) > 1:
+                page.keyboard.press(f'{MOD}+Shift+s')
+                until(page, lambda: again.exists() and again.stat().st_size, 'not saved again')
+                page.wait_for_timeout(1500)
+        assert digest(source) == before
+    assert private(folder) == [] and kept(profile) == [], (private(folder), kept(profile))
+    print('PASS a reopened copy still protects its original', flush=True)
+
+
 def main():
     SHOTS.mkdir(parents=True, exist_ok=True)
     with hidden_test_directory('ledgerpdf-edit-in-place-') as root:
         root = root.resolve()
         chosen = sys.argv[1:]
-        for part in (edit_and_save, replace_original, recover, recover_unsaved, keep_original):
+        for part in (edit_and_save, replace_original, recover, recover_unsaved, say_what_was_lost, keep_original, removed_pages, reopened_copy):
             if not chosen or part.__name__ in chosen:
                 part(root)
 

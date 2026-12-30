@@ -10,7 +10,7 @@ import { EventEmitter } from 'node:events'
 import { createHash, randomUUID } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
-import { chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -30,6 +30,7 @@ try {
       contents: `export { DocumentEdits } from './document-edits'
 export { registerDocumentOcrIpc } from './document-ocr'
 export { registerNativeEditorIpc } from './native-editor'
+export { originalRecoveryPathFor } from './persistence'
 export { OCR_PROGRAM_MISSING } from '../shared/document-edit'`,
       resolveDir: fileURLToPath(new URL('../src/main', import.meta.url)), loader: 'ts'
     },
@@ -48,8 +49,9 @@ export { OCR_PROGRAM_MISSING } from '../shared/document-edit'`,
   const data = path.join(root, 'data')
   await mkdir(docs)
   const ledger = path.join(data, 'document-edits.json')
-  const make = (extra = {}) => new main.DocumentEdits({ ledger: () => ledger, fallbackDir: () => path.join(data, 'document-edits'), ...extra })
-  const privateFiles = (dir = docs) => (existsSync(dir) ? readdirSync(dir) : []).filter((name) => name.includes('.wpt-')).sort()
+  const folder = path.join(data, 'document-edits')
+  const make = (extra = {}) => new main.DocumentEdits({ ledger: () => ledger, dir: () => folder, ...extra })
+  const privateFiles = (dir = folder) => (existsSync(dir) ? readdirSync(dir) : []).filter((name) => name.includes('.wpt-')).sort()
   const original = path.join(docs, 'Cash.pdf')
   const made = python(['-c', `import pikepdf
 from pikepdf import Dictionary, Name
@@ -67,11 +69,18 @@ pdf.save(${JSON.stringify(original)})`])
 
   // ---- which files stay
   {
+    const save = async (edits, near = original) => {
+      const file = await edits.create(near)
+      await copyFile(original, file)
+      await edits.written(file)
+      return file
+    }
+    const listed = async () => JSON.parse(await readFile(ledger, 'utf8'))
     const edits = make()
     const a = await edits.create(original)
-    assert.equal(path.dirname(a), docs, 'an edited version sits beside the document')
+    assert.equal(path.dirname(a), folder, 'edited pages stay in the app’s own folder')
     assert.match(path.basename(a), /^\.Cash\.[0-9a-f-]{36}\.wpt-working\.pdf$/)
-    assert.ok(JSON.parse(await readFile(ledger, 'utf8')).files[a], 'listed before the file exists')
+    assert.ok((await listed()).files[a], 'listed before the file exists')
     await copyFile(original, a)
     // The document closes while the file is still being written: deleting it now would let it come back.
     await edits.keepOnly([])
@@ -80,13 +89,10 @@ pdf.save(${JSON.stringify(original)})`])
     assert.equal(existsSync(a), false, 'deleted once the write ended')
     assert.equal(edits.pending(), false)
 
-    const b = await edits.create(a)
-    await copyFile(original, b)
-    await edits.written(b)
-    const c = await edits.create(b)
-    await copyFile(original, c)
-    await edits.written(c)
+    const b = await save(edits)
+    const c = await save(edits, b)
     assert.match(path.basename(c), /^\.Cash\.[0-9a-f-]{36}\.wpt-working\.pdf$/, 'names do not grow with each edit')
+    assert.deepEqual(edits.openEdits(), [b, c].map((file) => ({ path: file, origin: original })), 'an edit of an edit still comes from the original')
     const recovery = path.join(docs, '.Cash (edited).wpt-recovery.json')
     await edits.recoveryNames(recovery, [b])
     await writeFile(recovery, '{}')
@@ -96,83 +102,89 @@ pdf.save(${JSON.stringify(original)})`])
     assert.ok(existsSync(b) && existsSync(c))
     await edits.recoveryNames(recovery, [c])
 
-    // A crash. The next start deletes b and keeps what the autosave names.
-    const next = make()
-    const stray = path.join(docs, 'Not ours.pdf')
-    await copyFile(original, stray)
-    const list = JSON.parse(await readFile(ledger, 'utf8'))
-    list.files[stray] = {}
-    // The list proves nothing by itself: not a name in the right shape, and not one whose file changed since.
-    const shaped = path.join(docs, `.Cash.${randomUUID()}.wpt-working.pdf`)
-    const plainName = path.join(docs, '.Cash.wpt-working.pdf')
-    const swapped = await next.create(original)
-    await copyFile(original, swapped)
-    await next.written(swapped)
-    const entry = JSON.parse(await readFile(ledger, 'utf8')).files[swapped]
-    assert.equal(entry.sha256, originalSha)
-    await writeFile(swapped, 'someone else wrote this')
-    for (const file of [shaped, plainName]) await copyFile(original, file)
-    Object.assign(list.files, { [shaped]: {}, [plainName]: { sha256: originalSha }, [swapped]: entry })
+    // A crash, and a list that someone changed: every name in it is a real file outside the folder with the right bytes.
+    const name = () => `.Cash.${randomUUID()}.wpt-working.pdf`
+    const outside = [path.join(docs, 'Not ours.pdf'), path.join(docs, name()), path.join(docs, '.Cash.wpt-working.pdf'),
+      path.join(data, name())]
+    for (const file of outside) await copyFile(original, file)
+    const list = await listed()
+    for (const file of outside) list.files[file] = { sha256: originalSha, recovery }
+    list.files[path.join(folder, '..', path.basename(outside[3]))] = { sha256: originalSha }
     await writeFile(ledger, JSON.stringify(list))
+    const plain = path.join(folder, 'Notes.pdf')
+    await copyFile(original, plain)
+    const linked = path.join(folder, name())
+    if (process.platform !== 'win32') await symlink(outside[0], linked)
     const restarted = make()
-    assert.deepEqual(await restarted.startUp(), [], 'nothing was on screen, so nothing is reported lost')
-    for (const file of [shaped, plainName, swapped]) {
-      assert.ok(existsSync(file), 'only bytes this app wrote are deleted')
-      await rm(file)
-    }
+    assert.equal(await restarted.startUp(), undefined, 'no work was unsaved, so nothing is reported lost')
+    for (const file of [...outside, plain]) assert.ok(existsSync(file), `only the app’s own files are deleted: ${file}`)
     assert.equal(existsSync(b), false)
-    assert.ok(existsSync(c) && existsSync(stray), 'the list can only ever delete a private file')
+    assert.ok(existsSync(c), 'the autosave still names it')
     const source = (file, sha256 = originalSha) => ({ path: file, fingerprint: { sha256 } })
     assert.deepEqual(await restarted.available(recovery, [source(c), source(original), source(b), null, 7]), [c])
+    assert.deepEqual(await restarted.available(recovery, [...outside, linked, plain].map((file) => source(file))), [],
+      'an autosave and a list that agree still cannot name a file the app did not make')
     assert.deepEqual(await restarted.available(recovery, [source(c, 'f'.repeat(64))]), [], 'changed bytes are not offered')
     assert.deepEqual(await restarted.available(`${recovery}x`, [source(c)]), [], 'another autosave cannot name it')
+    await writeFile(c, 'someone else wrote this')
+    assert.deepEqual(await restarted.available(recovery, [source(c, createHash('sha256').update('someone else wrote this').digest('hex'))]), [],
+      'an autosave cannot vouch for bytes the app did not write')
+    await copyFile(original, c)
     await restarted.recoveryRemoved(recovery)
     assert.equal(existsSync(c), false)
     await rm(recovery)
-    await rm(stray)
+    for (const file of [...outside, plain, linked]) await rm(file, { force: true })
+
+    // A file put in place of a private one is not the app's to delete, in the same run or a later one.
+    const swapping = make()
+    const swapped = await save(swapping)
+    await writeFile(swapped, 'someone else wrote this')
+    await swapping.keepOnly([])
+    assert.ok(existsSync(swapped))
+    assert.equal(swapping.pending(), false, 'and it does not hold up quitting')
+    await make().startUp()
+    await make().startUp()
+    assert.ok(existsSync(swapped))
+    await rm(swapped)
+
+    // A crash after the engine wrote the file and before its bytes were recorded, or before it was listed at all.
+    const cut = make()
+    const half = await cut.create(original)
+    await copyFile(original, half)
+    const unlisted = path.join(folder, name())
+    await copyFile(original, unlisted)
+    await make().startUp()
+    assert.ok(!existsSync(half) && !existsSync(unlisted))
 
     // An autosave that is gone by the next start keeps nothing.
-    const d = await next.create(original)
-    await copyFile(original, d)
-    await next.written(d)
+    const next = make()
+    const d = await save(next)
     await next.recoveryNames(recovery, [d])
     await make().startUp()
     assert.equal(existsSync(d), false)
     assert.deepEqual(privateFiles(), [])
 
-    // Edits on screen that no autosave holds are named at the next start. Those one holds are not.
+    // Work that nothing on disk holds is named at the next start, once, whatever file is on screen.
     const shown = make()
-    const g = await shown.create(original)
-    await copyFile(original, g)
-    await shown.written(g)
-    const h = await shown.create(g)
-    await copyFile(original, h)
-    await shown.written(h)
-    assert.deepEqual(shown.origins([h, original]), [original], 'an edit of an edit still comes from the original')
-    await shown.noteUnsaved([h])
+    await shown.noteUnsaved('Cash.pdf')
+    assert.equal(shown.pending(), true)
     const crashed = await readFile(ledger, 'utf8')
-    await shown.recoveryNames(recovery, [h], true)
-    assert.equal(JSON.parse(await readFile(ledger, 'utf8')).files[h].unsaved, true, 'not safe until the autosave is written')
-    await shown.noteUnsaved([h])
-    assert.equal(JSON.parse(await readFile(ledger, 'utf8')).files[h].unsaved, true, 'nor after a write that failed')
-    await shown.recoveryNames(recovery, [h])
-    await writeFile(recovery, '{}')
-    assert.deepEqual(await make().startUp(), [])
-    assert.ok(existsSync(h) && !existsSync(g))
-    await rm(recovery)
+    assert.equal(await make().startUp(), 'Cash.pdf')
+    assert.equal(await make().startUp(), undefined, 'reported once')
     await writeFile(ledger, crashed)
-    assert.deepEqual(await make().startUp(), ['Cash.pdf'])
-    assert.deepEqual(await make().startUp(), [], 'reported once')
-    assert.deepEqual(privateFiles(), [])
+    await shown.noteUnsaved(undefined)
+    assert.equal(await make().startUp(), undefined, 'kept by an autosave or a save')
+    await shown.noteUnsaved('Cash.pdf')
+    await shown.keepOnly([])
+    assert.equal(shown.pending(), false)
+    assert.equal(await make().startUp(), undefined, 'the document was closed on purpose')
 
     // Nothing is deleted while something may still be reading it.
     let settle
     const waiting = make({ settled: () => new Promise((resolve) => { settle = resolve }) })
-    const e = await waiting.create(original)
-    await copyFile(original, e)
-    await waiting.written(e)
+    const e = await save(waiting)
     const closing = waiting.keepOnly([])
-    await new Promise((resolve) => setTimeout(resolve, 30))
+    await new Promise((resolve) => setTimeout(resolve, 60))
     assert.ok(existsSync(e))
     settle()
     await closing
@@ -186,16 +198,35 @@ pdf.save(${JSON.stringify(original)})`])
     await over.keepOnly([])
     assert.deepEqual(privateFiles(), [])
 
-    if (process.platform !== 'win32' && process.getuid() !== 0) {
-      const locked = path.join(root, 'locked')
-      await mkdir(locked)
-      await copyFile(original, path.join(locked, 'Cash.pdf'))
-      await chmod(locked, 0o500)
-      const f = await over.create(path.join(locked, 'Cash.pdf'))
-      assert.equal(path.dirname(f), path.join(data, 'document-edits'), 'a read-only folder falls back to the app folder')
-      await over.discard([f])
-      await chmod(locked, 0o700)
+    if (process.platform !== 'win32') {
+      // A link in place of the folder leads somewhere the app does not own.
+      const elsewhere = path.join(root, 'elsewhere')
+      await mkdir(elsewhere)
+      const theirs = path.join(elsewhere, name())
+      await copyFile(original, theirs)
+      await symlink(elsewhere, path.join(data, 'linked'))
+      const fooled = make({ dir: () => path.join(data, 'linked') })
+      await fooled.startUp()
+      await assert.rejects(fooled.create(original))
+      assert.ok(existsSync(theirs))
     }
+  }
+
+  // ---- where the autosave of a PDF that was never saved goes
+  {
+    const other = path.join(docs, 'Cash.txt.pdf')
+    await copyFile(original, other)
+    const where = main.originalRecoveryPathFor(original, folder)
+    assert.equal(path.dirname(where), folder)
+    assert.notEqual(main.originalRecoveryPathFor(other, folder), where)
+    const cased = path.join(docs, 'Cash.PDF')
+    if (existsSync(cased)) assert.equal(main.originalRecoveryPathFor(cased, folder), where, 'one file, however its name is typed')
+    else {
+      await copyFile(original, cased)
+      assert.notEqual(main.originalRecoveryPathFor(cased, folder), where, 'two files whose names differ only by case')
+      await rm(cased)
+    }
+    await rm(other)
   }
 
   // ---- the edited document
@@ -298,6 +329,14 @@ pdf.save(${JSON.stringify(original)})`])
   const both = await call('document:recognizeText', [page(original), page(more.output)])
   assert.match(both[0].error, /up to 500 pages/)
   assert.equal(both[1].error, main.OCR_PROGRAM_MISSING)
+  // A reader that ran and failed is not a missing one, and the next file still gets its turn.
+  engine = (command) => command.cmd !== 'searchable_copy_batch' ? real(command)
+    : command.path === original ? { ok: false, error: 'WorkpaperError: SEARCHABLE_READ_FAILED: x' } : batch({ pages: [{}, {}], skipped: [] })(command)
+  const slow = await call('document:recognizeText', [page(original), page(more.output)])
+  assert.match(slow[0].error, /failed or took too long/)
+  assert.doesNotMatch(slow[0].error, /not installed/)
+  assert.deepEqual([slow[1].error, slow[1].recognized], [undefined, 2])
+  await edits.discard([slow[1].path])
   engine = batch('SEARCHABLE_ALREADY_SEARCHABLE: Every page already has searchable text.')
   const [done] = await call('document:recognizeText', [page(original)])
   assert.deepEqual([done.error, done.path, done.alreadySearchable], [undefined, undefined, 2])

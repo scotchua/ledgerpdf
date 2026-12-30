@@ -12,7 +12,7 @@ import { BinderFindPanel } from './components/BinderFindPanel'
 import { EditCopyWorkspace } from './components/EditCopyWorkspace'
 import { NativeEditorWorkspace, type DocumentEdit } from './components/NativeEditor/NativeEditorWorkspace'
 import { binderPageOriginal, openDocumentPage, reboundPageChoice } from './edit-copy-original'
-import { documentFileName, firstSaveName, isPrivateDocumentFile, OCR_PROGRAM_MISSING, type RecognizedFile } from '../../shared/document-edit'
+import { documentFileName, firstSaveName, OCR_PROGRAM_MISSING, type RecognizedFile } from '../../shared/document-edit'
 import type { EditCopyOriginalRequest } from '../../shared/edit-copy'
 import { NativeNoteWorkspace } from './components/NativeNoteWorkspace'
 import { CommentReplyWorkspace } from './components/CommentReplyWorkspace'
@@ -152,6 +152,8 @@ import {
   parseSession,
   parseAmount,
   recoverBinderAutosave,
+  originalHashes,
+  originalPagesKept,
   recoverOriginalAutosave,
   keepKnownPages,
   rebindToBinder,
@@ -2834,6 +2836,7 @@ export default function App(): React.JSX.Element {
   const autosaveHome = binderPath ?? openedOriginal?.path ?? null
   /** The document exactly as it was opened: there is no work in it to keep. */
   const untouched = useRef<string | null>(null)
+  const autosaveFailed = useRef(false)
   useLayoutEffect(() => {
     untouched.current = openedOriginal && !openedOriginal.recovered ? serializedSession : null
     // Only the moment of opening counts, not the edits after it.
@@ -2845,8 +2848,11 @@ export default function App(): React.JSX.Element {
       autosavedBinder.current = null
       void window.wpt.discardBinderAutosave(before).catch(() => {})
     }
+    const working = dirty && (!!binderPath || serializedSession !== untouched.current)
+    // Until something on disk holds this work, a crash is reported at the next start.
+    window.wpt.noteUnsavedWork(working ? autosaveHome ?? session.sources[0]?.name ?? 'an unsaved binder' : null)
     if (!autosaveHome) return
-    if (!dirty || (!binderPath && serializedSession === untouched.current)) {
+    if (!working) {
       // Undo went back to the saved version, or a save just finished. A leftover
       // autosave would offer the undone work again after a crash. Only one this
       // window wrote is removed; main runs it after any write already started.
@@ -2857,22 +2863,19 @@ export default function App(): React.JSX.Element {
     }
     const timer = window.setTimeout(() => {
       autosavedBinder.current = autosaveHome
-      void window.wpt.autosaveBinder(autosaveHome, session).catch(() => {
-        // An autosave that cannot be written must not interrupt editing. The
-        // binder on disk is still whatever was last saved.
+      void window.wpt.autosaveBinder(autosaveHome, session).then(() => {
+        autosaveFailed.current = false
+        if (liveRefs.current.session === session) window.wpt.noteUnsavedWork(null)
+      }, () => {
+        // An autosave that cannot be written must not interrupt editing, but it
+        // must not pass in silence either. Say so once, not after every change.
+        if (autosaveFailed.current) return
+        autosaveFailed.current = true
+        setStatus('LedgerPDF could not keep a recovery copy of your latest changes. Save soon.')
       })
     }, 1500)
     return () => window.clearTimeout(timer)
   }, [session, serializedSession, binderPath, autosaveHome, dirty])
-
-  // Edited pages no save holds yet. An autosave takes them over a moment later;
-  // where there is none, the next start can still say that they were lost.
-  const savedFiles = useRef<ReadonlySet<string>>(new Set())
-  useLayoutEffect(() => {
-    const files = session.sources.map((source) => source.path)
-    if (!dirty) savedFiles.current = new Set(files)
-    window.wpt.noteUnsavedEdits(files.filter((file) => isPrivateDocumentFile(file) && !savedFiles.current.has(file)))
-  }, [session.sources, dirty])
 
   /**
    * Core write. Takes the session explicitly — never reads render-time state.
@@ -2903,7 +2906,11 @@ export default function App(): React.JSX.Element {
             includeVariance: includeTapeVariance,
             ...(flatten && bookmarkIndexPreviewId ? { bookmarkIndexPreviewId } : {}),
             ...(accessible ? { accessible: true, ...(accessibleMeta ? { accessibleMeta } : {}) } : {}) }),
-          ticket
+          ticket,
+          {
+            files: [...new Set([target, ...past.current, ...future.current].flatMap((entry) => entry.sources.map((source) => source.path)))],
+            sha256s: originalHashes(target, ...past.current, ...future.current)
+          }
         )
         if (res.ok) {
           const r = res.result as {
@@ -2945,8 +2952,8 @@ export default function App(): React.JSX.Element {
    * Save the binder. One file, one action.
    *
    * The first save of an opened PDF makes a separate edited copy beside it.
-   * `over` replaces the original instead, and so does picking the original in
-   * the Save As window. Main asks before either one.
+   * `over` replaces the original instead, after main asks. Nothing else does:
+   * main refuses the original's name when it is picked in the Save As window.
    */
   const saveBinder = useCallback(
     async (forceDialog = false, over = false) => {
@@ -2965,7 +2972,8 @@ export default function App(): React.JSX.Element {
           const revision = liveRevision.current
           const documentId = liveDocumentId.current
           const name = binderPath ? `${baseName(binderPath).replace(/\.pdf$/i, '')} (editable copy).pdf`
-            : firstSaveName(binderStem, session.sources.map((source) => source.path))
+            : firstSaveName(binderStem, [...(openedOriginal ? [openedOriginal.path] : []),
+              ...session.sources.flatMap((source) => [source.path, source.name])])
           // Beside the PDF that was opened, which is where a person looks for the edited one.
           const folder = !binderPath && openedOriginal
             ? openedOriginal.path.slice(0, openedOriginal.path.length - baseName(openedOriginal.path).length) : ''
@@ -2980,13 +2988,11 @@ export default function App(): React.JSX.Element {
             return setStatus('This file is still the source of the active binder. Choose a different name.')
           }
         }
-        const history = [session, ...past.current, ...future.current]
-        const replaced = out === binderPath ? undefined
-          : openedOriginal?.path === out ? openedOriginal
-          : history.flatMap((entry) => entry.sources).find((source) => source.path === out && source.fingerprint)
+        // Picking the original in a Save window is not asking for this. Main refuses that name.
+        const replaced = over ? openedOriginal : null
         if (replaced && ticket) {
-          const sha256 = 'sha256' in replaced ? replaced.sha256 : replaced.fingerprint!.sha256
-          const answer = await window.wpt.saveOverOriginal(out, sha256, ticket)
+          const { sha256 } = replaced
+          const answer = await window.wpt.saveOverOriginal(out, sha256, ticket, originalPagesKept(session, sha256))
           if (!answer.ok) {
             return setStatus(answer.cancelled ? 'Nothing was saved. The original was not changed.' : `Nothing was saved. ${answer.error}`)
           }
@@ -3022,7 +3028,7 @@ export default function App(): React.JSX.Element {
         }
         if (!replaced && openedOriginal && !binderPath) {
           // The first separate copy. Say what stayed behind, because the copy is what people send and file.
-          const missing = await window.wpt.notInCopy(openedOriginal.path).catch(() => [])
+          const missing = await window.wpt.notInCopy(openedOriginal.path, originalPagesKept(target, openedOriginal.sha256)).catch(() => [])
           if (missing.length) {
             setStatus(`Saved ${baseName(out)}. This copy does not have the original’s ${missing.map((one) => one.replace(/^a /, '')).join(' or ')}. The original still does.`)
           }

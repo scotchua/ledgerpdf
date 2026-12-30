@@ -33,6 +33,7 @@ function reason(raw: string | undefined): string | undefined {
   switch (/\bSEARCHABLE_[A-Z_]+\b/.exec(raw ?? '')?.[0]) {
     case 'SEARCHABLE_ALREADY_SEARCHABLE': return undefined
     case 'SEARCHABLE_NO_BACKEND': return OCR_PROGRAM_MISSING
+    case 'SEARCHABLE_READ_FAILED': return 'The program that reads scanned pages failed or took too long on this file. Try it again.'
     case 'SEARCHABLE_NO_TEXT': return 'No readable words were found on the scanned pages.'
     case 'SEARCHABLE_SOURCE_CHANGED': return 'The file changed on disk while it was being read. Open it again.'
     case 'SEARCHABLE_SIGNED': return 'This PDF is digitally signed, and adding text would break the signature.'

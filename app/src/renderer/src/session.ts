@@ -787,6 +787,23 @@ export function repointSourceFile(session: Session, from: string, sha256: string
     : session
 }
 
+/** The SHA-256 of every file this document was made from, before or after it was saved and reopened. */
+export function originalHashes(...sessions: Session[]): string[] {
+  return [...new Set(sessions.flatMap((session) => [
+    ...(Array.isArray(session.originals) ? session.originals : []),
+    ...session.sources.flatMap((source) => [...(source.editedFrom ?? []), ...(source.fingerprint ? [source.fingerprint.sha256] : [])])
+  ]))].filter(isSha256)
+}
+
+const isSha256 = (hash: unknown): hash is string => typeof hash === 'string' && /^[0-9a-f]{64}$/.test(hash)
+
+/** The pages (0-based) of one original file that are still in the document, edited or not. */
+export function originalPagesKept(session: Session, sha256: string): number[] {
+  const own = new Set(session.sources.filter((source) =>
+    source.fingerprint?.sha256 === sha256 || source.editedFrom?.includes(sha256)).map((source) => source.id))
+  return [...new Set(session.pages.filter((page) => own.has(page.source)).map((page) => page.index))].sort((a, b) => a - b)
+}
+
 export function tapeSourceAvailable(session: Session, source: TapeSource): boolean {
   if (!tapeSourceSchema.safeParse(source).success) return false
   const page = session.pages.find((candidate) => candidate.id === source.page)
@@ -925,6 +942,11 @@ export interface Session {
   sources: SourceDoc[]
   /** Final binder order. */
   pages: BinderPage[]
+  /**
+   * SHA-256 of every file this binder was made from. A saved binder reads its
+   * pages from itself, so this is all that says a file beside it is an original.
+   */
+  originals?: string[]
   /** Monotonic id counter — keeps ids unique and stable across save/reopen. */
   seq: number
   /** User-renamed bookmarks, keyed by BookmarkNode.key. Absent = use the
@@ -1334,7 +1356,8 @@ export function rebindToBinder(
   })
 
   const { titles: _titles, bookmarkPages: _pages, bookmarks: _bookmarks, ...rest } = session
-  return { session: { ...rest, sources: [source], pages } }
+  const originals = originalHashes(session)
+  return { session: { ...rest, ...(originals.length ? { originals } : {}), sources: [source], pages } }
 }
 
 export type AutosaveRecovery =
@@ -1497,12 +1520,16 @@ function sameRecoverySources(candidate: Session, embedded: Session, rebound: Ses
  * sources it was first saved from (`embedded`); the binder source's fingerprint
  * tells the two apart. Pages added since the last save live in other files that
  * recovery has no permission to read, so they are named rather than restored.
+ *
+ * `own` are sources whose private edited version is still there. Their pages
+ * keep reading it, beside the pages that come from the saved binder.
  */
 function rebaseRecovery(candidate: Session, embedded: Session, rebound: Session,
-  uncroppedPages: readonly number[]): { session: Session; notRestored?: string } | { error: string } {
+  uncroppedPages: readonly number[], own: ReadonlySet<string> = new Set()):
+{ session: Session; notRestored?: string } | { error: string } {
   const unsafe = { error: 'its pages cannot be matched to the saved binder' }
   const binderSource = (session: Session): SourceDoc | undefined =>
-    session.sources.find((source) => source.id === BINDER_SOURCE_ID)
+    session.sources.find((source) => source.id === BINDER_SOURCE_ID && !(session === candidate && own.has(source.id)))
   const now = binderSource(candidate)
   const saved = binderSource(embedded)
   if (now && saved && (!now.fingerprint || !saved.fingerprint)) return unsafe
@@ -1512,20 +1539,27 @@ function rebaseRecovery(candidate: Session, embedded: Session, rebound: Session,
   const samePlace = (a: BinderPage, b: BinderPage): boolean => a.source === b.source && a.index === b.index
   const positions = new Map<string, number>()
   for (const page of candidate.pages) {
-    const own = baseline.pages.findIndex((other) => other.id === page.id)
+    if (own.has(page.source)) continue
+    const same = baseline.pages.findIndex((other) => other.id === page.id)
     // An id that now names a different sheet means the two files are unrelated.
-    if (own >= 0 && !samePlace(baseline.pages[own], page)) return unsafe
-    const at = own >= 0 ? own : baseline.pages.findIndex((other) => samePlace(other, page))
+    if (same >= 0 && !samePlace(baseline.pages[same], page)) return unsafe
+    const at = same >= 0 ? same : baseline.pages.findIndex((other) => samePlace(other, page))
     if (at >= 0) positions.set(page.id, at)
   }
   if (!positions.size) return unsafe
 
-  const added = candidate.pages.filter((page) => !positions.has(page.id)).map((page) => page.id)
+  const added = candidate.pages.filter((page) => !positions.has(page.id) && !own.has(page.source)).map((page) => page.id)
   const kept = added.length ? deletePages(candidate, added) : candidate
 
   const whole = new Set(uncroppedPages)
+  // The saved binder is one source with a fixed id. An edited version of an earlier one needs another.
+  const ownId = (id: string): string => id === BINDER_SOURCE_ID ? `${BINDER_SOURCE_ID}-edited` : id
   const pages: BinderPage[] = []
   for (const page of kept.pages) {
+    if (own.has(page.source)) {
+      pages.push({ ...page, source: ownId(page.source) })
+      continue
+    }
     const at = positions.get(page.id)!
     const before = baseline.pages[at]
     const { crop: savedCrop, ...now } = rebound.pages[at]
@@ -1552,8 +1586,10 @@ function rebaseRecovery(candidate: Session, embedded: Session, rebound: Session,
     if (carried.incomplete) missing.push('changes to existing bookmarks')
     outline = carried.outline
   }
+  const originals = originalHashes(candidate, embedded, rebound)
   return {
-    session: { ...rest, ...outline, sources: rebound.sources, pages },
+    session: { ...rest, ...outline, ...(originals.length ? { originals } : {}), pages, sources: [...rebound.sources,
+      ...kept.sources.filter((source) => own.has(source.id)).map((source) => ({ ...source, id: ownId(source.id) }))] },
     ...(missing.length ? { notRestored: missing.join(' and ') } : {})
   }
 }
@@ -1563,11 +1599,12 @@ function rebaseRecovery(candidate: Session, embedded: Session, rebound: Session,
  *
  * They are in private files, not in the saved binder. When every page can come
  * back from those files, the autosave is used exactly as it was (`whole`).
- * Otherwise the rest is recovered onto the saved pages and the lost edits are
- * reported, with each page back to the identity those saved pages have.
+ * When only some can, `own` names their sources and the other pages come from
+ * the saved binder. An edit whose file is gone is reported, and its pages go
+ * back to the identity the saved ones have.
  */
 function recoverFileEdits(candidate: Session, embedded: Session, rebound: Session, available: unknown[]):
-{ session: Session; whole: boolean; notRestored?: string } | { error: string } {
+{ session: Session; whole: boolean; own?: Set<string>; notRestored?: string } | { error: string } {
   const savedAs = (baseline: Session, source: SourceDoc): SourceDoc | undefined =>
     baseline.sources.find((other) => other.id === source.id)
   const used = new Set(candidate.pages.map((page) => page.source))
@@ -1581,6 +1618,11 @@ function recoverFileEdits(candidate: Session, embedded: Session, rebound: Sessio
   }))
   if (!edited.size) return { session: candidate, whole: false }
 
+  // A file nobody can tie to the saved binder is refused, even one that is still there.
+  const related = (source: SourceDoc): boolean => [embedded, rebound].some((baseline) => {
+    const file = savedAs(baseline, source)
+    return !!file && (!!source.editedFrom?.includes(file.fingerprint?.sha256 ?? '') || undone(source, file))
+  })
   const editedIds = new Set([...edited].map((source) => source.id))
   const saved = (page: BinderPage): boolean => [embedded, rebound].some((baseline) =>
     baseline.pages.some((other) => other.id === page.id))
@@ -1593,21 +1635,28 @@ function recoverFileEdits(candidate: Session, embedded: Session, rebound: Sessio
 
   // A file added since the last save is not in either one, and its pages are dropped by the page matching.
   const restored = new Map<string, { source: SourceDoc; baseline: Session }>()
+  const own = new Set<string>()
   for (const source of edited) {
-    const own = [embedded, rebound].flatMap((baseline) => {
+    if (available.includes(source.path) && related(source)) {
+      own.add(source.id)
+      continue
+    }
+    const saves = [embedded, rebound].flatMap((baseline) => {
       const file = savedAs(baseline, source)
       return file ? [{ source: file, baseline }] : []
     })
-    if (!own.length) continue
-    const from = own.find((one) => source.editedFrom?.includes(one.source.fingerprint?.sha256 ?? '') || undone(source, one.source))
+    if (!saves.length) continue
+    const from = saves.find((one) => source.editedFrom?.includes(one.source.fingerprint?.sha256 ?? '') || undone(source, one.source))
     if (!from) return { error: 'its pages cannot be matched to the saved binder' }
     restored.set(source.id, from)
   }
+  const lost = [...edited].filter((source) => !own.has(source.id))
   return {
     whole: false,
-    notRestored: [...edited].some((source) => [...restored.values()].some((from) => undone(source, from.source)))
+    ...(own.size ? { own } : {}),
+    ...(lost.length ? { notRestored: lost.some((source) => [...restored.values()].some((from) => undone(source, from.source)))
       ? 'an Undo or edit to the page text since the last save, so those pages are as they were saved'
-      : 'text edits and recognized text since the last save',
+      : 'text edits and recognized text since the last save' } : {}),
     session: {
       ...candidate,
       sources: candidate.sources.map((source) => restored.get(source.id)?.source ?? source),
@@ -1677,10 +1726,11 @@ export function recoverBinderAutosave(
   }
 
   if (
-    !sameRecoveryStructure(candidate, embedded) &&
-    !sameRecoveryStructure(candidate, rebound)
+    edits.own ||
+    (!sameRecoveryStructure(candidate, embedded) &&
+    !sameRecoveryStructure(candidate, rebound))
   ) {
-    const rebased = rebaseRecovery(candidate, embedded, rebound, uncroppedPages)
+    const rebased = rebaseRecovery(candidate, embedded, rebound, uncroppedPages, edits.own)
     return done('error' in rebased ? rebased : { session: rebased.session, ...report(rebased.notRestored) })
   }
 
@@ -4708,6 +4758,7 @@ export function parseSession(raw: unknown): { session: Session } | { error: stri
         ? DETACHED_FINDING_SESSION_VERSION
         : s.calculatorMemoryCents !== undefined ? MEMORY_SESSION_VERSION
         : usesGraphicStamps(s) ? GRAPHIC_SESSION_VERSION : TEXT_SESSION_VERSION,
+      ...(Array.isArray(s.originals) ? { originals: [...new Set(s.originals.filter(isSha256))] } : {}),
       ...(s.graphicAssets ? { graphicAssets: s.graphicAssets } : {}),
       ...(s.graphicStamps ? { graphicStamps: s.graphicStamps } : {}),
       ...(exceptions?.success ? { footingExceptions: exceptions.data } : {}),
