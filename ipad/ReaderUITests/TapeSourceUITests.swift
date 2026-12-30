@@ -91,16 +91,22 @@ final class TapeSourceUITests: XCTestCase {
         for axis in 2...3 { XCTAssertEqual(restored[axis], start[axis], accuracy: 0.5) }
         XCTAssertEqual(app.staticTexts["tape.total"].label, "750.00")
         tap("tape.source.0")
-        _ = viewport(page: 0, marks: 1)
+        let beforeInspector: [Double]
         if zoom == 1 {
             tap("tape.close")
+            beforeInspector = viewport(page: 0, marks: 0)
+            XCTAssertTrue(app.staticTexts["reader.find.count"].label.contains("No selection"))
             tap("reader.find.reopen")
             XCTAssertTrue(app.buttons["reader.find.result.1"].waitForExistence(timeout: 5))
         } else {
+            beforeInspector = viewport(page: 0, marks: 1)
             tap("reader.outline.open")
             XCTAssertTrue(app.buttons["reader.outline.close"].waitForExistence(timeout: 5))
         }
-        _ = viewport(page: 0, marks: 0)
+        let afterInspector = viewport(page: 0, marks: 0, zoom: beforeInspector[1])
+        for axis in 2...3 {
+            XCTAssertEqual(afterInspector[axis], beforeInspector[axis], accuracy: 0.5)
+        }
     }
 
     func testLinkedTotalEditAndUndo() {
@@ -171,6 +177,15 @@ final class TapeSourceUITests: XCTestCase {
         tap("reader.find.close")
         tap("reader.tape")
         XCTAssertEqual(input.value as? String, "4.2")
+        tap("matrix.375")
+        tap("Clear entry")
+        input.tap()
+        input.typeText("1234567.89")
+        tap("tape.submit")
+        XCTAssertEqual(app.staticTexts["tape.total"].label, "1235167.89")
+        XCTAssertEqual(app.staticTexts["tape.delta"].label, "+1234417.89")
+        XCTAssertTrue(stated.isHittable)
+        capture("Linked large variance at 375")
     }
 
     func testBalancedScratchTapeDoesNotClearSavedFinding() {

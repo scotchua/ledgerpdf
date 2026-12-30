@@ -135,7 +135,7 @@ struct TapePanel: View {
                         Text(compactStatus).font(.caption).minimumScaleFactor(0.6)
                     }
                     Text(tape.difference.map { CalculatorTape.amount($0, signed: true) } ?? "—")
-                        .font(.subheadline.bold().monospacedDigit()).minimumScaleFactor(0.5)
+                        .font(.subheadline.bold().monospacedDigit()).minimumScaleFactor(tape.statedSource == nil ? 0.5 : 0.4)
                         .accessibilityIdentifier("tape.delta")
                 }
                 .frame(maxWidth: .infinity)
@@ -159,7 +159,7 @@ struct TapePanel: View {
         VStack(spacing: 1) {
             Text(title).font(.caption)
             Text(cents.map { CalculatorTape.amount($0) } ?? (id == "tape.total" ? "—" : "Unset"))
-                .font(.subheadline.bold().monospacedDigit()).minimumScaleFactor(0.5)
+                .font(.subheadline.bold().monospacedDigit()).minimumScaleFactor(tape.statedSource == nil ? 0.5 : 0.4)
                 .accessibilityIdentifier(id)
         }
         .frame(maxWidth: .infinity, minHeight: 44)
@@ -298,9 +298,10 @@ struct TapePanel: View {
                 if compact {
                     VStack(spacing: 1) {
                         Image(systemName: "link")
-                        Text("Page \(page)").font(.caption2.monospacedDigit())
+                        Text("p. \(page)").font(.caption2.monospacedDigit())
+                            .lineLimit(1).minimumScaleFactor(0.5)
                     }
-                    .padding(.horizontal, 4)
+                    .frame(width: 44)
                 } else {
                     Label("Page \(page)", systemImage: "link")
                         .font(.footnote.weight(.semibold))

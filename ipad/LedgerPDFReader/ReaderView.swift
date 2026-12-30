@@ -579,8 +579,8 @@ struct ReaderView: View {
                     TapePanel(tape: tapeBinding(in: pdf), docked: wide, sourceProblem: tapeJumpProblem,
                               onEntry: { showReaderTools = false },
                               onSource: { jump(to: $0, in: pdf) }, close: {
+                                  leaveTapeSource(in: pdf)
                                   showingTape = false
-                                  tapeJumpProblem = nil
                               })
                         .disabled(presentationBusy)
                 }
@@ -948,7 +948,7 @@ struct ReaderView: View {
                     showingFind = false
                     cancelNote()
                     showReaderTools = false
-                    tapeJumpProblem = nil
+                    if showingTape { leaveTapeSource(in: pdf) }
                     showingTape.toggle()
                 } label: {
                     Label(narrow ? "Tape" : "Calculator Tape", systemImage: "plus.forwardslash.minus")
@@ -1260,7 +1260,10 @@ struct ReaderView: View {
             !report.pagesUnreadable.isEmpty || !report.pagesSkippedForTextLimit.isEmpty ||
             !report.pagesWithoutNativeText.isEmpty || report.unlocatableNativeHits > 0
         let lowerBound = max(report.matches.count, report.hitCountLowerBound)
-        return "Match \(position.map { $0 + 1 } ?? 0) of \(partial ? "at least " : "")\(lowerBound)\(partial ? " · partial results" : "")"
+        guard let position else {
+            return "\(partial ? "At least " : "")\(lowerBound) matches · No selection"
+        }
+        return "Match \(position + 1) of \(partial ? "at least " : "")\(lowerBound)\(partial ? " · partial results" : "")"
     }
 
     @ViewBuilder
@@ -1305,7 +1308,8 @@ struct ReaderView: View {
     private func leaveTapeSource(in pdf: LocalPDF) {
         // Switching inspectors can recreate the landscape canvas. Start it at
         // the reader's current position, without replaying the last jump.
-        if tapeSourceMatch != nil, let viewport = visibleViewport(in: pdf) {
+        if tapeSourceMatch != nil || (findReport != nil && selectedFindID == nil),
+           let viewport = visibleViewport(in: pdf) {
             targetAnchor = .viewport(center: viewport.center, relativeZoom: viewport.relativeZoom)
         }
         tapeSourceMatch = nil
