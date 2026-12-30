@@ -41,8 +41,19 @@ final class RecoveryLab {
         let expires: Int
     }
 
+    private enum Staging {
+        case partialRows([Int64])
+        case converting([String])
+        case unchecked(Snapshot)
+        case verified(Snapshot)
+    }
+
+    enum Progress: Equatable {
+        case idle, partialRows(Int), converting(Int), unchecked, verified
+    }
+
     private struct Slot {
-        var staged: Snapshot?
+        var staged: Staging?
         var published: Snapshot?
         // A truncated candidate may have a perfectly plausible total. Keep
         // it outside the published slot even when no previous revision exists.
@@ -95,21 +106,66 @@ final class RecoveryLab {
         windows[window]?.tape
     }
 
-    func save(_ window: String, expires: Int, fault: Fault? = nil) -> Bool {
+    func progress(_ window: String) -> Progress {
+        guard let key = windows[window]?.key else { return .idle }
+        switch slots[key]?.staged {
+        case .partialRows(let rows): return .partialRows(rows.count)
+        case .converting(let strings): return .converting(strings.count)
+        case .unchecked: return .unchecked
+        case .verified: return .verified
+        case nil: return .idle
+        }
+    }
+
+    func save(_ window: String, expires: Int, fault: Fault? = nil, interruptAt: Int = 0) -> Bool {
         guard let live = windows[window], tick < expires,
               live.tape.matchesSourceBinding(sessionID: live.key.session, digest: live.key.digest) else {
             return false
         }
         cancel(window)
+        slots[live.key]?.staged = nil
         guard fault != .terminateBeforeStaging else { return false }
-        slots[live.key, default: Slot()].staged = Snapshot(tape: live.tape, expires: expires)
-
-        guard fault == nil || fault == .terminateAfterPublication,
-              let staged = slots[live.key]?.staged else {
+        let rows = live.tape.lines
+        let limit = max(0, min(interruptAt, rows.count))
+        if fault == .exhaustionBeforePublication {
+            // A bounded sink runs out of space before the commit record.
+            var written: [Int64] = []
+            for row in rows.prefix(limit) { written.append(row.cents) }
+            slots[live.key, default: Slot()].staged = .partialRows(written)
             return false
         }
+        if fault == .migrationInterruptionBeforePublication {
+            // Synthetic conversion only. Leave the previous version intact
+            // while producing the new decimal representation row by row.
+            var converted: [String] = []
+            for row in rows.prefix(limit) { converted.append(CalculatorTape.amount(row.cents)) }
+            slots[live.key, default: Slot()].staged = .converting(converted)
+            return false
+        }
+        let snapshot = Snapshot(tape: live.tape, expires: expires)
+        slots[live.key, default: Slot()].staged = .unchecked(snapshot)
+        guard fault != .terminateAfterStaging,
+              case .unchecked(let pending) = slots[live.key]?.staged,
+              validBalances(pending.tape) else { return false }
+        slots[live.key]?.staged = .verified(pending)
+        guard fault != .terminateBeforePublication,
+              case .verified(let staged) = slots[live.key]?.staged else { return false }
         slots[live.key] = Slot(published: staged)
         return fault == nil
+    }
+
+    private func validBalances(_ tape: CalculatorTape) -> Bool {
+        var sum: Int64 = 0
+        for row in tape.lines {
+            let (next, overflow) = sum.addingReportingOverflow(row.cents)
+            guard !overflow, next == row.balance else { return false }
+            sum = next
+        }
+        guard let total = tape.calculated, let stated = tape.stated else {
+            return tape.difference == nil
+        }
+        let (delta, overflow) = total.subtractingReportingOverflow(stated)
+        return !overflow && tape.difference == delta
     }
 
     func relaunched() -> RecoveryLab {

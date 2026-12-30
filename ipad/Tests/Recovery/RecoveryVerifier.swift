@@ -62,7 +62,7 @@ private func restore(_ lab: Lab, _ window: String) -> Bool {
     return lab.activate(request)
 }
 
-private func exercise(_ vector: Corpus.Vector, corpus: Corpus) {
+private func exercise(_ vector: Corpus.Vector, corpus: Corpus, trial: Int) {
     var lab = Lab(tick: vector.initialTick)
     let documents = corpus.documents.mapValues {
         Lab.Document(session: UUID(), digest: UUID().uuidString, name: $0)
@@ -124,7 +124,17 @@ private func exercise(_ vector: Corpus.Vector, corpus: Corpus) {
             let name = step.attemptedRevision!
             lab.open(key, document: documents[corpus.revisions[name]!.document]!, tape: revisions[name]!)
             let fault = Lab.Fault(rawValue: step.fault!)!
-            precondition(!lab.save(key, expires: 120, fault: fault))
+            let count = trial % (revisions[name]!.lines.count + 1)
+            precondition(!lab.save(key, expires: 120, fault: fault, interruptAt: count))
+            let expected: Lab.Progress
+            switch fault {
+            case .terminateBeforeStaging, .terminateAfterPublication: expected = .idle
+            case .terminateAfterStaging: expected = .unchecked
+            case .terminateBeforePublication: expected = .verified
+            case .exhaustionBeforePublication: expected = .partialRows(count)
+            case .migrationInterruptionBeforePublication: expected = .converting(count)
+            }
+            precondition(lab.progress(key) == expected)
             lab = lab.relaunched()
             precondition(lab.tape(key) == nil)
             for (window, snapshot) in vector.initialWindows { open(window, snapshot) }
@@ -183,8 +193,8 @@ private enum RecoveryVerifier {
         var faults: [String: Int] = [:]
         for vector in corpus.vectors {
             let fault = vector.steps.first?.fault
-            for _ in 0..<(fault == nil ? 1 : 100) {
-                exercise(vector, corpus: corpus)
+            for trial in 0..<(fault == nil ? 1 : 100) {
+                exercise(vector, corpus: corpus, trial: trial)
                 if let fault { faults[fault, default: 0] += 1 }
             }
         }
