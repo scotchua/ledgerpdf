@@ -6166,4 +6166,8 @@ textarea:focus-visible,
 /* On smaller windows the message needs this room. Shortcuts (?) lists the keys. */
 @media (pointer: coarse), (max-width: 1400px) {
   .statusbar .key-hints { display: none; }
+  /* Beside the counts and buttons it can be left one letter wide, which made
+     the bar taller than the page. The rest moves to a second row instead. */
+  .statusbar { flex-wrap: wrap; }
+  .statusbar > span.status-text:first-child { flex: 1 1 260px; }
 }

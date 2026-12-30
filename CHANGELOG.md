@@ -111,6 +111,8 @@ Versioning once a stable compatibility promise is published.
   Tools sheet.
 ### Fixed
 
+- On a small window the message at the bottom could break into one-letter lines
+  and cover most of the page. It now takes a row of its own when it needs one.
 - **Unsaved work is no longer dropped without asking.** Closing or choosing another
   PDF in Fill form, Create a fillable PDF, Redact a copy or Document Intelligence
   asks first when there are changes, new fields, marked areas or table corrections

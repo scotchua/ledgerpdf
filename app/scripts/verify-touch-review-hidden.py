@@ -348,9 +348,9 @@ def check_pdf_tools_menu(page, cdp):
         items.first.evaluate("el => el.scrollIntoView({block: 'nearest'})")
         assert menu.locator('.form-copy-trigger').get_attribute('aria-keyshortcuts') == 'Control+Shift+U Meta+Shift+U'
         page.keyboard.press('ArrowDown')
-        assert menu.locator('.compare-trigger').evaluate('node => document.activeElement === node')
+        assert menu.locator(PDF_TOOL_ITEMS[1][0]).evaluate('node => document.activeElement === node')
         page.keyboard.press('ArrowDown')
-        assert menu.locator('.pdf-accessibility-trigger').evaluate('node => document.activeElement === node')
+        assert menu.locator(PDF_TOOL_ITEMS[2][0]).evaluate('node => document.activeElement === node')
         page.keyboard.press('End')
         assert last_item.evaluate('node => document.activeElement === node')
         box_on_screen(page, '.pdf-tools-menu', ('after End', width, height))
