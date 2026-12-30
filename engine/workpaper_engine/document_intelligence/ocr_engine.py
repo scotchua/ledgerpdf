@@ -368,16 +368,15 @@ def available_ocr_backends(*, onnx_model_path: str | None = None) -> list[dict[s
     tess = _find_tesseract_exe()
     tess_langs: list[str] = []
     if tess:
-        prefix = bundled_tesseract.tessdata_prefix(tess)
-        r = subprocess.run(
-            [tess, "--list-langs"],
-            capture_output=True,
-            # The first line names the data folder in UTF-8, whatever the PC's own encoding is.
-            encoding="utf-8",
-            errors="replace",
-            timeout=10,
-            env={**os.environ, "TESSDATA_PREFIX": prefix} if prefix else None,
-        )
+        own = {}
+        if bundled_tesseract.is_bundled(tess):
+            own = {
+                # The first line names the data folder in UTF-8, whatever the PC's own encoding is.
+                "encoding": "utf-8",
+                "errors": "replace",
+                "env": {**os.environ, "TESSDATA_PREFIX": bundled_tesseract.tessdata_prefix(tess)},
+            }
+        r = subprocess.run([tess, "--list-langs"], capture_output=True, text=True, timeout=10, **own)
         if r.returncode == 0:
             tess_langs = [ln.strip() for ln in r.stdout.splitlines()[1:] if ln.strip()]
     backends.append(

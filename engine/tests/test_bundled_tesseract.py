@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 
@@ -22,6 +23,9 @@ def packaged(tmp_path, monkeypatch):
         folder.mkdir(parents=True)
         (folder / name).write_bytes(b"")
         (folder / name).chmod(0o755)
+    for data in bundled_tesseract.DATA:
+        (engine / "tesseract" / "tessdata" / data).parent.mkdir(parents=True, exist_ok=True)
+        (engine / "tesseract" / "tessdata" / data).write_bytes(b"")
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(sys, "executable_for_test", sys.executable, raising=False)
     monkeypatch.setattr(sys, "executable", str(engine / "workpaper-engine"))
@@ -97,6 +101,30 @@ def test_language_list_comes_from_the_bundled_data(packaged, monkeypatch):
     assert os.path.samefile(seen["exe"], packaged[0])
     assert os.path.samefile(os.path.dirname(seen["prefix"]), packaged[0].parent)
     assert tesseract["languages"] == ["eng", "osd"]
+
+
+def test_another_copys_language_list_is_read_as_it_always_was(packaged, monkeypatch):
+    packaged[0].unlink()
+    seen = {}
+
+    def fake_run(command, **options):
+        seen.update(options, exe=command[0])
+        return subprocess.CompletedProcess(command, 0, "List:\neng\n", "")
+
+    monkeypatch.setattr(ocr_engine.subprocess, "run", fake_run)
+    ocr_engine.available_ocr_backends()
+    assert os.path.samefile(seen.pop("exe"), packaged[1])
+    assert seen == {"capture_output": True, "text": True, "timeout": 10}
+
+
+@pytest.mark.parametrize("lost", [*bundled_tesseract.DATA, "everything"])
+def test_a_bundled_copy_that_lost_its_data_is_not_used(packaged, lost):
+    """It would read whatever language data is in the folder it is started from."""
+    data = packaged[0].parent / "tessdata"
+    shutil.rmtree(data) if lost == "everything" else (data / lost).unlink()
+    assert bundled_tesseract.bundled_exe() is None
+    for find in (ocr._tesseract_exe, ocr_engine._find_tesseract_exe):
+        assert os.path.samefile(find(), packaged[1])
 
 
 def test_source_checkout_has_no_bundled_copy(monkeypatch):
