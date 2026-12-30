@@ -51,7 +51,8 @@ struct DraftStoreVerifier {
         defer { try? fm.removeItem(at: root) }
         let checks: [(String, (URL) throws -> Void)] = [
             ("lifecycle", verifyLifecycle), ("concurrency", verifyConcurrency), ("corruption", verifyCorruption),
-            ("links", verifyLinks), ("backup exclusion", verifyProtection), ("faults", verifyFailures),
+            ("scan denied", verifyScanDenied), ("links", verifyLinks), ("backup exclusion", verifyProtection),
+            ("faults", verifyFailures),
             ("interruption", { try verifyInterruptions($0, iterations: iterations) })
         ]
         for (name, run) in checks {
@@ -266,6 +267,35 @@ struct DraftStoreVerifier {
         try check(try Data(contentsOf: marker) == untouched, "hard link target remained untouched")
     }
 
+    private static func verifyScanDenied(_ root: URL) throws {
+        let directory = location(root, "scan-denied")
+        let storage = store(directory)
+        let healthy = try storage.save(oldBytes, digest: digest, replacing: nil)
+        let denied = try storage.save(newBytes, digest: digest, replacing: nil)
+        let path = draft(directory, denied).path
+        func chmodACL(_ arguments: [String]) throws {
+            let chmod = Process()
+            chmod.executableURL = URL(fileURLWithPath: "/bin/chmod")
+            chmod.arguments = arguments + [path]
+            try chmod.run()
+            chmod.waitUntilExit()
+            try check(chmod.terminationReason == .exit && chmod.terminationStatus == 0, "test could not change ACL")
+        }
+        try chmodACL(["+a", "everyone deny read"])
+        defer { try? chmodACL(["-N"]) }
+        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        let openError = errno
+        if fd >= 0 { close(fd) }
+        try check(fd < 0 && openError == EACCES, "kernel denied a private regular file")
+        try fails(.unavailable) { _ = try storage.list(digest: digest) }
+        try fails(.unavailable) { _ = try storage.nextExpiration() }
+        try fails(.unavailable) { try storage.purgeExpired() }
+        try chmodACL(["-N"])
+        let recovered = try storage.list(digest: digest)
+        try check(Set(recovered.map(\.id)) == [healthy.id, denied.id], "list recovers both records when ACL is restored")
+        try check(try storage.load(healthy, digest: digest) == oldBytes, "unreadable neighbor left healthy data intact")
+    }
+
     private static func verifyBackup(_ url: URL, mode: Int) throws {
         let attributes = try fm.attributesOfItem(atPath: url.path)
         try check(attributes[.posixPermissions] as? Int == mode, "private permissions at \(url.lastPathComponent)")
@@ -372,22 +402,29 @@ struct DraftStoreVerifier {
             throw CheckFailure(description: "invalid interruption child arguments")
         }
         let directory = URL(fileURLWithPath: arguments[3], isDirectory: true)
-        let original = try store(directory).list(digest: digest).first
+        var lastBoundary: Boundary?
         let faulty = store(directory, fault: { boundary in
+            lastBoundary = boundary
             if boundary == point {
                 kill(getpid(), SIGKILL)
                 _exit(97)
             }
         })
-        switch mode {
-        case .empty:
-            _ = try faulty.save(newBytes, digest: digest, replacing: nil)
-        case .replacement:
-            guard let original else { throw CheckFailure(description: "missing replacement fixture") }
-            _ = try faulty.save(newBytes, digest: digest, replacing: original)
-        case .migration:
-            guard let original else { throw CheckFailure(description: "missing migration fixture") }
-            _ = try faulty.load(original, digest: digest)
+        do {
+            let original = try store(directory).list(digest: digest).first
+            switch mode {
+            case .empty:
+                _ = try faulty.save(newBytes, digest: digest, replacing: nil)
+            case .replacement:
+                guard let original else { throw CheckFailure(description: "missing replacement fixture") }
+                _ = try faulty.save(newBytes, digest: digest, replacing: original)
+            case .migration:
+                guard let original else { throw CheckFailure(description: "missing migration fixture") }
+                _ = try faulty.load(original, digest: digest)
+            }
+        } catch {
+            let reached = lastBoundary?.rawValue ?? "no boundary"
+            throw CheckFailure(description: "\(mode.rawValue) targeting \(point.rawValue) failed after \(reached): \(error)")
         }
         throw CheckFailure(description: "child missed \(point.rawValue)")
     }
@@ -397,7 +434,7 @@ struct DraftStoreVerifier {
         let executable = URL(fileURLWithPath: CommandLine.arguments[0])
         for mode in Mode.allCases {
             for point in Boundary.allCases {
-                for _ in 0..<iterations {
+                for iteration in 1...iterations {
                     let storage = store(directory)
                     let original: DraftTicket?
                     switch mode {
@@ -405,13 +442,9 @@ struct DraftStoreVerifier {
                     case .replacement: original = try storage.save(oldBytes, digest: digest, replacing: nil)
                     case .migration: original = try storage.writeLegacyFixture(oldBytes, digest: digest)
                     }
-                    let child = Process()
-                    child.executableURL = executable
-                    child.arguments = ["--interrupt", mode.rawValue, point.rawValue, directory.path]
-                    try child.run()
-                    child.waitUntilExit()
-                    try check(child.terminationReason == .uncaughtSignal && child.terminationStatus == SIGKILL,
-                              "\(mode.rawValue) child was not killed at \(point.rawValue)")
+                    let child = try runChild(executable, mode: mode, point: point, directory: directory)
+                    try check(child.si_code == CLD_KILLED && child.si_status == SIGKILL,
+                              "\(mode.rawValue) trial \(iteration) at \(point.rawValue) ended with wait code \(child.si_code), status \(child.si_status)")
                     let rawFiles = try entries(directory)
                     let stages = rawFiles.filter { $0.hasPrefix(".stage-") }
                     try check(stages.count <= 1, "one stage at most after interruption")
@@ -422,6 +455,15 @@ struct DraftStoreVerifier {
                     let drafts = try storage.list(digest: digest)
                     if mode == .empty && !committed {
                         try check(drafts.isEmpty, "incomplete first save must stay absent")
+                        if point == .afterDirectoryCreate {
+                            let repaired = try storage.save(newBytes, digest: digest, replacing: nil)
+                            let repairedURL = draft(directory, repaired)
+                            try check(try storage.list(digest: digest) == [repaired], "repair restored an empty unprotected store")
+                            try check(try storage.load(repaired, digest: digest) == newBytes, "repair preserved the new payload")
+                            try verifyBackup(directory, mode: 0o700)
+                            try verifyBackup(repairedURL, mode: 0o600)
+                            try check(try entries(directory) == [repairedURL.lastPathComponent], "repair left only the protected snapshot")
+                        }
                     } else {
                         try check(drafts.count == 1, "exactly one whole snapshot survives")
                         let ticket = drafts[0]
@@ -445,5 +487,23 @@ struct DraftStoreVerifier {
                 }
             }
         }
+    }
+
+    private static func runChild(_ executable: URL, mode: Mode, point: Boundary, directory: URL) throws -> siginfo_t {
+        let arguments = [executable.path, "--interrupt", mode.rawValue, point.rawValue, directory.path]
+        let strings = arguments.map { strdup($0) }
+        defer { strings.forEach { free($0) } }
+        try check(strings.allSatisfy { $0 != nil }, "could not allocate child arguments")
+        var pid: pid_t = 0
+        let error = (strings + [nil]).withUnsafeBufferPointer { terminated in
+            posix_spawn(&pid, executable.path, nil, nil, terminated.baseAddress!, nil)
+        }
+        try check(error == 0, "could not spawn interruption child: \(error)")
+        var result = siginfo_t()
+        while waitid(P_PID, id_t(pid), &result, WEXITED) != 0 {
+            guard errno == EINTR else { throw CheckFailure(description: "could not wait for interruption child") }
+        }
+        try check(result.si_pid == pid, "wait result did not identify our child")
+        return result
     }
 }

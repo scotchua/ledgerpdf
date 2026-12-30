@@ -45,7 +45,9 @@ source jumps. A saved footing finding may still open its verified page.
    The PDF, its filename, its path and surrounding text stay out of the draft.
 2. Choose **Update Saved Draft** to capture later changes. The deadline stays
    24 hours from the first save. Changes between saves live only in the window.
-   A different window can save its own snapshot.
+   A different window can save its own snapshot. If another window updates
+   your draft, choose **Save as New Draft** to keep your own edits separately.
+   The two drafts then have independent deadlines.
 3. Open the same PDF and choose **Drafts**. Check the timestamp and identifier,
    then choose **Resume**. If the live tape has work, confirm before replacing
    it. A PDF with different bytes under the same name cannot receive the draft.

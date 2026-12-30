@@ -290,14 +290,18 @@ final class DraftStore: @unchecked Sendable {
                 } catch RecordError.damaged, RecordError.unsupported {
                     // A successfully committed inode carries the original creation as its mtime,
                     // even after replacement. Use the earlier inode date when the header is lost.
-                    if let info = try? fileInfo(name, folder: folder) {
-                        let deadline = fallbackExpiry(info)
-                        if current >= deadline {
-                            try remove(name, identity: info, folder: folder)
-                            removed = true
-                        } else {
-                            scan.consider(deadline)
-                        }
+                    let info: stat
+                    do {
+                        info = try fileInfo(name, folder: folder)
+                    } catch RecordError.missing, RecordError.damaged {
+                        continue
+                    }
+                    let deadline = fallbackExpiry(info)
+                    if current >= deadline {
+                        try remove(name, identity: info, folder: folder)
+                        removed = true
+                    } else {
+                        scan.consider(deadline)
                     }
                 } catch RecordError.missing {
                     continue
@@ -307,7 +311,7 @@ final class DraftStore: @unchecked Sendable {
             }
         }
         if removed { try syncFolder(folder) }
-        if failed && (digest == nil || scan.tickets.isEmpty) { throw StoreError.unavailable }
+        if failed { throw StoreError.unavailable }
         return scan
     }
 
@@ -602,13 +606,13 @@ final class DraftStore: @unchecked Sendable {
             throw RecordError.damaged
         }
         #endif
+        #if os(macOS)
+        // An effective exclusion from the parent isn't proof that this file
+        // still has its own marker. Always inspect the pinned inode on macOS.
+        guard Self.hasHostBackupExclusion(fd) else { throw RecordError.damaged }
+        #else
         let resource = URL(fileURLWithPath: url.path, isDirectory: name == nil)
         let excluded = try resource.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
-        #if os(macOS)
-        // macOS can return false here in temporary directories even when Foundation installed
-        // the item-specific Time Machine exclusion. Inspect that persisted flag on our own inode.
-        guard excluded == true || Self.hasHostBackupExclusion(fd) else { throw RecordError.damaged }
-        #else
         guard excluded == true else { throw RecordError.damaged }
         #endif
         try checkPinned(url, fd: fd, namedIn: folder, name: name)

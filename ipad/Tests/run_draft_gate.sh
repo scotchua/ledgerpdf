@@ -71,7 +71,7 @@ for file in "${files[@]}"; do cp -n "$run/seed/$file" "$dest/$file"; done
 (cd "$dest" && shasum -a 256 -c "$run/seed.sha256")
 rc=0
 "${build[@]}" -parallel-testing-enabled NO -only-testing:ReaderUITests/DraftUITests \
-    -only-testing:ReaderUITests/DraftPrivacyUITests \
+    -only-testing:ReaderUITests/DraftHeaderUITests -only-testing:ReaderUITests/DraftPrivacyUITests \
     -resultBundlePath "$run/drafts.xcresult" test-without-building 2>&1 | tee "$run/tests.log" || rc=$?
 (cd "$(container)/Documents" && shasum -a 256 -c "$run/seed.sha256") | tee "$run/source-check.log"
 xcrun xcresulttool get test-results summary --path "$run/drafts.xcresult" > "$run/summary.json"
@@ -82,6 +82,6 @@ python3 - "$run/summary.json" <<'PY'
 import json, sys
 with open(sys.argv[1]) as file:
     summary = json.load(file)
-if summary['passedTests'] != 6 or summary['failedTests'] or summary['skippedTests']:
-    raise SystemExit('Expected six passing draft UI tests with no skips')
+if summary['passedTests'] != 11 or summary['failedTests'] or summary['skippedTests']:
+    raise SystemExit('Expected eleven passing draft UI tests with no skips')
 PY

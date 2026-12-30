@@ -943,7 +943,11 @@ struct ReaderView: View {
 
     private func controls(for pdf: LocalPDF) -> some View {
         VStack(spacing: 8) {
-            let narrow = readerWidth < (textSize >= .xxLarge ? 720 : 550)
+            let narrow = readerWidth < (textSize >= .xxLarge ? 980 : 700)
+            let compact = readerWidth < (textSize >= .xxLarge ? 510 : 405)
+            let hasDrafts = !drafts.visibleTickets.isEmpty
+            let showBack = showingTape && !showReaderTools && pdf.canGoBack &&
+                (tape.statedSource != nil || tape.lines.contains(where: { $0.source != nil }))
             let position = Text("Page \(currentPageIndex + 1) of \(pdf.pageCount)")
                     .font(.subheadline.monospacedDigit())
                     .accessibilityFocused($positionAccessibilityFocused)
@@ -958,11 +962,10 @@ struct ReaderView: View {
                         .truncationMode(.middle)
                         .font(narrow ? .subheadline.bold() : .headline)
                         .accessibilityIdentifier("reader.filename")
-                    if narrow { position }
+                    if narrow { position.lineLimit(1).minimumScaleFactor(0.8) }
                 }
                 Spacer(minLength: 2)
-                if showingTape && !showReaderTools && pdf.canGoBack &&
-                    (tape.statedSource != nil || tape.lines.contains(where: { $0.source != nil })) {
+                if showBack {
                     Button {
                         goBack(in: pdf)
                     } label: {
@@ -986,7 +989,13 @@ struct ReaderView: View {
                     if showingTape { leaveTapeSource(in: pdf) }
                     showingTape.toggle()
                 } label: {
-                    Label(narrow ? "Tape" : "Calculator Tape", systemImage: "plus.forwardslash.minus")
+                    Group {
+                        if compact {
+                            Text("Tape").font(.subheadline.bold())
+                        } else {
+                            Label(narrow ? "Tape" : "Calculator Tape", systemImage: "plus.forwardslash.minus")
+                        }
+                    }
                         .lineLimit(1).frame(minWidth: 44, minHeight: 34)
                         .accessibilityLabel("Calculator Tape")
                 }
@@ -994,15 +1003,25 @@ struct ReaderView: View {
                 .tint(showingTape ? .teal : .indigo)
                 .keyboardShortcut("t", modifiers: [.command, .shift])
                 .accessibilityIdentifier("reader.tape")
-                if showingTape || !drafts.visibleTickets.isEmpty {
+                if showingTape || hasDrafts {
                     Button {
                         guard !presentationBusy, self.pdf === pdf else { return }
                         pageEntryFocused = false
                         drafts.open()
                     } label: {
                         Group {
-                            if narrow {
-                                Text(drafts.visibleTickets.isEmpty ? "Drafts" : "Saved Drafts")
+                            if compact && (showBack || textSize.isAccessibilitySize) {
+                                Image(systemName: hasDrafts ? "tray.full.fill" : "tray")
+                            } else if compact {
+                                Text("Drafts").font(.subheadline.bold())
+                                    .overlay(alignment: .topTrailing) {
+                                        if hasDrafts {
+                                            Circle().frame(width: 7, height: 7).offset(x: 5, y: -3)
+                                                .accessibilityHidden(true)
+                                        }
+                                    }
+                            } else if narrow {
+                                Text(hasDrafts ? "Saved Drafts" : "Drafts")
                             } else {
                                 Label(drafts.visibleTickets.isEmpty ? "Drafts" : "Drafts available",
                                       systemImage: drafts.visibleTickets.isEmpty ? "tray" : "tray.full.fill")
@@ -1010,8 +1029,9 @@ struct ReaderView: View {
                         }
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
-                        .padding(.horizontal, 6)
+                        .padding(.horizontal, compact ? 0 : 6)
                         .frame(minWidth: 44, minHeight: 44)
+                        .fixedSize(horizontal: true, vertical: false)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)

@@ -23,7 +23,7 @@ final class ReaderDrafts: ObservableObject {
         let sender: UUID
         let digest: String
         let id: UUID?
-        let discarded: Bool
+        let uncertainRevision: UUID?
     }
 
     private enum Operation: Equatable {
@@ -38,6 +38,7 @@ final class ReaderDrafts: ObservableObject {
     private let sender = UUID()
     private var document: Document?
     @Published private var active: DraftTicket?
+    @Published private var activeWriteUncertain = false
     @Published private var sceneActive = true
     @Published private var protectionRevoked = false
     private var listRequest = UUID()
@@ -47,6 +48,9 @@ final class ReaderDrafts: ObservableObject {
     @Published private(set) var testProtectionRevoked = false
     @Published private(set) var testHoldResume = false
     @Published private(set) var heldResume: (() -> Void)?
+    #endif
+    #if DEBUG && targetEnvironment(simulator)
+    private var didStartTestWrite: (() -> Void)?
     #endif
 
     @Published private var tickets: [DraftTicket] = []
@@ -66,10 +70,13 @@ final class ReaderDrafts: ObservableObject {
         return sceneActive && !protectionRevoked && UIApplication.shared.isProtectedDataAvailable
     }
     var visibleTickets: [DraftTicket] { tickets.filter { isCurrent($0) } }
-    var updating: Bool { active.map { isCurrent($0) } ?? false }
+    var updating: Bool {
+        guard let active else { return false }
+        return isCurrent(active) && !activeChanged
+    }
     var activeChanged: Bool {
-        guard let active, updating, hasList else { return false }
-        return !visibleTickets.contains(active)
+        guard let active, isCurrent(active) else { return false }
+        return activeWriteUncertain || (hasList && !visibleTickets.contains(active))
     }
 
     func track(session: UUID, digest: String) {
@@ -82,6 +89,7 @@ final class ReaderDrafts: ObservableObject {
         dismiss()
         document = nil
         active = nil
+        activeWriteUncertain = false
         operation = nil
         operationRequest = UUID()
         clearList()
@@ -133,7 +141,10 @@ final class ReaderDrafts: ObservableObject {
         if let id = change.id {
             if decision?.ticket.id == id { decision = nil }
             if case .resuming(let ticket) = operation, ticket.id == id { cancelResume() }
-            if change.discarded, active?.id == id { active = nil }
+            if let active, active.id == id {
+                notice = nil
+                if change.uncertainRevision == active.revision { activeWriteUncertain = true }
+            }
         }
         refresh()
     }
@@ -180,10 +191,12 @@ final class ReaderDrafts: ObservableObject {
     func cancelDecision() { decision = nil }
 
     func save(_ tape: CalculatorTape, for pdf: LocalPDF, updatingExisting: Bool) {
-        guard access, presented, !busy, !loading, hasList, decision == nil, !activeChanged,
+        guard access, presented, !busy, !loading, hasList, decision == nil,
               let document, document.session == pdf.tapeSessionID else { return }
         guard updatingExisting == updating else {
-            expiredSave()
+            problem = activeChanged ? "The active draft changed. Choose Save as New Draft to keep this tape."
+                : "Choose the current save action to continue."
+            refresh()
             return
         }
         let replacing = updatingExisting ? active : nil
@@ -226,28 +239,38 @@ final class ReaderDrafts: ObservableObject {
         }
         let discarding = operation == .discarding
         let request = begin(operation)
+        #if DEBUG && targetEnvironment(simulator)
+        didStartTestWrite?()
+        #endif
         Task {
             let result = await Self.inStore(action)
             if let ticket { Self.writingTickets.remove(ticket.id) }
             let change: Change
             switch result {
             case .success(let saved):
-                change = Change(sender: sender, digest: document.digest, id: saved?.id ?? ticket?.id, discarded: discarding)
+                change = Change(sender: sender, digest: document.digest, id: saved?.id ?? ticket?.id, uncertainRevision: nil)
             case .failure:
-                change = Change(sender: sender, digest: document.digest, id: ticket?.id, discarded: false)
+                change = Change(sender: sender, digest: document.digest, id: ticket?.id, uncertainRevision: ticket?.revision)
             }
             NotificationCenter.default.post(name: Self.changeNotification, object: change)
             guard operationRequest == request, self.document == document else { return }
             self.operation = nil
             switch result {
             case .success(let saved):
-                if let saved { active = saved }
-                if discarding, active?.id == ticket?.id { active = nil }
+                if let saved {
+                    active = saved
+                    activeWriteUncertain = false
+                }
+                if discarding, active?.id == ticket?.id {
+                    active = nil
+                    activeWriteUncertain = false
+                }
                 if access {
                     notice = discarding ? "Saved draft discarded. Live tape kept."
                         : "Snapshot saved on this iPad."
                 }
             case .failure:
+                if let ticket, active == ticket { activeWriteUncertain = true }
                 if access {
                     problem = discarding
                         ? "Couldn’t confirm that draft was discarded. Check the available drafts before trying again."
@@ -279,6 +302,7 @@ final class ReaderDrafts: ObservableObject {
                 let finish = {
                     guard self.canActivate(ticket, document: document, request: request) else { return }
                     self.active = ticket
+                    self.activeWriteUncertain = false
                     Self.readingTickets.removeValue(forKey: request)
                     self.operation = nil
                     replace(candidate)
@@ -377,7 +401,111 @@ final class ReaderDrafts: ObservableObject {
         release?()
     }
     #endif
+
+    #if DEBUG && targetEnvironment(simulator)
+    func matchesCompetingFixture(_ pdf: LocalPDF) -> Bool {
+        document?.digest == pdf.sourceSHA256 && document?.session != pdf.tapeSessionID
+    }
+
+    func applyCompetingUpdate(_ tape: CalculatorTape, for pdf: LocalPDF, onWriteStart: @escaping () -> Void) {
+        didStartTestWrite = onWriteStart
+        defer { didStartTestWrite = nil }
+        save(tape, for: pdf, updatingExisting: true)
+    }
+    #endif
 }
+
+#if DEBUG && targetEnvironment(simulator)
+/// An independent reader coordinator and immutable session sharing the same
+/// synthetic PDF. Its writes exercise the real store and notification path.
+private struct DraftCompetitionProbe: View {
+    @ObservedObject var primary: ReaderDrafts
+    @StateObject private var secondary = ReaderDrafts()
+    @State private var pdf: LocalPDF?
+    @State private var original: DraftTicket?
+    @State private var amended: CalculatorTape?
+    @State private var triedHeldResume = false
+    @State private var fixtureFailed = false
+
+    var body: some View {
+        VStack(alignment: .leading) {
+            if pdf == nil {
+                Button("Open second draft session", action: openFixture)
+                    .accessibilityIdentifier("draft.test.competition.open")
+            } else {
+                Button("Resume original in second session", action: prepareUpdate)
+                    .disabled(secondary.loading || secondary.busy || secondary.visibleTickets.isEmpty || amended != nil)
+                    .accessibilityIdentifier("draft.test.competition.prepare")
+                if let pdf, let amended {
+                    Button("Update from second session") {
+                        secondary.applyCompetingUpdate(amended, for: pdf) {
+                            triedHeldResume = primary.heldResume != nil
+                            primary.releaseResumeForTest()
+                        }
+                    }
+                    .disabled(secondary.loading || secondary.busy || !secondary.updating || primary.heldResume == nil)
+                    .accessibilityIdentifier("draft.test.competition.update")
+                }
+                Button("Discard from second session", action: discardOriginal)
+                    .disabled(secondary.loading || secondary.busy || secondary.visibleTickets.isEmpty)
+                    .accessibilityIdentifier("draft.test.competition.discard")
+            }
+            Text(status).accessibilityIdentifier("draft.test.competition.status")
+        }
+        .buttonStyle(.bordered)
+    }
+
+    private func openFixture() {
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        guard let opened = try? LocalPDF.open(url: documents.appendingPathComponent("Statement.pdf")),
+              primary.matchesCompetingFixture(opened) else {
+            fixtureFailed = true
+            return
+        }
+        pdf = opened
+        secondary.track(session: opened.tapeSessionID, digest: opened.sourceSHA256)
+        secondary.open()
+    }
+
+    private func prepareUpdate() {
+        guard let pdf, let ticket = secondary.visibleTickets.first else { return }
+        original = ticket
+        secondary.resume(ticket, for: pdf) { tape in
+            var next = tape
+            next.input = "7.00"
+            next.submit()
+            amended = next
+            // Resume closes the secondary panel after delivering its tape.
+            Task { secondary.open() }
+        }
+    }
+
+    private func discardOriginal() {
+        guard let ticket = secondary.visibleTickets.first else { return }
+        original = ticket
+        secondary.ask(.discard(ticket))
+        secondary.discard(ticket)
+    }
+
+    private var status: String {
+        if fixtureFailed { return "Second fixture unavailable" }
+        guard let original else { return "Waiting for second session" }
+        guard !secondary.loading, !secondary.busy else { return "Changing original draft" }
+        guard let revised = secondary.visibleTickets.first(where: { $0.id == original.id }) else {
+            return "Original discarded"
+        }
+        guard triedHeldResume, revised.revision != original.revision else { return "Original available in second session" }
+        guard revised.created == original.created, revised.expires == original.expires else {
+            return "Original deadline changed"
+        }
+        if let new = primary.visibleTickets.first(where: { $0.id != original.id }) {
+            return new.created > original.created && new.expires == new.created.addingTimeInterval(86_400)
+                ? "Both deadlines verified" : "New deadline invalid"
+        }
+        return "Original deadline verified"
+    }
+}
+#endif
 
 struct DraftPanel: View {
     @ObservedObject var drafts: ReaderDrafts
@@ -391,8 +519,12 @@ struct DraftPanel: View {
             ScrollViewReader { scroll in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
-                        Text("Drafts are optional snapshots for synthetic use. They stay on this iPad and are excluded from backups. Save again to capture later changes.")
-                        Text("Drafts expire 24 hours after the first save, even if updated. Expired drafts become unavailable and are removed the next time the app can run while unlocked.")
+                        Label("On this iPad only", systemImage: "lock.shield")
+                            .font(.headline)
+                            .foregroundStyle(.indigo)
+                        Text("Save a snapshot of this tape, including pending input and Undo. Later edits stay unsaved until you update the draft.")
+                        Text("Synthetic use only. Drafts are excluded from backups and expire 24 hours after the first save. Updating won’t extend that deadline. The app removes expired drafts when it can run unlocked.")
+                            .font(.subheadline)
                             .foregroundStyle(.secondary)
 
                         if !drafts.access {
@@ -401,8 +533,13 @@ struct DraftPanel: View {
                             availableDrafts
                         }
                         #if DEBUG
-                        if ProcessInfo.processInfo.arguments.contains("--reader-draft-gates") {
+                        if ProcessInfo.processInfo.arguments.contains("--reader-draft-revocation") {
                             testingControls
+                        }
+                        #endif
+                        #if DEBUG && targetEnvironment(simulator)
+                        if ProcessInfo.processInfo.arguments.contains("--reader-draft-competition") {
+                            DraftCompetitionProbe(primary: drafts)
                         }
                         #endif
                     }
@@ -440,12 +577,12 @@ struct DraftPanel: View {
             } else {
                 let updating = drafts.updating
                 Button { onSave(updating) } label: {
-                    Text(updating ? "Update Saved Draft" : "Save Draft")
+                    Text(updating ? "Update Saved Draft" : drafts.activeChanged ? "Save as New Draft" : "Save Draft")
                         .frame(minHeight: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(!hasLiveWork || drafts.loading || !drafts.hasList || drafts.busy || drafts.activeChanged)
+                .disabled(!hasLiveWork || drafts.loading || !drafts.hasList || drafts.busy)
                 .accessibilityIdentifier("draft.save")
             }
             if let problem = drafts.problem {
@@ -456,7 +593,7 @@ struct DraftPanel: View {
                 Text(notice).accessibilityIdentifier("draft.status")
             }
             if drafts.activeChanged {
-                Text("The active draft changed or became unavailable. If it appears below, resume its current snapshot before updating it.")
+                Text("The active draft changed or became unavailable. Save your live tape as a new snapshot with its own 24-hour deadline. Any earlier snapshot stays as it is.")
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("draft.conflict")
             }
