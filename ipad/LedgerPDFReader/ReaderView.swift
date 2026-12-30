@@ -32,6 +32,7 @@ struct ReaderView: View {
                         .frame(width: 44, height: 44).accessibilityIdentifier("matrix.\(width)")
                 }
                 Button("Seed") {
+                    guard !drafts.presented, !drafts.busy else { return }
                     var seed = CalculatorTape()
                     seed.begin(.stated)
                     seed.input = "250.00"
@@ -73,6 +74,8 @@ struct ReaderView: View {
     private let noteTestDestination: URL?
     @State private var pdf: LocalPDF?
     @State private var tape = CalculatorTape()
+    @StateObject private var drafts = ReaderDrafts()
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var textSize
     @Environment(\.displayScale) private var displayScale
     @State private var readerWidth: CGFloat = 0
@@ -158,6 +161,7 @@ struct ReaderView: View {
     @FocusState private var pageEntryFocused: Bool
     @AccessibilityFocusState private var outlineButtonFocused: Bool
     @AccessibilityFocusState private var positionAccessibilityFocused: Bool
+    @AccessibilityFocusState private var draftsButtonFocused: Bool
 
     #if DEBUG
     init(initialDocument: URL? = nil, noteTestDestination: URL? = nil,
@@ -492,6 +496,35 @@ struct ReaderView: View {
                         })
                 }
             }
+            .sheet(isPresented: Binding(get: { drafts.presented }, set: { open in
+                if !open { drafts.close() }
+            }), onDismiss: {
+                draftsButtonFocused = showingTape || !drafts.visibleTickets.isEmpty
+            }) {
+                if let pdf {
+                    DraftPanel(drafts: drafts, hasLiveWork: tapeCanBeSaved,
+                               onSave: { updating in
+                                   guard self.pdf === pdf, tapeCanBeSaved else { return }
+                                   drafts.save(tape, for: pdf, updatingExisting: updating)
+                               },
+                               onResume: { resumeDraft($0, in: pdf) })
+                }
+            }
+            .onChange(of: scenePhase, initial: true) { _, phase in
+                drafts.sceneDidChange(active: phase == .active)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in
+                drafts.protectedDataChanged(available: false)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+                drafts.protectedDataChanged(available: true)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .init("LedgerPDFDraftsExpired"))) { _ in
+                drafts.refresh()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: ReaderDrafts.changeNotification)) {
+                drafts.changed($0)
+            }
             .onChange(of: noteText) { old, new in
                 if old != new { invalidatePreparedNote() }
             }
@@ -530,6 +563,7 @@ struct ReaderView: View {
                 invalidateFind(clearWorker: true)
                 tapeSourceMatch = nil
                 tapeJumpProblem = nil
+                drafts.reset()
                 invalidateOutline()
                 cancelNote()
                 showingFooting = false
@@ -577,6 +611,7 @@ struct ReaderView: View {
                             }
                     }
                     TapePanel(tape: tapeBinding(in: pdf), docked: wide, sourceProblem: tapeJumpProblem,
+                              draftsPresented: drafts.presented,
                               onEntry: { showReaderTools = false },
                               onSource: { jump(to: $0, in: pdf) }, close: {
                                   leaveTapeSource(in: pdf)
@@ -959,6 +994,34 @@ struct ReaderView: View {
                 .tint(showingTape ? .teal : .indigo)
                 .keyboardShortcut("t", modifiers: [.command, .shift])
                 .accessibilityIdentifier("reader.tape")
+                if showingTape || !drafts.visibleTickets.isEmpty {
+                    Button {
+                        guard !presentationBusy, self.pdf === pdf else { return }
+                        pageEntryFocused = false
+                        drafts.open()
+                    } label: {
+                        Group {
+                            if narrow {
+                                Text(drafts.visibleTickets.isEmpty ? "Drafts" : "Saved Drafts")
+                            } else {
+                                Label(drafts.visibleTickets.isEmpty ? "Drafts" : "Drafts available",
+                                      systemImage: drafts.visibleTickets.isEmpty ? "tray" : "tray.full.fill")
+                            }
+                        }
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .padding(.horizontal, 6)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Color.accentColor)
+                    .keyboardShortcut("d", modifiers: [.command, .shift])
+                    .accessibilityLabel("Drafts")
+                    .accessibilityValue(drafts.visibleTickets.isEmpty ? "" : "Saved drafts available")
+                    .accessibilityIdentifier("tape.drafts")
+                    .accessibilityFocused($draftsButtonFocused)
+                }
                 if showingTape {
                     Button {
                         showReaderTools.toggle()
@@ -1137,6 +1200,7 @@ struct ReaderView: View {
         tapeJumpProblem = nil
         tape = CalculatorTape()
         pdf = opened
+        drafts.track(session: opened.tapeSessionID, digest: opened.sourceSHA256)
         rulerEnabled = false
         rulerFraction = 0.5
         invalidateFind(clearWorker: true)
@@ -1162,7 +1226,28 @@ struct ReaderView: View {
         opening || showingImporter || confirmReplacement || pendingReplacement != nil ||
             showingLabels || showingFooting || showingInk || showingComments ||
             pageLinksRequest != nil || outlineSheet || showingNoteDraft ||
-            highlightRequest != nil || noteBusy || noteChecking
+            highlightRequest != nil || noteBusy || noteChecking || drafts.presented || drafts.busy
+    }
+
+    private var tapeCanBeSaved: Bool { tape.hasWork || tape.editing || tape.problem != nil }
+
+    private func resumeDraft(_ ticket: DraftTicket, in pdf: LocalPDF) {
+        guard self.pdf === pdf, drafts.presented else { return }
+        if tapeCanBeSaved, drafts.decision != .resume(ticket) {
+            drafts.ask(.resume(ticket))
+            return
+        }
+        drafts.resume(ticket, for: pdf) { candidate in
+            guard self.pdf === pdf else { return }
+            closeOutline(restoreFocus: false)
+            if findSearching { cancelFind() }
+            showingFind = false
+            cancelNote()
+            leaveTapeSource(in: pdf)
+            tape = candidate
+            showingTape = true
+            showReaderTools = false
+        }
     }
 
     private func choosePDF() {

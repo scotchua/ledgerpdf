@@ -2,6 +2,8 @@ import SwiftUI
 
 @main
 struct LedgerPDFReaderApp: App {
+    @UIApplicationDelegateAdaptor(DraftLifecycle.self) private var drafts
+
     var body: some Scene {
         WindowGroup {
             #if DEBUG
@@ -43,6 +45,13 @@ struct LedgerPDFReaderApp: App {
                     ReaderView(initialDocument: folder.appendingPathComponent(filename),
                            noteTestDestination: argument.hasPrefix("--reader-note-") || argument.hasPrefix("--reader-ink-") || argument == "--reader-highlight-fixture" ? folder : nil,
                            noteTestSourceChangeOnSave: argument == "--reader-note-source-change-fixture")
+                        #if targetEnvironment(simulator)
+                        .overlay(alignment: .bottomLeading) {
+                            if ProcessInfo.processInfo.arguments.contains("--reader-shield-gate") {
+                                DraftPrivacyProbe { drafts.previewShield() }
+                            }
+                        }
+                        #endif
                 }
             } else {
                 ReaderView()
@@ -53,3 +62,44 @@ struct LedgerPDFReaderApp: App {
         }
     }
 }
+
+#if DEBUG && targetEnvironment(simulator)
+/// The probe reports only protection state and count on the isolated simulator.
+private struct DraftPrivacyProbe: View {
+    let preview: () -> Void
+    @State private var state = "Unchecked"
+
+    var body: some View {
+        HStack {
+            Button("Preview shield", action: preview).accessibilityIdentifier("gate.shield")
+            Button("Inspect") {
+                do { state = try inspect() }
+                catch { state = "Unavailable" }
+            }.accessibilityIdentifier("gate.inspect")
+            Text(state).accessibilityIdentifier("gate.metadata")
+        }
+        .padding().background(.regularMaterial)
+    }
+
+    private func inspect() throws -> String {
+        let manager = FileManager.default
+        let root = try manager.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                   appropriateFor: nil, create: false)
+            .appendingPathComponent("LedgerPDFDrafts", isDirectory: true)
+        guard manager.fileExists(atPath: root.path) else { return "Empty" }
+        let files = try manager.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+        if files.isEmpty { return "Empty" }
+        guard files.count == 1, files[0].pathExtension == "draft" else { return "Unexpected files" }
+        var simulated = false
+        for url in [root, files[0]] {
+            let flags = try url.resourceValues(forKeys: [.isExcludedFromBackupKey, .isSymbolicLinkKey])
+            guard flags.isExcludedFromBackup == true, flags.isSymbolicLink != true else { return "Unsafe flags" }
+            if let attribute = try manager.attributesOfItem(atPath: url.path)[.protectionKey] {
+                let protection = (attribute as? FileProtectionType) ?? (attribute as? String).map(FileProtectionType.init(rawValue:))
+                guard protection == .complete else { return "Unsafe protection" }
+            } else { simulated = true }
+        }
+        return simulated ? "Excluded, simulator protection unavailable" : "Excluded, complete"
+    }
+}
+#endif

@@ -11,6 +11,7 @@ struct TapePanel: View {
     @Binding var tape: CalculatorTape
     let docked: Bool
     let sourceProblem: String?
+    let draftsPresented: Bool
     let onEntry: () -> Void
     let onSource: (TapeSource) -> Void
     let close: () -> Void
@@ -58,7 +59,7 @@ struct TapePanel: View {
                             }
                         }
                         .accessibilityElement(children: .contain)
-                        .accessibilityLabel("Calculator Tape, session only, synthetic use")
+                        .accessibilityLabel("Calculator Tape, synthetic use")
                         .accessibilityIdentifier("tape.heading")
                         .background(accent.opacity(0.12))
                     }
@@ -104,6 +105,7 @@ struct TapePanel: View {
         }
         .background(Color(uiColor: .secondarySystemGroupedBackground))
         .onChange(of: typing) { _, active in if active { onEntry() } }
+        .onChange(of: draftsPresented) { _, presented in if presented { typing = false } }
     }
 
     // The drawer needs all three figures on one line. In the side panel
@@ -178,7 +180,7 @@ struct TapePanel: View {
             VStack(alignment: .leading) {
                 Text("Calculator Tape").font(.headline).accessibilityAddTraits(.isHeader)
                     .accessibilityIdentifier("tape.heading")
-                Text("Session only · Synthetic use").font(.caption).foregroundStyle(.secondary)
+                Text("Synthetic use").font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
             undoButton

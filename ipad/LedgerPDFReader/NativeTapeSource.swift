@@ -1,8 +1,62 @@
 import Foundation
 import CoreGraphics
+import CryptoKit
 import PDFKit
 
 extension LocalPDF {
+    private static let maximumDraftSources = 256
+
+    @MainActor
+    func draftData(for tape: CalculatorTape) throws -> Data {
+        var verified: [String: (source: TapeSource, reference: CalculatorTape.DraftSource)] = [:]
+        return try tape.encodeDraft(digest: sourceSHA256, sessionID: tapeSessionID) { source in
+            if let prior = verified[source.matchID] {
+                guard prior.source == source else { throw CalculatorTape.DraftError.unverified }
+                return prior.reference
+            }
+            guard verified.count < Self.maximumDraftSources else { throw CalculatorTape.DraftError.sizeLimit }
+            guard let evidence = verifiedTapeEvidence(for: source) else { throw CalculatorTape.DraftError.unverified }
+            let reference = Self.draftReference(for: evidence)
+            verified[source.matchID] = (evidence.source, reference)
+            return reference
+        }
+    }
+
+    @MainActor
+    func restoredTape(from data: Data) throws -> CalculatorTape {
+        var verified: [CalculatorTape.DraftSource: TapeSource] = [:]
+        return try CalculatorTape.decodeDraft(data, digest: sourceSHA256, sessionID: tapeSessionID) { reference in
+            if let source = verified[reference] { return source }
+            guard verified.count < Self.maximumDraftSources else { throw CalculatorTape.DraftError.sizeLimit }
+            guard reference.matchID.utf8.count == 64, reference.evidenceID.utf8.count == 64,
+                  reference.location >= 0, (1...21).contains(reference.length),
+                  let evidence = tapeEvidence(on: reference.pageIndex,
+                      range: NSRange(location: reference.location, length: reference.length)),
+                  Self.draftReference(for: evidence) == reference
+            else { throw CalculatorTape.DraftError.unverified }
+            verified[reference] = evidence.source
+            return evidence.source
+        }
+    }
+
+    private static func draftReference(for evidence: TapeEvidence) -> CalculatorTape.DraftSource {
+        // Preserve exact geometry and token spelling by fingerprinting the
+        // checked evidence. Recreate all display properties with PDFKit on resume.
+        let source = evidence.source
+        var identity = Data("tape-evidence-v1|\(source.cents)|\(source.rotation)|".utf8)
+        for rect in [source.crop, evidence.bounds, source.rect] {
+            for component in [rect.origin.x, rect.origin.y, rect.size.width, rect.size.height] {
+                // Rectangle equality treats both representations of zero alike.
+                let bits = component == 0 ? 0 : Double(component).bitPattern
+                withUnsafeBytes(of: bits.bigEndian) { identity.append(contentsOf: $0) }
+            }
+        }
+        identity.append(contentsOf: source.text.utf8)
+        let evidenceID = SHA256.hash(data: identity).map { String(format: "%02x", $0) }.joined()
+        return CalculatorTape.DraftSource(pageIndex: source.pageIndex, location: source.range.location,
+                                          length: source.range.length, matchID: source.matchID, evidenceID: evidenceID)
+    }
+
     /// The Find row is a candidate. Re-derive its evidence from the open
     /// PDF before showing it for the user's visual confirmation.
     func tapeSource(for match: OfflineFindMatch) -> TapeSource? {
@@ -39,7 +93,8 @@ extension LocalPDF {
     private struct TapeEvidence {
         let source: TapeSource
         let match: OfflineFindMatch
-        let center: CGPoint
+        let bounds: CGRect
+        var center: CGPoint { CGPoint(x: bounds.midX, y: bounds.midY) }
     }
 
     private func verifiedTapeEvidence(for source: TapeSource) -> TapeEvidence? {
@@ -82,7 +137,7 @@ extension LocalPDF {
         let source = TapeSource(sessionID: tapeSessionID, digest: sourceSHA256, pageIndex: index,
                                 range: range, matchID: match.id, cents: cents, text: token,
                                 snippet: match.snippet, crop: crop, rotation: rotation, rect: rect)
-        return TapeEvidence(source: source, match: match, center: CGPoint(x: bounds.midX, y: bounds.midY))
+        return TapeEvidence(source: source, match: match, bounds: bounds)
     }
 
     private static func validTapeRect(_ rect: CGRect) -> Bool {

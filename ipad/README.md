@@ -135,7 +135,9 @@ Ink copies use the same eligible source format and also decline output-intent PD
 ## Calculator Tape
 
 Choose **Calculator Tape** in an open PDF or use Shift–Command–T.
-The [synthetic tape prototype](CalculatorTape.md) is session-only.
+Use synthetic figures only. The [tape](CalculatorTape.md) stays in the window
+unless you choose **Drafts → Save Draft**. A saved snapshot expires 24 hours
+after its first save. Reopen the same PDF to resume or discard it.
 See the [iPad build roadmap and acceptance gates](ROADMAP.md).
 
 ## Reader acceptance checks
