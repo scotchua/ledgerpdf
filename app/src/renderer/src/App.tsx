@@ -924,16 +924,12 @@ export default function App(): React.JSX.Element {
   const footingStore = useMemo(() => ({
     read: () => liveRefs.current.session,
     commit: (base: Session, next: Session): boolean => {
-      // The history changes together with the document, as in `apply`: what runs
-      // when the document changes reads both.
-      flushSync(() => setSession((prev) => {
-        if (prev !== base) return prev
-        tapeGesture.current = null
-        past.current = [...past.current.slice(-49), base]
-        future.current = []
-        return next
-      }))
-      return liveRefs.current.session === next
+      flushSync(() => setSession((prev) => (prev === base ? next : prev)))
+      if (liveRefs.current.session !== next) return false
+      tapeGesture.current = null
+      past.current = [...past.current.slice(-49), base]
+      future.current = []
+      return true
     }
   }), [])
   /**
@@ -2855,7 +2851,7 @@ export default function App(): React.JSX.Element {
   useLayoutEffect(() => {
     madeFrom.current = lineage({ ...newSession(), ...madeFrom.current }, session)
     // A redo that was given up, or a step older than the undo history, no longer needs its private file.
-    // Whatever is changing the document finishes first, so its history is complete when it is read here.
+    // The history can be updated just after the document (`footingStore.commit`), so it is read once that is done.
     const timer = window.setTimeout(() => {
       const edits = [...new Set([liveRefs.current.session, ...past.current, ...future.current]
         .flatMap((entry) => entry.sources.map((source) => source.path)).filter((file) => file.endsWith('.wpt-working.pdf')))].sort()
