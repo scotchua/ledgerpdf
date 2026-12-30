@@ -61,17 +61,17 @@ def _tesseract_exe() -> str | None:
     bundled = bundled_tesseract.bundled_exe()
     if bundled:
         return bundled
-    forced = os.environ.get("WPT_TESSERACT")
+    forced = bundled_tesseract.another(os.environ.get("WPT_TESSERACT"))
     if forced:
         return forced
-    found = shutil.which("tesseract")
+    found = bundled_tesseract.on_path()
     if found:
         return found
     if os.name == "nt":
         # The UB-Mannheim installer does not always add itself to PATH.
         for base in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)")):
             candidate = os.path.join(base, "Tesseract-OCR", "tesseract.exe") if base else ""
-            if candidate and os.path.isfile(candidate):
+            if candidate and os.path.isfile(candidate) and bundled_tesseract.another(candidate):
                 return candidate
     return None
 

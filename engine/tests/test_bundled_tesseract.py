@@ -127,6 +127,44 @@ def test_a_bundled_copy_that_lost_its_data_is_not_used(packaged, lost):
         assert os.path.samefile(find(), packaged[1])
 
 
+@pytest.fixture
+def damaged(packaged, monkeypatch):
+    """Our copy lost its data, and both PATH and an old setting still lead to it."""
+    (packaged[0].parent / "tessdata" / "eng.traineddata").unlink()
+    monkeypatch.setenv("WPT_TESSERACT", str(packaged[0].parent / ".." / "tesseract" / packaged[0].name))
+    monkeypatch.setenv("PATH", os.pathsep.join([str(packaged[0].parent), str(packaged[1].parent)]))
+    monkeypatch.setenv("ProgramFiles", str(packaged[0].parents[1]))
+    return packaged
+
+
+FINDERS = [ocr._tesseract_exe, ocr_engine._find_tesseract_exe, bundled_tesseract.on_path]
+
+
+@pytest.mark.parametrize("find", FINDERS)
+def test_nothing_on_the_pc_can_bring_a_damaged_copy_back(damaged, find):
+    assert os.path.samefile(find(), damaged[1])
+
+
+@pytest.mark.parametrize("find", FINDERS)
+@pytest.mark.parametrize("path", ["ours twice", "ours only", "empty"])
+def test_with_no_other_copy_a_damaged_one_is_reported_missing(damaged, monkeypatch, find, path):
+    ours = str(damaged[0].parent)
+    monkeypatch.setenv("PATH", {"ours twice": os.pathsep.join([ours, os.path.join(ours, "")]), "ours only": ours, "empty": ""}[path])
+    is_file = ocr_engine.Path.is_file
+    # This computer may have a Tesseract of its own in one of the usual places.
+    monkeypatch.setattr(ocr_engine.Path, "is_file", lambda self: is_file(self) and damaged[0].parents[2] in self.parents)
+    assert find() is None
+    assert ocr._tesseract_available() is False
+
+
+def test_a_setting_by_name_leads_past_a_damaged_copy(damaged, monkeypatch):
+    monkeypatch.setenv("WPT_TESSERACT", "tesseract")
+    assert os.path.samefile(ocr._tesseract_exe(), damaged[1])
+
+
 def test_source_checkout_has_no_bundled_copy(monkeypatch):
     monkeypatch.delattr(sys, "frozen", raising=False)
     assert bundled_tesseract.bundled_exe() is None
+    # Everything else is taken as it is found.
+    assert bundled_tesseract.another("anything") == "anything"
+    assert bundled_tesseract.on_path() == shutil.which("tesseract")

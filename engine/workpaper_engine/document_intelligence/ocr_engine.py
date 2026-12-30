@@ -347,7 +347,7 @@ def _resolve_onnx_model(explicit_path: str | None = None) -> Path | None:
 
 def _find_tesseract_exe() -> str | None:
     """Locate local Tesseract executable across Linux, macOS (Homebrew/MacPorts), and Windows."""
-    found = bundled_tesseract.bundled_exe() or shutil.which("tesseract")
+    found = bundled_tesseract.bundled_exe() or bundled_tesseract.on_path()
     if found:
         return found
     for cand in (
@@ -357,7 +357,7 @@ def _find_tesseract_exe() -> str | None:
         r"C:\Program Files\Tesseract-OCR\tesseract.exe",
         r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
     ):
-        if Path(cand).is_file():
+        if Path(cand).is_file() and bundled_tesseract.another(cand):
             return cand
     return None
 
