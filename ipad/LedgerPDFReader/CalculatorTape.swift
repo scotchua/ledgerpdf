@@ -69,6 +69,11 @@ struct CalculatorTape {
     var hasWork: Bool { !lines.isEmpty || stated != nil || !input.isEmpty || canUndo }
     var editing: Bool { target != .newLine || !input.isEmpty }
 
+    // The binding outlives edits and undo, so this also covers links found only in history.
+    func matchesSourceBinding(sessionID: UUID, digest: String) -> Bool {
+        sourceBinding == nil || sourceBinding == SourceBinding(sessionID: sessionID, digest: digest)
+    }
+
     // ASCII only. Validate before converting, including the asymmetric Int64 minimum.
     static func parse(_ text: String) -> Int64? {
         let negative = text.hasPrefix("-")
