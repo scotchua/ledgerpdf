@@ -74,16 +74,33 @@ final class TapeSourceUITests: XCTestCase {
         let tools = app.buttons["Show reader tools"]
         if tools.exists { tools.tap() }
         tap("reader.next")
+        tap("Hide reader tools")
+        XCTAssertTrue(tools.waitForExistence(timeout: 4))
         let start = viewport(page: 1, marks: 0, zoom: zoom)
         tap("tape.source.0")
         let landing = viewport(page: 0, marks: 1)
         // Baseline of Comparative is y=464. Reported is a different 750.00 at y=516.
         XCTAssertTrue((455...485).contains(landing[3]), "Wrong duplicate \(landing)")
         capture("Linked source highlighted")
-        tap("reader.back")
+        let back = app.buttons["reader.back"]
+        XCTAssertTrue(back.isHittable)
+        XCTAssertGreaterThanOrEqual(back.frame.width, 44)
+        XCTAssertGreaterThanOrEqual(back.frame.height, 44)
+        back.tap()
         let restored = viewport(page: 1, marks: 0, zoom: zoom)
         for axis in 2...3 { XCTAssertEqual(restored[axis], start[axis], accuracy: 0.5) }
         XCTAssertEqual(app.staticTexts["tape.total"].label, "750.00")
+        tap("tape.source.0")
+        _ = viewport(page: 0, marks: 1)
+        if zoom == 1 {
+            tap("tape.close")
+            tap("reader.find.reopen")
+            XCTAssertTrue(app.buttons["reader.find.result.1"].waitForExistence(timeout: 5))
+        } else {
+            tap("reader.outline.open")
+            XCTAssertTrue(app.buttons["reader.outline.close"].waitForExistence(timeout: 5))
+        }
+        _ = viewport(page: 0, marks: 0)
     }
 
     func testLinkedTotalEditAndUndo() {

@@ -127,11 +127,12 @@ struct TapePanel: View {
             if !docked {
                 VStack(spacing: 1) {
                     HStack(spacing: 3) {
-                        if tape.statedSource == nil, let difference = tape.difference {
+                        if let difference = tape.difference {
                             Image(systemName: difference == 0 ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                .font(.caption2)
                                 .foregroundStyle(accent).accessibilityHidden(true)
                         }
-                        Text(compactStatus).font(.caption)
+                        Text(compactStatus).font(.caption).minimumScaleFactor(0.6)
                     }
                     Text(tape.difference.map { CalculatorTape.amount($0, signed: true) } ?? "—")
                         .font(.subheadline.bold().monospacedDigit()).minimumScaleFactor(0.5)

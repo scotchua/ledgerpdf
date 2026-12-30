@@ -604,6 +604,7 @@ struct ReaderView: View {
         Binding(get: { tape }, set: { updated in
             // Ending a UIKit edit may deliver a final value after replacement.
             guard self.pdf === document, !presentationBusy else { return }
+            tapeJumpProblem = nil
             tape = updated
             if let highlighted = tapeSourceMatch, updated.statedSource?.matchID != highlighted.id,
                !updated.lines.contains(where: { $0.source?.matchID == highlighted.id }) {
@@ -699,6 +700,7 @@ struct ReaderView: View {
         guard let pdf, !presentationBusy else { return }
         cancelNote()
         showingFind = false
+        leaveTapeSource(in: pdf)
         showingTape = false
         showingOutline = true
         outlineSheet = !outlineLandscape
@@ -1087,7 +1089,7 @@ struct ReaderView: View {
                         Spacer()
                         closedFindButton(previous: true)
                         closedFindButton(previous: false)
-                        Button("Show Find") { showingFind = true }
+                        Button("Show Find", action: openFind)
                             .accessibilityIdentifier("reader.find.reopen")
                     }
                 }
@@ -1300,13 +1302,22 @@ struct ReaderView: View {
         findError = "Search canceled."
     }
 
+    private func leaveTapeSource(in pdf: LocalPDF) {
+        // Switching inspectors can recreate the landscape canvas. Start it at
+        // the reader's current position, without replaying the last jump.
+        if tapeSourceMatch != nil, let viewport = visibleViewport(in: pdf) {
+            targetAnchor = .viewport(center: viewport.center, relativeZoom: viewport.relativeZoom)
+        }
+        tapeSourceMatch = nil
+        tapeJumpProblem = nil
+    }
+
     private func openFind() {
-        guard pdf != nil, !presentationBusy else { return }
+        guard let pdf, !presentationBusy else { return }
         pageEntryFocused = false
         closeOutline(restoreFocus: false)
         cancelNote()
-        tapeSourceMatch = nil
-        tapeJumpProblem = nil
+        leaveTapeSource(in: pdf)
         showingTape = false
         showingFind = true
     }
