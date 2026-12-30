@@ -187,10 +187,7 @@ final class OfflinePDFSearchWorker: @unchecked Sendable {
                 truncated = true
                 continue
             }
-            var ocrMarker: CGPDFObjectRef?
-            let savedOCR = page.pageRef?.dictionary.map {
-                CGPDFDictionaryGetObject($0, "WPT_SearchableCopy", &ocrMarker)
-            } ?? false
+            let savedOCR = Self.hasSavedOCR(on: page)
             guard let nativeText = page.string else {
                 unreadablePages.append(index + 1)
                 truncated = true
@@ -230,8 +227,8 @@ final class OfflinePDFSearchWorker: @unchecked Sendable {
                     }
                     continue
                 }
-                if let match = occurrence(on: page, pageIndex: index, text: text,
-                                          range: sourceRange, isSavedOCR: savedOCR) {
+                if let match = Self.occurrence(on: page, pageIndex: index, digest: sourceSHA256,
+                                               text: text, range: sourceRange, isSavedOCR: savedOCR) {
                     matches.append(match)
                 } else {
                     unlocatable += 1
@@ -322,26 +319,29 @@ final class OfflinePDFSearchWorker: @unchecked Sendable {
               text.length <= 20_000, range.location >= 0, range.length > 0,
               range.length <= text.length, range.location <= text.length - range.length
         else { throw OfflineFindError.unreadablePDF }
-        var marker: CGPDFObjectRef?
-        let savedOCR = page.pageRef?.dictionary.map {
-            CGPDFDictionaryGetObject($0, "WPT_SearchableCopy", &marker)
-        } ?? false
-        guard let match = occurrence(on: page, pageIndex: pageIndex, text: text,
-                                     range: range, isSavedOCR: savedOCR)
+        guard let match = Self.occurrence(on: page, pageIndex: pageIndex, digest: sourceSHA256,
+                                          text: text, range: range, isSavedOCR: Self.hasSavedOCR(on: page))
         else { throw OfflineFindError.unreadablePDF }
         return match
     }
 
-    private func occurrence(on page: PDFPage, pageIndex: Int, text: NSString,
-                            range: NSRange, isSavedOCR: Bool) -> OfflineFindMatch? {
+    static func hasSavedOCR(on page: PDFPage) -> Bool {
+        var marker: CGPDFObjectRef?
+        return page.pageRef?.dictionary.map {
+            CGPDFDictionaryGetObject($0, "WPT_SearchableCopy", &marker)
+        } ?? false
+    }
+
+    static func occurrence(on page: PDFPage, pageIndex: Int, digest: String, text: NSString,
+                           range: NSRange, isSavedOCR: Bool) -> OfflineFindMatch? {
         let expected = text.substring(with: range)
         guard let selection = page.selection(for: range), let selected = selection.string,
               Self.equivalentNativeText(selected, expected) else { return nil }
         let rects = selection.selectionsByLine().compactMap { Self.visualRect($0.bounds(for: page), on: page) }
         guard !rects.isEmpty else { return nil }
-        let identity = "pdf-native-find-v1|\(sourceSHA256)|\(pageIndex)|\(range.location)|\(range.length)"
+        let identity = "pdf-native-find-v1|\(digest)|\(pageIndex)|\(range.location)|\(range.length)"
         let id = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
-        return OfflineFindMatch(id: id, sourceSHA256: sourceSHA256, text: expected,
+        return OfflineFindMatch(id: id, sourceSHA256: digest, text: expected,
             snippet: Self.snippet(in: text, around: range), physicalPageNumber: pageIndex + 1,
             logicalPageLabel: Self.displayLabel(page.label, fallback: pageIndex + 1),
             isSavedOCR: isSavedOCR, utf16Range: range, lineRects: rects)

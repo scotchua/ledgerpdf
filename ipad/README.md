@@ -73,7 +73,13 @@ fingerprint with its page count, and uses a surviving copy when the other is
 damaged. It says "Cannot confirm" and never reports a clean state when the
 session is absent, unreadable, unsupported, omits the register, has two copies
 that disagree, or has damaged entries. If the page layout changed since saving,
-the findings stay listed and jumps are turned off. Only binders written in
+the findings stay listed and jumps are turned off. The same applies when
+the page stamps do not match the saved page IDs and binder token in order.
+Two otherwise intact copies must agree on the page token and evidence
+metadata. These checks establish page identity for the register. They do
+not verify the individual figures in a saved desktop tape.
+See [Calculator Tape](CalculatorTape.md) to link a native Find result in
+the current session. Only binders written in
 session formats 8 to 13 are eligible. The reader verifies ordinary, single-revision
 PDFs with a classic cross-reference table and a plain or single Flate session
 stream. The actual stored and decoded attachment must each fit within 16 MiB.

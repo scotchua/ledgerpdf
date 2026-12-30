@@ -74,6 +74,28 @@ for variant in ("duplicate-open", "plain", "plain-size-mismatch", "size-absent",
     CARRIER_PLAN[variant] = ("valid", "valid")
 
 
+PAGE_IDENTITY_CARRIER_PLAN = {
+    "same-size-swap": ("valid", "valid"),
+    "same-size-swap-empty": ("valid", "valid"),
+    "missing-stamp": ("valid", "valid"),
+    "nonstring-stamp": ("valid", "valid"),
+    "foreign-stamp": ("valid", "valid"),
+    "duplicate-stamp": ("valid", "valid"),
+    "insert-page": ("valid", "valid"),
+    "delete-page": ("valid", "valid"),
+    "legacy-no-token": ("legacy", "legacy"),
+    "legacy-no-token-empty": ("legacy", "legacy"),
+    "token-conflict": ("valid", "other_token"),
+    "evidence-conflict": ("valid", "other_evidence"),
+    "future-format": ("valid", "valid"),
+    "only-document": ("valid", "absent"),
+    "only-page": ("absent", "valid"),
+}
+for variant, carriers in PAGE_IDENTITY_CARRIER_PLAN.items():
+    FILENAMES[variant] = f"ledgerpdf-footing-{variant}.pdf"
+    CARRIER_PLAN[variant] = carriers
+
+
 def _pages() -> list[dict]:
     # Array position is the physical page. `index` is the source page and is
     # deliberately different for the target.
@@ -142,7 +164,10 @@ def build_session(variant: str = "valid") -> dict | None:
         session["pages"][1]["id"] = session["pages"][0]["id"]
     elif variant == "empty-id":
         session["pages"][0]["id"] = ""
-    if variant in ("empty", "short-map", "duplicate-id", "empty-id", "noncanonical"):
+    if variant == "future-format":
+        session["formatVersion"] = 14
+    if variant in ("empty", "short-map", "duplicate-id", "empty-id", "noncanonical",
+                   "same-size-swap-empty", "legacy-no-token-empty", "evidence-conflict"):
         session["footingExceptions"] = []
     elif variant != "omitted":
         session["footingExceptions"] = _findings(TARGET_DETAIL)
@@ -262,10 +287,48 @@ def make(directory: Path) -> dict[str, Path]:
                 other = session_store._envelope_bytes(build_other_session(), pdf, token)
                 data = {"valid": good, "truncated": _truncated(good), "bad_hash": _bad_hash(good),
                         "other_session": other, "noncanonical": _noncanonical_checksum(good)}
-                anchor(pdf, data[document_kind], pdf.Root, named=True)
-                anchor(pdf, data[page_kind], pdf.pages[0].obj, named=False)
+                kinds = (document_kind, page_kind)
+                if "legacy" in kinds:
+                    envelope = json.loads(good)
+                    del envelope["page_token"]
+                    data["legacy"] = canonical_body(envelope)
+                    session_store.stamp_page_ids(pdf, None)
+                if "other_token" in kinds:
+                    envelope = json.loads(good)
+                    envelope["page_token"] = "f" * 32
+                    assert envelope["page_token"] != token
+                    data["other_token"] = canonical_body(envelope)
+                if "other_evidence" in kinds:
+                    envelope = json.loads(good)
+                    envelope["evidence_text_v1"] = {TARGET_ID: "1" * 64}
+                    data["other_evidence"] = canonical_body(envelope)
+                if document_kind != "absent":
+                    anchor(pdf, data[document_kind], pdf.Root, named=True)
+                if page_kind != "absent":
+                    anchor(pdf, data[page_kind], pdf.pages[0].obj, named=False)
         if variant == "geometry":
             pdf.pages[1].obj["/Rotate"] = 90  # after writing: the layout moved underneath
+        if variant in ("same-size-swap", "same-size-swap-empty"):
+            target_page = pdf.pages[2]
+            del pdf.pages[2]
+            pdf.pages.insert(1, target_page)
+            assert str(pdf.pages[1].obj.WPT_Page).endswith(f":{TARGET_ID}")
+            assert page_geometry_sha256() == session_store.page_geometry_fingerprint(pdf)
+        elif variant == "missing-stamp":
+            del pdf.pages[3].obj["/WPT_Page"]
+        elif variant == "nonstring-stamp":
+            pdf.pages[3].obj["/WPT_Page"] = Name("/not-a-string")
+        elif variant == "foreign-stamp":
+            original = str(pdf.pages[3].obj.WPT_Page)
+            foreign_token = "f" * 32
+            assert not original.startswith(foreign_token + ":")
+            pdf.pages[3].obj["/WPT_Page"] = String(f"{foreign_token}:{original.split(':', 1)[1]}")
+        elif variant == "duplicate-stamp":
+            pdf.pages[3].obj["/WPT_Page"] = pdf.pages[2].obj.WPT_Page
+        elif variant == "insert-page":
+            pdf.add_blank_page(page_size=PAGE_SIZE)
+        elif variant == "delete-page":
+            del pdf.pages[3]
         target = directory / filename
         if variant.startswith("size-") or variant in ("array-filter", "decode-params", "plain-size-mismatch"):
             import zlib

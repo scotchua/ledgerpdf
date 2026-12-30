@@ -127,6 +127,10 @@ struct ReaderView: View {
     @State private var findError: String?
     @State private var selectedFindID: String?
     @State private var findLandingRect: OfflineFindRect?
+    @State private var sourceToConfirm: TapeSource?
+    @State private var sourceConfirmationProblem: String?
+    @State private var tapeSourceMatch: OfflineFindMatch?
+    @State private var tapeJumpProblem: String?
     @State private var highlightRequest: HighlightRequest?
     @State private var showingOutline = false
     @State private var outlineSheet = false
@@ -170,7 +174,7 @@ struct ReaderView: View {
         NavigationStack {
             VStack(spacing: 0) {
                 #if DEBUG
-                gateControls
+                if !matrix || testingTape { gateControls }
                 if let heldSearch {
                     Button("Release earlier search") {
                         self.heldSearch = nil
@@ -249,6 +253,13 @@ struct ReaderView: View {
             .navigationTitle("PDF reader")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                #if DEBUG
+                // Reuse the title area so the width selector does not take
+                // a row of working height away from the production layout.
+                if matrix && !testingTape {
+                    ToolbarItem(placement: .principal) { gateControls }
+                }
+                #endif
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         openOutline()
@@ -484,6 +495,9 @@ struct ReaderView: View {
             .onChange(of: noteText) { old, new in
                 if old != new { invalidatePreparedNote() }
             }
+            .onChange(of: findQuery) { old, new in
+                if old != new { invalidateFind(clearWorker: false) }
+            }
             .onOpenURL { url in
                 guard url.isFileURL else {
                     message = "Only local PDF files can be opened."
@@ -514,6 +528,8 @@ struct ReaderView: View {
                 confirmReplacement = false
                 opening = false
                 invalidateFind(clearWorker: true)
+                tapeSourceMatch = nil
+                tapeJumpProblem = nil
                 invalidateOutline()
                 cancelNote()
                 showingFooting = false
@@ -560,7 +576,13 @@ struct ReaderView: View {
                                 drawerShare = min(0.78, max(0.35, drawerShare + (direction == .increment ? 0.1 : -0.1)))
                             }
                     }
-                    TapePanel(tape: $tape, docked: wide, onEntry: { showReaderTools = false }) { showingTape = false }
+                    TapePanel(tape: tapeBinding(in: pdf), docked: wide, sourceProblem: tapeJumpProblem,
+                              onEntry: { showReaderTools = false },
+                              onSource: { jump(to: $0, in: pdf) }, close: {
+                                  showingTape = false
+                                  tapeJumpProblem = nil
+                              })
+                        .disabled(presentationBusy)
                 }
                 .frame(width: wide ? dockWidth : nil,
                        height: wide ? nil : drawerHeight)
@@ -578,22 +600,35 @@ struct ReaderView: View {
         .coordinateSpace(name: "tapeViewport")
     }
 
+    private func tapeBinding(in document: LocalPDF) -> Binding<CalculatorTape> {
+        Binding(get: { tape }, set: { updated in
+            // Ending a UIKit edit may deliver a final value after replacement.
+            guard self.pdf === document, !presentationBusy else { return }
+            tape = updated
+            if let highlighted = tapeSourceMatch, updated.statedSource?.matchID != highlighted.id,
+               !updated.lines.contains(where: { $0.source?.matchID == highlighted.id }) {
+                tapeSourceMatch = nil
+            }
+        })
+    }
+
     private func canvas(page: PDFPage, in pdf: LocalPDF) -> some View {
-        PageCanvas(
+        let highlightedMatch = tapeSourceMatch ?? selectedFindMatch
+        return PageCanvas(
             besideTape: showingTape,
             page: page,
             pageIndex: currentPageIndex,
             links: pdf.internalLinks(on: currentPageIndex),
-            findRects: selectedFindMatch?.physicalPageNumber == currentPageIndex + 1
-                ? selectedFindMatch?.lineRects ?? [] : [],
-            findLandingRect: findLandingRect,
+            findRects: highlightedMatch?.physicalPageNumber == currentPageIndex + 1
+                ? highlightedMatch?.lineRects ?? [] : [],
+            findLandingRect: tapeSourceMatch?.lineRects.first ?? findLandingRect,
             selectedComment: selectedComment,
             navigationToken: navigationToken,
             targetAnchor: targetAnchor,
             viewportStore: viewportStore,
             labelForPage: { index in pdf.page(at: index)?.label ?? "" },
             onOpenLink: { link, viewport in
-                findLandingRect = nil
+                guard !presentationBusy, self.pdf === pdf else { return }
                 navigate(pdf.go(to: link, from: viewport), in: pdf)
             },
             placingNote: noteArmed,
@@ -608,7 +643,8 @@ struct ReaderView: View {
     }
 
     private var findPanel: some View {
-        ReaderFindPanel(query: $findQuery, report: findReport,
+        ZStack {
+            ReaderFindPanel(query: $findQuery, report: findReport,
                         selectedMatchID: selectedFindID, isSearching: findSearching,
                         errorMessage: findError, onSubmit: { startFind($0) },
                         onReturn: { query in
@@ -625,14 +661,24 @@ struct ReaderView: View {
                                   match.physicalPageNumber == currentPageIndex + 1 else { return }
                             highlightRequest = HighlightRequest(match: match)
                         },
-                        onClose: closeFind)
-            .onChange(of: findQuery) { old, new in
-                if old != new { invalidateFind(clearWorker: false) }
+                        onTape: previewTapeSource, onClose: closeFind)
+                .disabled(presentationBusy)
+                .opacity(sourceToConfirm == nil ? 1 : 0)
+                .accessibilityHidden(sourceToConfirm != nil)
+            if let sourceToConfirm {
+                let stated = tape.stated
+                TapeSourcePreview(source: sourceToConfirm, replacingStated: stated != nil,
+                                  problem: sourceConfirmationProblem,
+                                  onConfirm: { confirmTapeSource(sourceToConfirm, asStated: $0, shownStated: stated) },
+                                  onCancel: cancelTapeSource)
+                    .disabled(readerOperationBusy)
             }
+        }
     }
 
     private var rulerSuspended: Bool {
-        noteArmed || noteChecking || showingNoteDraft || showingInk || highlightRequest != nil || opening
+        noteArmed || noteChecking || showingNoteDraft || showingInk || highlightRequest != nil || opening ||
+            sourceToConfirm != nil
     }
 
     private var outlinePanel: some View {
@@ -770,12 +816,12 @@ struct ReaderView: View {
     @ViewBuilder
     private func navigationControls(_ pdf: LocalPDF) -> some View {
         HStack(spacing: 8) {
-            Button("Back", systemImage: "arrow.uturn.backward") {
-                if let target = pdf.back() { navigate(target, in: pdf) }
+            if !showingTape || showReaderTools {
+                Button("Back", systemImage: "arrow.uturn.backward") { goBack(in: pdf) }
+                    .frame(minHeight: 44)
+                    .disabled(!pdf.canGoBack)
+                    .accessibilityIdentifier("reader.back")
             }
-            .frame(minHeight: 44)
-            .disabled(!pdf.canGoBack)
-            .accessibilityIdentifier("reader.back")
 
             Button("Previous", systemImage: "chevron.left") {
                 navigate(pdf.go(toPage: currentPageIndex - 1,
@@ -878,12 +924,29 @@ struct ReaderView: View {
                     if narrow { position }
                 }
                 Spacer(minLength: 2)
+                if showingTape && !showReaderTools && pdf.canGoBack &&
+                    (tape.statedSource != nil || tape.lines.contains(where: { $0.source != nil })) {
+                    Button {
+                        goBack(in: pdf)
+                    } label: {
+                        Label("Back", systemImage: "arrow.uturn.backward")
+                            .labelStyle(.iconOnly)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                            .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("Return to the previous reading position.")
+                    .accessibilityIdentifier("reader.back")
+                }
                 Button {
+                    guard !presentationBusy, self.pdf === pdf else { return }
                     pageEntryFocused = false
                     closeOutline(restoreFocus: false)
                     showingFind = false
                     cancelNote()
                     showReaderTools = false
+                    tapeJumpProblem = nil
                     showingTape.toggle()
                 } label: {
                     Label(narrow ? "Tape" : "Calculator Tape", systemImage: "plus.forwardslash.minus")
@@ -1039,6 +1102,7 @@ struct ReaderView: View {
     }
 
     private func jump(to entry: String, in pdf: LocalPDF) {
+        guard !presentationBusy, self.pdf === pdf else { return }
         guard let number = Int(entry.trimmingCharacters(in: .whitespacesAndNewlines)),
               (1...pdf.pageCount).contains(number) else {
             pageEntry = String(currentPageIndex + 1)
@@ -1067,6 +1131,8 @@ struct ReaderView: View {
         highlightRequest = nil
         pendingReplacement = nil
         showingTape = false
+        tapeSourceMatch = nil
+        tapeJumpProblem = nil
         tape = CalculatorTape()
         pdf = opened
         rulerEnabled = false
@@ -1087,6 +1153,10 @@ struct ReaderView: View {
 
     // One presenter per reader window, including hardware-keyboard commands.
     private var presentationBusy: Bool {
+        readerOperationBusy || sourceToConfirm != nil
+    }
+
+    private var readerOperationBusy: Bool {
         opening || showingImporter || confirmReplacement || pendingReplacement != nil ||
             showingLabels || showingFooting || showingInk || showingComments ||
             pageLinksRequest != nil || outlineSheet || showingNoteDraft ||
@@ -1156,9 +1226,11 @@ struct ReaderView: View {
     }
 
     private func navigate(_ target: NavigationTarget?, in pdf: LocalPDF) {
-        guard let target, (0..<pdf.pageCount).contains(target.pageIndex) else { return }
+        guard self.pdf === pdf, let target, (0..<pdf.pageCount).contains(target.pageIndex) else { return }
         cancelNote()
         selectedComment = nil
+        tapeSourceMatch = nil
+        tapeJumpProblem = nil
         findLandingRect = nil
         selectedFindID = nil
         currentPageIndex = target.pageIndex
@@ -1166,6 +1238,11 @@ struct ReaderView: View {
         targetAnchor = target.anchor
         navigationToken += 1
         message = nil
+    }
+
+    private func goBack(in pdf: LocalPDF) {
+        guard !presentationBusy, self.pdf === pdf else { return }
+        navigate(pdf.back(), in: pdf)
     }
 
     private func visibleViewport(in pdf: LocalPDF) -> NavigationViewport? {
@@ -1203,6 +1280,7 @@ struct ReaderView: View {
     }
 
     private func invalidateFind(clearWorker: Bool) {
+        cancelTapeSource()
         findRequest += 1
         findCancellation?.cancel()
         findCancellation = nil
@@ -1227,17 +1305,20 @@ struct ReaderView: View {
         pageEntryFocused = false
         closeOutline(restoreFocus: false)
         cancelNote()
+        tapeSourceMatch = nil
+        tapeJumpProblem = nil
         showingTape = false
         showingFind = true
     }
 
     private func closeFind() {
+        guard !presentationBusy else { return }
         if findSearching { cancelFind() }
         showingFind = false
     }
 
     private func startFind(_ rawQuery: String) {
-        guard let pdf else { return }
+        guard !presentationBusy, let pdf else { return }
         let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else {
             findError = "Enter a word or phrase."
@@ -1305,7 +1386,7 @@ struct ReaderView: View {
     }
 
     private func selectFindMatch(_ match: OfflineFindMatch) {
-        guard let pdf, let report = findReport, let worker = findWorker,
+        guard !presentationBusy, let pdf, let report = findReport, let worker = findWorker,
               report.sourceSHA256 == worker.sourceSHA256,
               match.sourceSHA256 == report.sourceSHA256,
               report.matches.contains(where: { $0.id == match.id }),
@@ -1316,6 +1397,7 @@ struct ReaderView: View {
         navigate(target, in: pdf)
         selectedFindID = match.id
         findLandingRect = rect
+        findError = nil
     }
 
     private func stepFind(_ offset: Int) {
@@ -1325,6 +1407,95 @@ struct ReaderView: View {
         let next = current.map { ($0 + offset + count) % count }
             ?? (offset < 0 ? count - 1 : 0)
         selectFindMatch(report.matches[next])
+    }
+
+    private func previewTapeSource() {
+        guard !presentationBusy, showingFind, !findSearching, let pdf,
+              let match = selectedFindMatch, match.physicalPageNumber == currentPageIndex + 1,
+              findReport?.query == findQuery.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
+        let refusal: String
+        if tape.editing {
+            refusal = "Finish or cancel the pending Calculator Tape entry, then select this result again."
+        } else if match.isSavedOCR {
+            refusal = "A saved OCR result can’t be linked. Use native text or enter the amount on the tape."
+        } else if CalculatorTape.parse(match.text) == nil {
+            refusal = "Select an exact amount with its sign and at most two decimal places, such as -12.34."
+        } else if let source = pdf.tapeSource(for: match) {
+            findError = nil
+            sourceToConfirm = source
+            return
+        } else {
+            refusal = "The whole amount or its position couldn’t be verified. Search for the full signed amount, or check the figure and enter it on the tape."
+        }
+        findError = refusal
+        UIAccessibility.post(notification: .announcement, argument: refusal)
+    }
+
+    private func cancelTapeSource() {
+        sourceToConfirm = nil
+        sourceConfirmationProblem = nil
+    }
+
+    private func confirmTapeSource(_ source: TapeSource, asStated: Bool, shownStated: Int64?) {
+        guard sourceToConfirm == source, !readerOperationBusy else { return }
+        guard showingFind, let pdf, source.sessionID == pdf.tapeSessionID,
+              selectedFindID == source.matchID, source.pageIndex == currentPageIndex,
+              findReport?.query == findQuery.trimmingCharacters(in: .whitespacesAndNewlines),
+              let match = pdf.verifiedTapeMatch(for: source), !match.lineRects.isEmpty else {
+            refuseTapeConfirmation("The selected source changed. Cancel and select the amount again.")
+            return
+        }
+        guard !asStated || shownStated == tape.stated else {
+            refuseTapeConfirmation("The stated total changed. Review the current total before confirming again.")
+            return
+        }
+        var candidate = tape
+        let committed = asStated && shownStated != nil
+            ? candidate.replaceStatedWithConfirmed(source) : candidate.addConfirmed(source, asStated: asStated)
+        guard committed else {
+            refuseTapeConfirmation(candidate.problem ?? "This amount could not be linked. The tape is unchanged.")
+            return
+        }
+        tape = candidate
+        cancelTapeSource()
+        showingFind = false
+        showingTape = true
+        showReaderTools = false
+        selectedFindID = nil
+        findLandingRect = nil
+        tapeSourceMatch = match
+        // The docking layout may recreate the canvas. Keep the confirmed figure in view.
+        navigationToken += 1
+        message = nil
+        UIAccessibility.post(notification: .announcement,
+                             argument: asStated ? "Linked stated total" : "Linked amount added to Calculator Tape")
+    }
+
+    private func refuseTapeConfirmation(_ reason: String) {
+        sourceConfirmationProblem = reason
+        UIAccessibility.post(notification: .announcement, argument: reason)
+    }
+
+    private func jump(to source: TapeSource, in pdf: LocalPDF) {
+        guard !presentationBusy, showingTape, self.pdf === pdf else { return }
+        guard let viewport = visibleViewport(in: pdf) else {
+            refuseTapeJump("Wait for the page to settle, then try the source link again.")
+            return
+        }
+        guard let match = pdf.verifiedTapeMatch(for: source), !match.lineRects.isEmpty,
+              let target = pdf.go(toTapeSource: source, from: viewport) else {
+            refuseTapeJump("This linked amount can’t be verified in the open PDF.")
+            return
+        }
+        navigate(target, in: pdf)
+        tapeSourceMatch = match
+        UIAccessibility.post(notification: .announcement,
+                             argument: "Source on physical page \(source.pageIndex + 1), \(source.text)")
+    }
+
+    private func refuseTapeJump(_ reason: String) {
+        tapeJumpProblem = reason
+        UIAccessibility.post(notification: .announcement, argument: reason)
     }
 
     private func beginNote() {
