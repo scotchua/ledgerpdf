@@ -38,7 +38,7 @@ from pypdf.generic import NameObject
 import pypdfium2 as pdfium
 from reportlab.pdfgen import canvas as rl_canvas
 
-from .. import ocr_careful
+from .. import bundled_tesseract, ocr_careful
 from ..geometry import PageGeom, visual_to_user
 from ..pdf_snapshot import read_pdf_snapshot
 from . import (
@@ -347,7 +347,10 @@ def _resolve_onnx_model(explicit_path: str | None = None) -> Path | None:
 
 def _find_tesseract_exe() -> str | None:
     """Locate local Tesseract executable across Linux, macOS (Homebrew/MacPorts), and Windows."""
-    found = shutil.which("tesseract")
+    forced = os.environ.get("WPT_TESSERACT")
+    if forced and Path(forced).is_file():
+        return forced
+    found = bundled_tesseract.bundled_exe() or shutil.which("tesseract")
     if found:
         return found
     for cand in (
@@ -368,7 +371,14 @@ def available_ocr_backends(*, onnx_model_path: str | None = None) -> list[dict[s
     tess = _find_tesseract_exe()
     tess_langs: list[str] = []
     if tess:
-        r = subprocess.run([tess, "--list-langs"], capture_output=True, text=True, timeout=10)
+        prefix = bundled_tesseract.tessdata_prefix(tess)
+        r = subprocess.run(
+            [tess, "--list-langs"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env={**os.environ, "TESSDATA_PREFIX": prefix} if prefix else None,
+        )
         if r.returncode == 0:
             tess_langs = [ln.strip() for ln in r.stdout.splitlines()[1:] if ln.strip()]
     backends.append(
@@ -557,10 +567,11 @@ def _run_onnx_ocr_words(
     return words
 
 
-def _tesseract_env(work_dir: str) -> dict[str, str]:
+def _tesseract_env(work_dir: str, exe: str | None = None) -> dict[str, str]:
     env = {"PATH": os.environ.get("PATH", ""), "HOME": work_dir, "OMP_THREAD_LIMIT": "1"}
-    if os.environ.get("TESSDATA_PREFIX"):
-        env["TESSDATA_PREFIX"] = os.environ["TESSDATA_PREFIX"]
+    prefix = bundled_tesseract.tessdata_prefix(exe)
+    if prefix:
+        env["TESSDATA_PREFIX"] = prefix
     return env
 
 
@@ -574,7 +585,7 @@ def _tesseract_osd(exe: str, png_path: str) -> tuple[int, str, float]:
             encoding="utf-8",
             errors="replace",
             timeout=15,
-            env=_tesseract_env(os.path.dirname(png_path)),
+            env=_tesseract_env(os.path.dirname(png_path), exe),
         )
         out = r.stdout + "\n" + r.stderr
         m_rot = re.search(r"Rotate:\s*(\d+)", out)
@@ -613,7 +624,7 @@ def _run_tesseract_tsv(
                 encoding="utf-8",
                 errors="replace",
                 timeout=timeout_s,
-                env=_tesseract_env(tmp),
+                env=_tesseract_env(tmp, exe),
             )
         except subprocess.TimeoutExpired:
             return []

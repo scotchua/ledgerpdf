@@ -40,7 +40,7 @@ import shutil
 import subprocess
 import tempfile
 
-from . import ocr_careful, ocr_vision
+from . import bundled_tesseract, ocr_careful, ocr_vision
 from .probe import sanitize_text
 
 # 300 dpi is the usual floor for reliable OCR of body text; below it, digits in
@@ -61,6 +61,9 @@ def _tesseract_exe() -> str | None:
     forced = os.environ.get("WPT_TESSERACT")
     if forced:
         return forced
+    bundled = bundled_tesseract.bundled_exe()
+    if bundled:
+        return bundled
     found = shutil.which("tesseract")
     if found:
         return found
@@ -79,7 +82,7 @@ def _tesseract_available() -> bool:
     return exe is not None and (shutil.which(exe) is not None or os.path.isfile(exe))
 
 
-def _tesseract_env(png_path: str) -> dict[str, str]:
+def _tesseract_env(png_path: str, exe: str | None = None) -> dict[str, str]:
     """Minimal environment for the OCR child; nothing else is inherited."""
     # One thread each: several passes run side by side.
     env = {"PATH": os.environ.get("PATH", ""), "HOME": os.path.dirname(png_path), "OMP_THREAD_LIMIT": "1"}
@@ -88,8 +91,9 @@ def _tesseract_env(png_path: str) -> dict[str, str]:
         for key in ("SystemRoot", "SYSTEMROOT", "TEMP", "TMP"):
             if os.environ.get(key):
                 env[key] = os.environ[key]
-    if os.environ.get("TESSDATA_PREFIX"):
-        env["TESSDATA_PREFIX"] = os.environ["TESSDATA_PREFIX"]
+    prefix = bundled_tesseract.tessdata_prefix(exe)
+    if prefix:
+        env["TESSDATA_PREFIX"] = prefix
     return env
 
 
@@ -111,7 +115,7 @@ def _tesseract_pass(png_path: str, layout: str = "block") -> tuple[list[dict], s
             errors="replace",
             timeout=120,
             # The parser runs on client documents; give it nothing inherited.
-            env=_tesseract_env(png_path),
+            env=_tesseract_env(png_path, exe),
         )
     except subprocess.TimeoutExpired:
         return [], "OCR timed out"

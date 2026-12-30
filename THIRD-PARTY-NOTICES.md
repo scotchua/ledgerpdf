@@ -34,6 +34,19 @@ platform build.
 | NumPy | BSD-3-Clause | numpy.org |
 | PyObjC (macOS) | MIT | pyobjc.readthedocs.io |
 
+## Text recognition in the Windows application
+
+The Windows application includes a Tesseract program compiled from the sources
+pinned in `app/scripts/lib/tesseract-sources.json`. macOS builds do not.
+
+| Component | Licence | Project |
+| --- | --- | --- |
+| Tesseract | Apache-2.0 | github.com/tesseract-ocr/tesseract |
+| Tesseract English and page orientation data | Apache-2.0 | github.com/tesseract-ocr/tessdata_fast |
+| Leptonica | BSD-2-Clause | leptonica.org |
+| libpng | libpng-2.0 | libpng.org |
+| zlib | Zlib | zlib.net |
+
 Complete licence texts and copyright notices are included in each packaged
 application. Release source and the exact dependency lockfiles are available
 from the source repository at the tag matching the application version.

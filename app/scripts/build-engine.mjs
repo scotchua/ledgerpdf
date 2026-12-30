@@ -1,8 +1,9 @@
-import { access, mkdir, readdir, readFile } from 'node:fs/promises'
+import { access, cp, mkdir, readdir, readFile } from 'node:fs/promises'
 import { constants } from 'node:fs'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import { buildTesseract, checkBundledTesseract } from './build-tesseract.mjs'
 
 // The standard release never ships OpenCV: its wheels bundle LGPL FFmpeg. Exclusion and the
 // post-build scan are unconditional; `--no-opencv` / WPT_NO_OPENCV=1 are still accepted from
@@ -202,6 +203,14 @@ for (const source of liberationAssets) {
   if (!expected.equals(actual)) {
     throw new Error(`Frozen sidecar ${copies[0]} differs from ${source}`)
   }
+}
+
+// Windows has no text reader of its own that the engine can use, so the app
+// brings one. macOS reads scans with Apple Vision.
+if (process.platform === 'win32') {
+  const bundledTesseract = path.join(sidecarDir, 'tesseract')
+  await cp(await buildTesseract(), bundledTesseract, { recursive: true })
+  await checkBundledTesseract(bundledTesseract)
 }
 
 const executable = path.join(

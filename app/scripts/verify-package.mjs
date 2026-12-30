@@ -6,6 +6,7 @@ import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { extractFile, listPackage } from '@electron/asar'
 import { FuseState, FuseV1Options, getCurrentFuseWire } from '@electron/fuses'
+import { checkBundledTesseract } from './build-tesseract.mjs'
 import { isolatedAgentAccess } from './lib/isolated-agent-access.mjs'
 
 const require = createRequire(import.meta.url)
@@ -137,7 +138,8 @@ for (const dependency of [
   'NODE PACKAGE: react@',
   'NODE PACKAGE: pdfjs-dist@',
   'NODE PACKAGE: proper-lockfile@',
-  'PYTHON PACKAGE: pikepdf@'
+  'PYTHON PACKAGE: pikepdf@',
+  ...(process.platform === 'win32' ? ['BUNDLED PROGRAM: tesseract@', 'BUNDLED PROGRAM: leptonica@'] : [])
 ]) {
   if (!licenses.includes(dependency)) {
     throw new Error(`Packaged third-party license bundle is missing ${dependency}`)
@@ -171,7 +173,16 @@ if (inspectOnly) {
 // pages, same limits, and a missing OCR engine is a failure here too.
 {
   const engine = path.join(resources, 'engine', process.platform === 'win32' ? 'workpaper-engine.exe' : 'workpaper-engine')
-  const accuracy = spawnSync(process.execPath, [path.join(appDir, 'scripts', 'verify-ocr-accuracy.mjs'), '--engine', engine], { stdio: 'inherit' })
+  const env = { ...process.env }
+  if (process.platform === 'win32') {
+    // Hide any Tesseract this machine has, so only the bundled one can answer.
+    await checkBundledTesseract(path.join(resources, 'engine', 'tesseract'))
+    for (const key of Object.keys(env)) {
+      if (['PATH', 'WPT_TESSERACT', 'TESSDATA_PREFIX', 'PROGRAMFILES', 'PROGRAMFILES(X86)'].includes(key.toUpperCase())) delete env[key]
+    }
+    env.PATH = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32')
+  }
+  const accuracy = spawnSync(process.execPath, [path.join(appDir, 'scripts', 'verify-ocr-accuracy.mjs'), '--engine', engine], { stdio: 'inherit', env })
   if (accuracy.status !== 0) throw new Error('The packaged engine missed an OCR accuracy limit')
 }
 
