@@ -486,7 +486,12 @@ private struct BinderEntryForm: View {
                     Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Confirm") { problem = submit(value) }
+                    Button("Confirm") {
+                        problem = submit(value)
+                        if let problem {
+                            UIAccessibility.post(notification: .announcement, argument: problem)
+                        }
+                    }
                         .keyboardShortcut(.defaultAction)
                         .disabled(value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         .accessibilityIdentifier("binder.commit")
