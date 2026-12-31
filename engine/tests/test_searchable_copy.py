@@ -693,3 +693,65 @@ def test_a_reader_that_is_not_there_is_missing_not_failing(tmp_path, monkeypatch
     Image.new('L', (10, 10), 255).save(png)
     monkeypatch.setenv('WPT_TESSERACT', str(tmp_path/'no-such-program'))
     assert target.ocr._tesseract_pass(str(png)) == ([], target.ocr.NOT_INSTALLED)
+
+
+def test_in_place_checks_size_after_dropping_unverified_pages(tmp_path, monkeypatch):
+    source = tmp_path/'open.pdf'
+    _multi_fixture(source, 2)
+    baseline = tmp_path/'baseline.pdf'
+    _in_place(monkeypatch, source, baseline, page_indices=[0])
+    good_size = baseline.stat().st_size
+    limit = good_size + 128
+
+    bloated_bad = [
+        {'text': f'{h[:12]} {h[12:24]}', 'confidence': 90.0, 'rect': [0.2, 0.2, 0.3, 0.23]}
+        for h in (sha256(f'bad-{i}'.encode()).hexdigest() for i in range(500))
+    ]
+    calls = []
+
+    def recognize(*_):
+        calls.append(1)
+        return _words() if len(calls) == 1 else bloated_bad
+
+    draft_sizes = []
+    real_verify = target._verify
+
+    def spy_verify(src, out, *args, **kwargs):
+        draft_sizes.append(len(out))
+        return real_verify(src, out, *args, **kwargs)
+
+    monkeypatch.setattr(target, '_verify', spy_verify)
+    monkeypatch.setattr(target, 'MAX_SOURCE_BYTES', limit)
+
+    # In place: the draft exceeds the limit because of page 1, _verify reads it
+    # and drops page 1, and the rebuilt file fits within the limit.
+    in_place_out = tmp_path/'in_place.pdf'
+    result = _in_place(monkeypatch, source, in_place_out, recognize)
+    assert max(draft_sizes) > limit
+    assert [page['page_index'] for page in result['pages']] == [0]
+    assert [(entry['page_index'], entry['code']) for entry in result['skipped']] == [(1, 'VERIFY_FAILED')]
+    assert in_place_out.exists() and in_place_out.stat().st_size <= limit
+
+    # Not in place: oversized draft is still refused before _verify runs.
+    calls.clear()
+    before_verify = len(draft_sizes)
+    copy_out = tmp_path/'copy.pdf'
+    monkeypatch.setattr(target, '_backends', lambda *_: [('tesseract', lambda png: ([], None))])
+    monkeypatch.setattr(target, '_recognize', recognize)
+    with pytest.raises(target.SearchableRefusal, match='SEARCHABLE_UNSUPPORTED_PDF:.*128 MiB'):
+        target.searchable_copy_batch({'path': str(source), 'output_path': str(copy_out)})
+    assert len(draft_sizes) == before_verify
+    assert not copy_out.exists()
+
+    # In place: the final file still never exceeds the limit, whether rebuilt or not.
+    monkeypatch.setattr(target, 'MAX_SOURCE_BYTES', good_size - 1)
+    calls.clear()
+    too_big_rebuilt = tmp_path/'too_big_rebuilt.pdf'
+    with pytest.raises(target.SearchableRefusal, match='SEARCHABLE_UNSUPPORTED_PDF:.*128 MiB'):
+        _in_place(monkeypatch, source, too_big_rebuilt, recognize)
+    assert not too_big_rebuilt.exists()
+
+    too_big_clean = tmp_path/'too_big_clean.pdf'
+    with pytest.raises(target.SearchableRefusal, match='SEARCHABLE_UNSUPPORTED_PDF:.*128 MiB'):
+        _in_place(monkeypatch, source, too_big_clean, _words, page_indices=[0])
+    assert not too_big_clean.exists()

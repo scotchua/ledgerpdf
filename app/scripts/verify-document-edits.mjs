@@ -10,7 +10,7 @@ import { EventEmitter } from 'node:events'
 import { createHash, randomUUID } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
-import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -27,10 +27,11 @@ const python = (args, input) => spawnSync(buildPython(), args,
 try {
   await build({
     stdin: {
-      contents: `export { DocumentEdits } from './document-edits'
+      contents: `export { DocumentEdits, assertNotOriginalHash, DESTINATION_ORIGINAL, DESTINATION_UNREADABLE } from './document-edits'
 export { registerDocumentOcrIpc } from './document-ocr'
 export { registerNativeEditorIpc } from './native-editor'
 export { originalRecoveryPathFor } from './persistence'
+export { registerQuitCleanup } from './quit-cleanup'
 export { OCR_PROGRAM_MISSING } from '../shared/document-edit'`,
       resolveDir: fileURLToPath(new URL('../src/main', import.meta.url)), loader: 'ts'
     },
@@ -221,8 +222,129 @@ pdf.save(${JSON.stringify(original)})`])
     const copy = await over.snapshot(original, originalSha)
     assert.equal(digest(copy), originalSha)
     assert.equal(await over.snapshot(original, 'f'.repeat(64)), undefined)
+    // ED-23: an unadopted snapshot is deleted immediately via notUsed; one in use is never deleted.
+    await over.notUsed([copy])
+    assert.equal(existsSync(copy), false, 'unused save-over snapshot is deleted before document closes')
+    const adopted = await over.snapshot(original, originalSha)
+    await over.stillUsed([adopted])
+    await over.notUsed([adopted])
+    assert.ok(existsSync(adopted), 'snapshot read by document or undo/redo is never deleted')
     await over.keepOnly([])
     assert.deepEqual(privateFiles(), [])
+    const appSrc = await readFile(fileURLToPath(new URL('../src/renderer/src/App.tsx', import.meta.url)), 'utf8')
+    assert.match(appSrc, /finally\s*\{\s*if\s*\(!sessionsReadFile\(answer\.snapshot,[^}]*window\.wpt\.editsNotUsed\(\[answer\.snapshot\]\)/,
+      'App.tsx cleans up an unadopted save-over snapshot on every exit path')
+
+    // ED-22: known original hashes refuse matching destinations and existing unreadable destinations,
+    // while allowing missing destinations and readable non-matching files.
+    const missingDest = path.join(docs, 'DoesNotExist.pdf')
+    await main.assertNotOriginalHash(missingDest, [originalSha])
+    const differentDest = path.join(docs, 'Different.pdf')
+    await writeFile(differentDest, '%PDF-1.4\n% different\n%%EOF\n')
+    await main.assertNotOriginalHash(differentDest, [originalSha])
+    const renamedOriginal = path.join(docs, 'RenamedC.pdf')
+    await copyFile(original, renamedOriginal)
+    await assert.rejects(main.assertNotOriginalHash(renamedOriginal, [originalSha]), /made from that file/)
+    await assert.rejects(
+      main.assertNotOriginalHash(renamedOriginal, [originalSha], async () => {
+        throw Object.assign(new Error('EACCES'), { code: 'EACCES' })
+      }),
+      /could not check.*Choose a different name/
+    )
+    await main.assertNotOriginalHash(renamedOriginal, [], async () => {
+      throw Object.assign(new Error('EACCES'), { code: 'EACCES' })
+    })
+    if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+      await chmod(renamedOriginal, 0o000)
+      try {
+        await assert.rejects(main.assertNotOriginalHash(renamedOriginal, [originalSha]),
+          /could not check.*Choose a different name/)
+        await main.assertNotOriginalHash(renamedOriginal, [])
+      } finally {
+        await chmod(renamedOriginal, 0o600)
+      }
+      const brokenLink = path.join(docs, 'BrokenLink.pdf')
+      await symlink(path.join(docs, 'NoSuchTarget.pdf'), brokenLink)
+      try {
+        await assert.rejects(main.assertNotOriginalHash(brokenLink, [originalSha]),
+          /could not check.*Choose a different name/)
+      } finally {
+        await rm(brokenLink, { force: true })
+      }
+    }
+    await rm(differentDest, { force: true })
+    await rm(renamedOriginal, { force: true })
+
+    // ED-26: committed quit deletes a file still marked as writing once published,
+    // cancels nothing when quit is cancelled, and stays within the quit deadline.
+    {
+      const makeFakeApp = (cancel = false) => {
+        const listeners = new Map()
+        const app = {
+          cancel, exited: false,
+          on: (name, fn) => { listeners.set(name, [...(listeners.get(name) ?? []), fn]) },
+          quit() {
+            if (app.cancel) return
+            let prevented = false
+            for (const fn of listeners.get('will-quit') ?? []) fn({ preventDefault: () => { prevented = true } })
+            if (!prevented) app.exited = true
+          }
+        }
+        return app
+      }
+      const waitExit = async (app, ms = 2000) => {
+        const deadline = Date.now() + ms
+        while (!app.exited && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 5))
+        assert.equal(app.exited, true)
+      }
+      let stops = 0
+      const qEdits = make({ stopWriters: async () => { stops += 1 } })
+      const published = await qEdits.create(original)
+      await copyFile(original, published)
+      const savedForRecovery = await save(qEdits)
+      await writeFile(recovery, '{}')
+      await qEdits.recoveryNames(recovery, [savedForRecovery])
+      const fakeApp = makeFakeApp(true)
+      main.registerQuitCleanup(fakeApp, {
+        openBinders: () => [],
+        releaseBinder: async () => {},
+        hasPrintWork: () => qEdits.pending(),
+        cleanupPrint: () => Promise.all([qEdits.keepOnly([]), qEdits.quitCleanup()]),
+        timeoutMs: 300
+      })
+      fakeApp.quit()
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      assert.equal(stops, 0, 'cancelled quit does not stop writers')
+      assert.ok(existsSync(published), 'cancelled quit leaves in-flight file alone')
+      fakeApp.cancel = false
+      fakeApp.quit()
+      await waitExit(fakeApp)
+      assert.equal(stops, 1, 'committed quit stops running writers')
+      assert.equal(existsSync(published), false, 'published writing file is deleted before exit')
+      assert.ok(existsSync(savedForRecovery), 'autosave recovery file is preserved')
+      await assert.rejects(qEdits.create(original), /closing/)
+      await qEdits.recoveryRemoved(recovery)
+      await rm(recovery, { force: true })
+      assert.deepEqual(privateFiles(), [])
+
+      // A long or hung writer does not stall quit past quit-cleanup's time limit.
+      const slowEdits = make({ stopWriters: () => new Promise(() => {}) })
+      const slowFile = await slowEdits.create(original)
+      const slowApp = makeFakeApp(false)
+      main.registerQuitCleanup(slowApp, {
+        openBinders: () => [],
+        releaseBinder: async () => {},
+        hasPrintWork: () => slowEdits.pending(),
+        cleanupPrint: () => Promise.all([slowEdits.keepOnly([]), slowEdits.quitCleanup()]),
+        timeoutMs: 80
+      })
+      const started = Date.now()
+      slowApp.quit()
+      await waitExit(slowApp)
+      assert.ok(Date.now() - started < 1000, 'quit stays inside its time limit even with a hung writer')
+      await slowEdits.discard([slowFile])
+      assert.deepEqual(privateFiles(), [])
+    }
 
     if (process.platform !== 'win32') {
       // A link in place of the folder leads somewhere the app does not own.
@@ -407,6 +529,18 @@ pdf.save(${JSON.stringify(original)})`])
   assert.deepEqual([text.error, text.path, text.alreadySearchable], [undefined, undefined, 2], 'the engine says a text page is already searchable')
   assert.deepEqual(privateFiles(), kept, 'a file that was not used is deleted')
   assert.equal(digest(original), originalSha)
+
+  // ED-26: when a running OCR call is cancelled at quit, later files in the batch are not started.
+  let cancelledCalls = 0
+  engine = (command) => {
+    if (command.cmd !== 'searchable_copy_batch') return real(command)
+    cancelledCalls += 1
+    return { ok: false, error: 'Operation cancelled by user; stopped cleanly.', cancelled: true }
+  }
+  const stoppedBatch = await call('document:recognizeText', [page(original), page(more.output)])
+  assert.equal(cancelledCalls, 1, 'cancelled OCR batch stops without starting later files')
+  assert.deepEqual(stoppedBatch, [])
+  assert.deepEqual(privateFiles(), kept)
 
   await edits.keepOnly([])
   assert.deepEqual(privateFiles(), [])

@@ -63,7 +63,12 @@ import { COMMENTS_MAX_LIMIT, type BinderComment } from '../shared/source-comment
 import { COMMENT_SUMMARY_MAX_ROWS, commentSummaryCsv } from '../shared/comment-summary'
 import { registerEditCopyIpc } from './edit-copy'
 import { registerNativeEditorIpc, type DocumentFiles } from './native-editor'
-import { DocumentEdits } from './document-edits'
+import {
+  assertNotOriginalHash,
+  DESTINATION_ORIGINAL as IS_ORIGINAL,
+  DESTINATION_UNREADABLE as DESTINATION_UNREAD,
+  DocumentEdits
+} from './document-edits'
 import { documentFileName, type SaveOverOriginalResult } from '../shared/document-edit'
 import { registerDocumentOcrIpc } from './document-ocr'
 import { registerExceptionWorkbookIpc } from './exception-register'
@@ -390,8 +395,6 @@ let agreedReplacement: (SaveAsAsk & { output: string; sha256: string }) | undefi
 const copyDestinations = new Map<string, string | null>()
 const DESTINATION_TAKEN =
   'Another file was saved with this name after you chose it, so LedgerPDF did not replace it. Choose a different name.'
-const DESTINATION_UNREAD =
-  'LedgerPDF could not check the file that already has this name, so it did not replace it. Choose a different name.'
 const BINDER_CHANGED =
   'Another program changed this binder after you opened it, so LedgerPDF did not save over it. ' +
   'Use Save As with a new name to keep both versions.'
@@ -450,11 +453,25 @@ function beginExport(output: string, sources: string[], editable: boolean, windo
 /** The app's own folder for edited pages, and for the autosave of a PDF that was never saved. */
 const editsFolder = (): string => path.join(app.getPath('userData'), 'document-edits')
 
+/** Aborted only on a committed quit, so in-flight OCR or page-edit runs stop promptly. */
+const quitEdits = new AbortController()
+const editEngineRuns = new Set<Promise<unknown>>()
+const stopEditWriters = async (): Promise<void> => {
+  quitEdits.abort()
+  if (!editEngineRuns.size) return
+  let timer: ReturnType<typeof setTimeout> | undefined
+  await Promise.race([
+    Promise.allSettled([...editEngineRuns]),
+    new Promise<void>((resolve) => { timer = setTimeout(resolve, 2600) })
+  ]).finally(() => clearTimeout(timer))
+}
+
 /** The private files the open document is made of once it has been edited. */
 const documentEdits = new DocumentEdits({
   ledger: () => path.join(app.getPath('userData'), 'document-edits.json'),
   dir: editsFolder,
-  settled: () => Promise.all([...exportsInProgress].map((one) => one.done))
+  settled: () => Promise.all([...exportsInProgress].map((one) => one.done)),
+  stopWriters: stopEditWriters
 })
 
 /** Wait until nothing is writing or closing this binder, so opening it reads the version that stays. */
@@ -484,8 +501,6 @@ const pageList = (raw: unknown): number[] =>
 
 const textList = (raw: unknown): string[] => Array.isArray(raw) ? raw.filter((item): item is string => typeof item === 'string') : []
 
-/** The PDF an edited document was made from is replaced only through Save over original. */
-const IS_ORIGINAL = 'This document was made from that file, so it was not changed. Choose a different name. To replace a PDF you just opened, use Save over original.'
 /**
  * `originals` can be places a saved file only remembers. One that is gone, or on
  * a drive that is not connected, must not stop a save, so it is compared by name.
@@ -1529,9 +1544,18 @@ function registerIpc(): void {
     discard: (files) => documentEdits.discard(files),
     origin: (canonical) => documentEdits.originOf(canonical)
   }
+  const runDocumentEditEngine = (
+    command: unknown,
+    opts?: { timeoutMs?: number }
+  ): Promise<EngineOk | EngineErr> => {
+    const run = runEngine(command, { ...opts, signal: quitEdits.signal })
+    editEngineRuns.add(run)
+    void run.finally(() => editEngineRuns.delete(run))
+    return run
+  }
   registerNativeEditorIpc({
     assertTrusted: assertTrustedIpc,
-    runEngine,
+    runEngine: runDocumentEditEngine,
     dialog,
     defaultDir: defaultSaveDir,
     hiddenDevTest: isDev && backgroundTest,
@@ -1541,7 +1565,11 @@ function registerIpc(): void {
     document
   })
   registerDocumentOcrIpc({
-    assertTrusted: assertTrustedIpc, runEngine, authorizeOriginal: authorizeOpenOriginal, isActiveWorkingCopy, document
+    assertTrusted: assertTrustedIpc,
+    runEngine: runDocumentEditEngine,
+    authorizeOriginal: authorizeOpenOriginal,
+    isActiveWorkingCopy,
+    document
   })
   registerExceptionWorkbookIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, defaultDir: defaultSaveDir, hiddenDevTest: isDev && backgroundTest })
   registerFormCopyIpc({
@@ -1834,8 +1862,7 @@ function registerIpc(): void {
         await assertNotOriginal(output, [
           ...documentEdits.openEdits().map((edit) => edit.origin), ...textList(files).map((file) => path.resolve(file))
         ])
-        const known = textList(sha256s)
-        if (known.length && existsSync(output) && known.includes(await sha256OfFile(output) ?? '')) throw new Error(IS_ORIGINAL)
+        await assertNotOriginalHash(output, textList(sha256s))
       }
       await assertBinderDestination(output, retain, sourcePaths)
       claimed = await claimBinder(output)
@@ -2909,5 +2936,5 @@ const quitCleanup = registerQuitCleanup(app, {
   savesInProgress: () => [...exportsInProgress].map((one) => one.done),
   releaseBinder: (binder) => releaseBinder(binder),
   hasPrintWork: () => pendingPrintSpoolCount() > 0 || pendingPrivateCopyCount() > 0 || documentEdits.pending() || originalAutosaves.size > 0,
-  cleanupPrint: () => Promise.all([cleanupPendingPrintSpools(), dropOriginalAutosaves(), documentEdits.keepOnly([])])
+  cleanupPrint: () => Promise.all([cleanupPendingPrintSpools(), dropOriginalAutosaves(), documentEdits.keepOnly([]), documentEdits.quitCleanup()])
 })

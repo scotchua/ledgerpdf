@@ -634,7 +634,7 @@ def searchable_copy_batch(command):
         stream = BytesIO()
         pdf.save(stream, object_stream_mode=pikepdf.ObjectStreamMode.disable)
         output = stream.getvalue()
-    if len(output) > MAX_SOURCE_BYTES:
+    if not in_place and len(output) > MAX_SOURCE_BYTES:
         _refuse('UNSUPPORTED_PDF', 'The completed copy exceeds 128 MiB.')
     failed = set()
     for idx, words, geom in recognized:
@@ -660,8 +660,12 @@ def searchable_copy_batch(command):
             stream = BytesIO()
             pdf.save(stream, object_stream_mode=pikepdf.ObjectStreamMode.disable)
             output = stream.getvalue()
+        if len(output) > MAX_SOURCE_BYTES:
+            _refuse('UNSUPPORTED_PDF', 'The completed copy exceeds 128 MiB.')
         for idx, words, geom in recognized:
             _verify(data, output, idx, words, geom, images=False)
+    if len(output) > MAX_SOURCE_BYTES:
+        _refuse('UNSUPPORTED_PDF', 'The completed copy exceeds 128 MiB.')
     try:
         def recheck():
             if _snapshot(command['path'])[1] != digest:

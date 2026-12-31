@@ -12,7 +12,7 @@ import { BinderFindPanel } from './components/BinderFindPanel'
 import { EditCopyWorkspace } from './components/EditCopyWorkspace'
 import { NativeEditorWorkspace, type DocumentEdit } from './components/NativeEditor/NativeEditorWorkspace'
 import { binderPageOriginal, openDocumentPage, reboundPageChoice } from './edit-copy-original'
-import { documentFileName, firstSaveName, OCR_PROGRAM_MISSING, type RecognizedFile } from '../../shared/document-edit'
+import { appliedRecognitionCounts, documentFileName, firstSaveName, OCR_PROGRAM_MISSING } from '../../shared/document-edit'
 import type { EditCopyOriginalRequest } from '../../shared/edit-copy'
 import { NativeNoteWorkspace } from './components/NativeNoteWorkspace'
 import { CommentReplyWorkspace } from './components/CommentReplyWorkspace'
@@ -210,12 +210,15 @@ import {
   type Session,
   type SourceDoc,
   type ToolKind,
+  replaceDocumentFiles,
   replaceSourceFile,
   repointSourceFile,
+  sessionsReadFile,
   sourceOf,
   samePrintedOccurrence,
   tapeSourceIdentity,
-  tapeSourceAvailable
+  tapeSourceAvailable,
+  type DocumentFileReplacement
 } from './session'
 import { footingPageRemoval, reviewSnapshot } from './review'
 import {
@@ -1540,43 +1543,46 @@ export default function App(): React.JSX.Element {
   /**
    * Put new versions of the open document's files behind its pages, as one step
    * that can be undone. Refuses when the document is no longer the one the
-   * versions were made from.
+   * versions were made from. With `skipStale`, stale files are skipped while
+   * current ones are applied together.
    */
   const putInDocument = useCallback(async (
-    documentId: string, files: Array<{ from: { path: string; sha256: string }; to: string; changed: number[] }>
-  ): Promise<{ error: string } | { session: Session; unlinked: number }> => {
+    documentId: string,
+    files: Array<{ from: { path: string; sha256: string }; to: string; changed: number[] }>,
+    options: { skipStale?: boolean } = {}
+  ): Promise<{ error: string } | { session: Session; unlinked: number; applied: string[]; skipped: string[] }> => {
     const stale = 'The document changed while this was being prepared, so nothing was changed. Try again.'
-    const probes: ProbeWire[] = []
+    if (documentId !== liveDocumentId.current) return { error: stale }
+    const replacements: DocumentFileReplacement[] = []
+    const unopened: string[] = []
     for (const file of files) {
       const checked = await window.wpt.probe(file.to)
-      if (!checked.ok || !checked.probe) return { error: 'The changed version could not be read. Nothing was changed.' }
-      probes.push(checked.probe as ProbeWire)
+      if (!checked.ok || !checked.probe) {
+        unopened.push(file.to)
+        if (options.skipStale && unopened.length < files.length) continue
+        return { error: 'The changed version could not be read. Nothing was changed.' }
+      }
+      replacements.push({ from: file.from, probe: checked.probe as ProbeWire, changed: file.changed })
     }
     if (documentId !== liveDocumentId.current) return { error: stale }
     const base = liveRefs.current.session
-    let next = base
-    try {
-      for (const [i, file] of files.entries()) {
-        const using = next.sources.filter((source) =>
-          source.path === file.from.path && source.fingerprint?.sha256 === file.from.sha256)
-        if (!using.length) return { error: stale }
-        for (const source of using) next = replaceSourceFile(next, source.id, probes[i], file.changed)
-      }
-    } catch (error) {
-      return { error: plainError(error, stale) }
-    }
+    const updated = replaceDocumentFiles(base, replacements, options)
+    if ('error' in updated) return { error: plainError(updated.error, stale) }
+    const { session: next, applied, skipped } = updated
     const linked = (of: Session): number => (of.tapes ?? [])
       .flatMap((tape) => [...tape.entries.map((entry) => entry.source), tape.footing?.statedSource])
       .filter((source) => source && tapeSourceAvailable(of, source)).length
     if (!footingStore.commit(base, next)) return { error: stale }
-    return { session: next, unlinked: linked(base) - linked(next) }
+    return { session: next, unlinked: linked(base) - linked(next), applied, skipped: [...unopened, ...skipped] }
   }, [footingStore])
 
   const commitDocumentFiles = useCallback(async (
-    documentId: string, files: Array<{ from: { path: string; sha256: string }; to: string; changed: number[] }>
+    documentId: string,
+    files: Array<{ from: { path: string; sha256: string }; to: string; changed: number[] }>,
+    options: { skipStale?: boolean } = {}
   ): ReturnType<typeof putInDocument> => {
     try {
-      return await putInDocument(documentId, files)
+      return await putInDocument(documentId, files, options)
     } finally {
       // Nothing will read a version the document did not take, so it does not wait for the document to close.
       const read = new Set(liveRefs.current.session.sources.map((source) => source.path))
@@ -1630,18 +1636,18 @@ export default function App(): React.JSX.Element {
       const failures = results.flatMap((result) => result.error ?? [])
       const failed = [...new Set(failures)]
         .sort((a, b) => Number(b === OCR_PROGRAM_MISSING) - Number(a === OCR_PROGRAM_MISSING)).join(' ')
-      const sum = (pick: (result: RecognizedFile) => number): number => results.reduce((n, result) => n + pick(result), 0)
       if (!made.length) {
         return setStatus(failed ? `No text was added. ${failed}` : `Every PDF page already has searchable text.${pictures}`)
       }
-      const applied = await commitDocumentFiles(documentId, made)
+      const applied = await commitDocumentFiles(documentId, made, { skipStale: true })
       if ('error' in applied) return setStatus(`No text was added. ${applied.error}`)
-      const read = sum((result) => result.recognized)
-      const unread = sum((result) => result.unread)
-      const later = sum((result) => result.outOfTime)
+      const { recognized: read, unread, outOfTime: later } = appliedRecognitionCounts(results, applied.applied)
+      const changedMeanwhile = applied.skipped.length
+        ? ' Some pages were skipped, most likely because they changed while being read. Run OCR again to read them.' : ''
       setStatus(`Text recognized on ${read} page${read === 1 ? '' : 's'}. It is an estimate, so check figures against the page.` +
         (unread ? ` ${unread} page${unread === 1 ? '' : 's'} could not be read.` : '') +
         (later ? ` Time ran out before ${later} more page${later === 1 ? '' : 's'}. Run it again to read ${later === 1 ? 'it' : 'them'}.` : '') +
+        changedMeanwhile +
         (failed ? ` ${failures.length === 1 ? 'One file was' : `${failures.length} files were`} skipped. ${failed}` : '') + pictures + ` ${MOD}Z to undo.`)
     } catch (error) {
       setStatus(`No text was added. ${plainError(error, 'The scanned pages could not be read.')}`)
@@ -3044,18 +3050,24 @@ export default function App(): React.JSX.Element {
           if (!answer.ok) {
             return setStatus(answer.cancelled ? 'Nothing was saved. The original was not changed.' : `Nothing was saved. ${answer.error}`)
           }
-          // The document and its undo history read the old bytes from the private copy from now on.
-          const move = (entry: Session): Session => repointSourceFile(entry, replaced.path, sha256, answer.snapshot)
-          target = move(session)
-          if (liveRefs.current.session !== session) {
-            return setStatus('The binder changed while you were answering. Review it and save again.')
+          try {
+            // The document and its undo history read the old bytes from the private copy from now on.
+            const move = (entry: Session): Session => repointSourceFile(entry, replaced.path, sha256, answer.snapshot)
+            target = move(session)
+            if (liveRefs.current.session !== session) {
+              return setStatus('The binder changed while you were answering. Review it and save again.')
+            }
+            flushSync(() => setSession((prev) => (prev === session ? target : prev)))
+            if (liveRefs.current.session !== target) {
+              return setStatus('The binder changed while you were answering. Review it and save again.')
+            }
+            past.current = past.current.map(move)
+            future.current = future.current.map(move)
+          } finally {
+            if (!sessionsReadFile(answer.snapshot, liveRefs.current.session, ...past.current, ...future.current)) {
+              window.wpt.editsNotUsed([answer.snapshot])
+            }
           }
-          flushSync(() => setSession((prev) => (prev === session ? target : prev)))
-          if (liveRefs.current.session !== target) {
-            return setStatus('The binder changed while you were answering. Review it and save again.')
-          }
-          past.current = past.current.map(move)
-          future.current = future.current.map(move)
         }
         const res = await writeBinder(target, out, { ticket })
         if (!res.ok) return

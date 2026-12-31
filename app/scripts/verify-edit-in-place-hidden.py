@@ -658,8 +658,67 @@ def saved_as_another(root):
             status(page, 'This document was made from that file')
             page.keyboard.press('Escape')
         assert digest(target) == before, 'the file B was made from was replaced'
+    if os.name != 'nt':
+        # Renamed again, and now nobody can read what it holds. That is no reason to replace it.
+        first.rename(third)
+        third.chmod(0)
+        try:
+            with hidden_electron(APP, second, profile, {
+                'WPT_DEV_BINDER_SAVE_SEQUENCE': json.dumps([str(third)]),
+            }) as page:
+                wait_open(page)
+                page.keyboard.press(f'{MOD}+Shift+s')
+                status(page, 'could not check the file that already has this name')
+        finally:
+            third.chmod(0o600)
+        assert digest(third) == before, 'a file that could not be read was replaced'
     assert private(folder) == [] and kept(profile) == [], (private(folder), kept(profile))
     print('PASS a LedgerPDF file saved under another name is protected from the new one', flush=True)
+
+
+def edit_while_reading(root):
+    """Editing one PDF while scans are read keeps the text read in the others, and quitting then leaves nothing behind."""
+    folder, profile = root / 'reading', root / 'profile-reading'
+    folder.mkdir()
+    first, second = folder / 'Rent.pdf', folder / 'Leases.pdf'
+    make_source(first)
+    with pikepdf.open(first) as made, pikepdf.new() as many:
+        for _ in range(40):
+            many.pages.append(made.pages[1])
+        many.save(second)
+    before = {file: digest(file) for file in (first, second)}
+    opened = {'WPT_DEV_OPEN': os.pathsep.join([str(first), str(second)])}
+
+    def start_reading(page):
+        wait_open(page)
+        # The list draws only the pages near the ones on screen. A third means that both PDFs are open.
+        page.locator('.thumb-num').nth(2).wait_for(timeout=30000)
+        page.wait_for_timeout(1000)
+        click_pdf_tool(page, '.pdf-ocr-batch-trigger')
+        # The first PDF is done and the second is still being read.
+        until(page, lambda: len(edited_versions(profile)) == 2 or
+              any(p.stat().st_size for p in edited_versions(profile)), 'reading did not start')
+        status(page, 'Reading the scanned pages')
+
+    with hidden_electron(APP, None, profile, opened) as page:
+        start_reading(page)
+        page.locator('.thumb-num').first.click()
+        close_editor(change(page, 'Rent for March is due.', 'Rent for April is paid.'))
+        status(page, 'Text recognized on 40 pages.', 240000)
+        status(page, 'Some pages were skipped')
+        page.screenshot(path=str(SHOTS / 'edited-while-reading.png'))
+        page.wait_for_timeout(1500)
+        versions = edited_versions(profile)
+        assert len(versions) == 2, versions
+        assert sorted('April is paid' in text(file, 0) for file in versions) == [False, True]
+        read, = [file for file in versions if 'April is paid' not in text(file, 0)]
+        assert '4,125.00' in text(read, 0) and '4,125.00' in text(read, 39)
+    assert kept(profile) == [], kept(profile)
+    with hidden_electron(APP, None, profile, opened) as page:
+        start_reading(page)
+    assert kept(profile) == [], ('quitting while scans are read left', kept(profile))
+    assert {file: digest(file) for file in before} == before and private(folder) == []
+    print('PASS an edit while scans are read keeps the text of the other PDF, and quitting then leaves nothing', flush=True)
 
 
 def main():
@@ -668,7 +727,7 @@ def main():
         root = root.resolve()
         chosen = sys.argv[1:]
         for part in (edit_and_save, replace_original, recover, recover_unsaved, say_what_was_lost, keep_original, removed_pages,
-                     long_ago, given_up, reopened_copy, saved_as_another):
+                     long_ago, given_up, reopened_copy, saved_as_another, edit_while_reading):
             if not chosen or part.__name__ in chosen:
                 part(root)
 

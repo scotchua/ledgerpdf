@@ -20,14 +20,51 @@ const UNFINISHED = /^(?:\.ledgerpdf-edit-[a-z0-9_]{8}|\.\.[0-9a-f]{64}\.wpt-reco
 /** The names `create` makes. */
 const LISTED = /^\..+\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.wpt-working\.pdf$/
 
+export const DESTINATION_ORIGINAL =
+  'This document was made from that file, so it was not changed. Choose a different name. To replace a PDF you just opened, use Save over original.'
+export const DESTINATION_UNREADABLE =
+  'LedgerPDF could not check the file that already has this name, so it did not replace it. Choose a different name.'
+
+async function strictSha256(file: string): Promise<string> {
+  const hash = createHash('sha256')
+  for await (const chunk of createReadStream(file)) hash.update(chunk as Buffer)
+  return hash.digest('hex')
+}
+
 async function sha256(file: string): Promise<string | undefined> {
   try {
-    const hash = createHash('sha256')
-    for await (const chunk of createReadStream(file)) hash.update(chunk as Buffer)
-    return hash.digest('hex')
+    return await strictSha256(file)
   } catch {
     return undefined
   }
+}
+
+/**
+ * Refuse a destination whose bytes match a known original of this document, or
+ * that exists and cannot be read so its bytes cannot be checked. A destination
+ * that does not exist is allowed.
+ */
+export async function assertNotOriginalHash(
+  output: string,
+  knownSha256s: readonly string[],
+  readFileHash: (file: string) => Promise<string> = strictSha256
+): Promise<void> {
+  if (!knownSha256s.length) return
+  let digest: string
+  try {
+    digest = await readFileHash(output)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      try {
+        await lstat(output)
+      } catch (lstatError) {
+        if ((lstatError as NodeJS.ErrnoException)?.code === 'ENOENT') return
+      }
+    }
+    throw new Error(DESTINATION_UNREADABLE)
+  }
+  const lower = digest.toLowerCase()
+  if (knownSha256s.some((hash) => hash.toLowerCase() === lower)) throw new Error(DESTINATION_ORIGINAL)
 }
 
 /** Whether this is a file itself, not a link to one somewhere else. */
@@ -57,6 +94,8 @@ export class DocumentEdits {
   private shown = new Set<string>()
   /** Files the engine has not finished. Deleting one now would only let it come back. */
   private readonly writing = new Set<string>()
+  /** True once a committed quit has started cleaning up private files. */
+  private quitting = false
   /** The open document has work that no save or autosave holds. */
   private unsaved: string | undefined
   private ledger: Promise<unknown> = Promise.resolve()
@@ -69,6 +108,8 @@ export class DocumentEdits {
     dir: () => string
     /** Resolves once nothing that began earlier can still be reading these files. */
     settled?: () => Promise<unknown>
+    /** Ask running edit or OCR writers to stop on a committed quit. */
+    stopWriters?: () => Promise<unknown>
   }) {}
 
   /** Whether this file belongs to the open document. Takes a native canonical path. */
@@ -122,9 +163,11 @@ export class DocumentEdits {
 
   /** A new name for a private file made from `near`, listed before it exists. */
   async create(near: string): Promise<string> {
+    if (this.quitting) throw new Error('LedgerPDF is closing.')
     const name = documentFileName(near)
     const stem = path.basename(name, path.extname(name)).replace(/^\.+/, '').slice(0, 80) || 'document'
     const target = path.join(await this.home(), `.${stem}.${randomUUID()}.wpt-working.pdf`)
+    if (this.quitting) throw new Error('LedgerPDF is closing.')
     const from = path.resolve(near)
     this.entries.set(target, { origin: this.entries.get(from)?.origin ?? from })
     this.inUse.add(target)
@@ -136,6 +179,12 @@ export class DocumentEdits {
   /** Call once the engine has written the file. */
   async written(file: string): Promise<void> {
     const target = path.resolve(file)
+    if (this.quitting) {
+      this.inUse.delete(target)
+      this.writing.delete(target)
+      await this.prune()
+      return
+    }
     const bytes = await sha256(target)
     const entry = this.entries.get(target)
     if (entry && bytes) {
@@ -210,6 +259,18 @@ export class DocumentEdits {
     this.shown = new Set(this.inUse)
     await this.noteUnsaved(undefined).catch(() => {})
     await this.prune()
+  }
+
+  /**
+   * Committed quit: ask any running edit or OCR writers to stop, release files
+   * still marked as being written, and delete every unused private file before
+   * the process exits. Never call on a cancelled quit or a normal close.
+   */
+  async quitCleanup(): Promise<void> {
+    this.quitting = true
+    await Promise.resolve(this.options.stopWriters?.()).catch(() => {})
+    this.writing.clear()
+    await this.keepOnly([])
   }
 
   /**

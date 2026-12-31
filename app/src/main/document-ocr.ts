@@ -9,7 +9,7 @@ import {
 
 interface Dependencies {
   assertTrusted: (event: IpcMainInvokeEvent) => void
-  runEngine: (command: unknown, options: { timeoutMs: number }) => Promise<{ ok: boolean; error?: string; result?: unknown }>
+  runEngine: (command: unknown, options: { timeoutMs: number }) => Promise<{ ok: boolean; error?: string; result?: unknown; cancelled?: boolean }>
   authorizeOriginal: (path: string) => string
   isActiveWorkingCopy: (canonical: string) => boolean
   document: DocumentFiles
@@ -87,6 +87,7 @@ export function registerDocumentOcrIpc(deps: Dependencies): void {
           }, { timeoutMs: (2 * seconds + 5 * 60) * 1000 })
           if (!res.ok) {
             await deps.document.discard([target])
+            if (res.cancelled) break
             const why = reason(res.error)
             out.push(why ? { ...nothing, error: why } : { ...nothing, alreadySearchable: file.pages.length })
             // Every other file would fail the same way.

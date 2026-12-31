@@ -9,11 +9,11 @@
 import assert from 'node:assert/strict'
 import {
   addMark, addSource, BINDER_SOURCE_ID, deletePages, lineage, newSession, originalHashes, originalPagesKept, originalPaths, parseSession, rebindToBinder, recoverBinderAutosave,
-  recoverOriginalAutosave, replaceSourceFile, repointSourceFile, tapeSourceIdentity, toSaved, type ProbeWire, type Session
+  recoverOriginalAutosave, replaceDocumentFiles, replaceSourceFile, repointSourceFile, sessionsReadFile, tapeSourceIdentity, toSaved, type ProbeWire, type Session
 } from '../src/renderer/src/session'
 import { binderPageOriginal, openDocumentPage } from '../src/renderer/src/edit-copy-original'
 import { locatableSources } from '../src/renderer/src/locate-original'
-import { documentFileName, firstSaveName, isPrivateDocumentFile } from '../src/shared/document-edit'
+import { appliedRecognitionCounts, documentFileName, firstSaveName, isPrivateDocumentFile, type RecognizedFile } from '../src/shared/document-edit'
 
 const sha = (digit: string): string => digit.repeat(64)
 const uuid = '01234567-89ab-4cde-8f01-23456789abcd'
@@ -87,6 +87,72 @@ assert.equal(moved.sources[0].path, E1)
 assert.equal(moved.sources[0].fingerprint?.sha256, sha('a'))
 assert.equal(repointSourceFile(edited, ORIGINAL, sha('a'), E2), edited, 'only the file that is replaced moves')
 assert.equal(repointSourceFile(marked, ORIGINAL, sha('f'), E1), marked, 'a different version does not move')
+
+// ED-23: know whether the document, undo, or redo adopted a save-over snapshot.
+{
+  const SNAP = '/synthetic/.Cash.99999999-9999-4999-8999-999999999999.wpt-working.pdf'
+  const move = (entry: Session): Session => repointSourceFile(entry, ORIGINAL, sha('a'), SNAP)
+  assert.equal(sessionsReadFile(SNAP, move(marked)), true, 'document reads snapshot')
+  assert.equal(sessionsReadFile(SNAP, move(twice), move(marked)), true, 'undo entry reads snapshot')
+  assert.equal(sessionsReadFile(SNAP, move(twice), ...[edited].map(move), move(marked)), true, 'redo entry reads snapshot')
+  assert.equal(sessionsReadFile(SNAP, move(twice), move(edited)), false, 'neither document nor history reads snapshot')
+  assert.equal(sessionsReadFile(SNAP, marked, edited), false, 'early return before move never adopted snapshot')
+}
+
+// ED-24: OCR across several PDFs skips stale files and puts current ones in as one step; Edit PDF still refuses.
+{
+  const DOC_B = '/synthetic/Receivables.pdf'
+  const OCR_A = '/synthetic/.Cash.11111111-1111-4111-8111-111111111111.wpt-working.pdf'
+  const OCR_B = '/synthetic/.Receivables.22222222-2222-4222-8222-222222222222.wpt-working.pdf'
+  const two = addSource(addSource(newSession(), probe(ORIGINAL, 'a', 3)), probe(DOC_B, '7', 2))
+  const editedA = replaceSourceFile(two, two.sources[0].id, probe(E1, 'b', 3), [0])
+  const updates = [
+    { from: { path: ORIGINAL, sha256: sha('a') }, probe: probe(OCR_A, '1', 3), changed: [] as number[] },
+    { from: { path: DOC_B, sha256: sha('7') }, probe: probe(OCR_B, '2', 2), changed: [] as number[] }
+  ]
+
+  // Partial OCR: A changed while B was being read; B is applied and A is skipped.
+  const partial = replaceDocumentFiles(editedA, updates, { skipStale: true })
+  assert.ok('session' in partial, JSON.stringify(partial))
+  assert.deepEqual(partial.applied, [OCR_B])
+  assert.deepEqual(partial.skipped, [OCR_A])
+  assert.equal(partial.session.sources[0].path, E1, 'edited A stays untouched')
+  assert.equal(partial.session.sources[1].path, OCR_B, 'finished OCR for B lands in the document')
+
+  // One result that does not fit its document does not cost the others theirs.
+  const misfit = replaceDocumentFiles(two, [{ ...updates[0], probe: probe(OCR_A, '1', 9) }, updates[1]], { skipStale: true })
+  assert.ok('session' in misfit, JSON.stringify(misfit))
+  assert.deepEqual([misfit.applied, misfit.skipped], [[OCR_B], [OCR_A]])
+  assert.equal(misfit.session.sources[0].path, ORIGINAL)
+
+  // Counts cover only what was put in (not stale A's recognized, unread or outOfTime pages).
+  const ocrResults: RecognizedFile[] = [
+    { from: ORIGINAL, path: OCR_A, recognized: 3, alreadySearchable: 0, unread: 1, outOfTime: 1 },
+    { from: DOC_B, path: OCR_B, recognized: 2, alreadySearchable: 0, unread: 0, outOfTime: 0 }
+  ]
+  assert.deepEqual(appliedRecognitionCounts(ocrResults, partial.applied), { recognized: 2, unread: 0, outOfTime: 0 })
+
+  // All stale: keep today's refusal.
+  const editedBoth = replaceSourceFile(editedA, editedA.sources[1].id, probe(E2, 'c', 2), [0])
+  const allStale = replaceDocumentFiles(editedBoth, updates, { skipStale: true })
+  assert.ok('error' in allStale && /document changed while this was being prepared/.test(allStale.error))
+
+  // None stale: both land in one step.
+  const bothCurrent = replaceDocumentFiles(two, updates, { skipStale: true })
+  assert.ok('session' in bothCurrent)
+  assert.deepEqual(bothCurrent.applied, [OCR_A, OCR_B])
+  assert.deepEqual(bothCurrent.skipped, [])
+  assert.equal(bothCurrent.session.sources[0].path, OCR_A)
+  assert.equal(bothCurrent.session.sources[1].path, OCR_B)
+
+  // Edit PDF (skipStale false / omitted) still refuses when any file is stale.
+  const editRefused = replaceDocumentFiles(editedA, updates)
+  assert.ok('error' in editRefused && /document changed while this was being prepared/.test(editRefused.error))
+  const singleEditRefused = replaceDocumentFiles(editedA, [updates[0]])
+  assert.ok('error' in singleEditRefused)
+  const singleEditOk = replaceDocumentFiles(editedA, [updates[1]])
+  assert.ok('session' in singleEditOk && singleEditOk.applied[0] === OCR_B && singleEditOk.skipped.length === 0)
+}
 
 // ---- saved and read again
 const saved = toSaved(edited)

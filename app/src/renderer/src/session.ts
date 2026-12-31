@@ -779,12 +779,64 @@ export function replaceSourceFile(
   }
 }
 
+export interface DocumentFileReplacement {
+  from: { path: string; sha256: string }
+  probe: ProbeWire
+  changed: readonly number[]
+}
+
+/**
+ * Put new versions of one or more source files into `session` as a single step.
+ *
+ * By default (Edit PDF), every file's old version must still be in the document
+ * or nothing changes. With `skipStale` true (OCR across several PDFs), files that
+ * are stale or do not fit are skipped and the others are put in together; if none
+ * is left, nothing changes.
+ */
+export function replaceDocumentFiles(
+  session: Session,
+  files: readonly DocumentFileReplacement[],
+  options: { skipStale?: boolean } = {}
+): { session: Session; applied: string[]; skipped: string[] } | { error: string } {
+  const stale = 'The document changed while this was being prepared, so nothing was changed. Try again.'
+  if (!files.length) return { error: stale }
+  let next = session
+  const applied: string[] = []
+  const skipped: string[] = []
+  for (const file of files) {
+    const using = next.sources.filter((source) =>
+      source.path === file.from.path && source.fingerprint?.sha256 === file.from.sha256)
+    if (!using.length) {
+      if (!options.skipStale) return { error: stale }
+      skipped.push(file.probe.path)
+      continue
+    }
+    try {
+      next = using.reduce((so, source) => replaceSourceFile(so, source.id, file.probe, file.changed), next)
+    } catch (error) {
+      if (options.skipStale) {
+        skipped.push(file.probe.path)
+        continue
+      }
+      return { error: error instanceof Error && error.message ? error.message : stale }
+    }
+    applied.push(file.probe.path)
+  }
+  if (!applied.length) return { error: stale }
+  return { session: next, applied, skipped }
+}
+
 /** Point every source that reads `from` at an identical file somewhere else. */
 export function repointSourceFile(session: Session, from: string, sha256: string, to: string): Session {
   const reads = (source: SourceDoc): boolean => source.path === from && source.fingerprint?.sha256 === sha256
   return session.sources.some(reads)
     ? { ...session, sources: session.sources.map((source) => reads(source) ? { ...source, path: to } : source) }
     : session
+}
+
+/** Whether any of these sessions has a source that reads `file`. */
+export function sessionsReadFile(file: string, ...sessions: readonly Session[]): boolean {
+  return sessions.some((entry) => entry.sources.some((source) => source.path === file))
 }
 
 /** The SHA-256 of every file this document was made from, before or after it was saved and reopened. */
