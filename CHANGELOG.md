@@ -20,8 +20,8 @@ Versioning once a stable compatibility promise is published.
   separate "(edited)" file in the same folder. **Save over original…** is a new
   choice beside Save. It asks first, and refuses if another program changed the
   file after you opened it. Undo still works afterward. Every later Save asks
-  before it replaces a file, and offers a separate copy first. **Save over original…** also refuses when the
-  original is digitally signed or has attached files, layers, a password or a
+  before it replaces a file, and offers a separate copy first. **Save over
+  original…** also refuses when the original is digitally signed or has attached files, layers, a password or a
   dynamic form, which a saved LedgerPDF file cannot keep. Saving a separate copy
   of such a file says what the copy does not have. No other command can replace
   an original, including **Save**, **Save As** and **Save a copy to send out**. A
@@ -34,7 +34,12 @@ Versioning once a stable compatibility promise is published.
   kept. Edited pages wait in LedgerPDF's own data folder, not beside your file,
   and are deleted when you close the document.
 - **LedgerPDF says when Tesseract is missing.** Reading a scan on a computer
-  without it used to point to a setting or show an engine code.
+  without it used to point to a setting or show an engine code. On Windows it
+  says to reinstall LedgerPDF, which now includes Tesseract.
+- **The Windows app reads scans without a separate install.** It now includes
+  Tesseract, with English and page orientation data. It runs on your PC and has
+  no network code. It uses only that copy, so if the files are damaged, reinstall
+  LedgerPDF.
 - **Crop pages in the open binder.** Crop page… (PDF tools, the Pages menu, or
   right-click a thumbnail) opens on the page you are viewing. Drag the frame or
   type the margins, for one page or all the selected ones. Marks, tapes, notes,

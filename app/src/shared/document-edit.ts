@@ -74,7 +74,7 @@ export function firstSaveName(stem: string, sourcePaths: readonly string[]): str
 
 /** The commonest reason a scan cannot be read, said the same way everywhere. */
 export const OCR_PROGRAM_MISSING =
-  'Tesseract, the program LedgerPDF uses to read scanned pages, is not installed on this computer. Install it, then try again.'
+  'Tesseract, the program LedgerPDF uses to read scanned pages, is missing or damaged. On Windows, reinstall LedgerPDF. On other computers, install Tesseract. Then try again.'
 
 /** Page counts from the OCR results that were actually put into the document. */
 export function appliedRecognitionCounts(

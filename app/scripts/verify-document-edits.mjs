@@ -590,7 +590,7 @@ pdf.save(${JSON.stringify(original)})`])
   const missing = await call('document:recognizeText', [page(original), page(more.output)])
   assert.equal(missing.length, 1, 'every other file would fail the same way')
   assert.equal(missing[0].error, main.OCR_PROGRAM_MISSING)
-  assert.match(missing[0].error, /^Tesseract, .* is not installed on this computer/)
+  assert.match(missing[0].error, /^Tesseract, .* is missing or damaged\. On Windows, reinstall LedgerPDF/)
   // The missing program is reported even after a file that failed for its own reason.
   engine = (command) => command.cmd !== 'searchable_copy_batch' ? real(command)
     : { ok: false, error: command.path === original ? 'SEARCHABLE_TOO_MANY_PAGES: x' : 'SEARCHABLE_NO_BACKEND: x' }

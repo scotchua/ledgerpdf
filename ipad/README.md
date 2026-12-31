@@ -135,7 +135,9 @@ Ink copies use the same eligible source format and also decline output-intent PD
 ## Calculator Tape
 
 Choose **Calculator Tape** in an open PDF or use Shift–Command–T.
-The [synthetic tape prototype](CalculatorTape.md) is session-only.
+Use synthetic figures only. The [tape](CalculatorTape.md) stays in the window
+unless you choose **Drafts → Save Draft**. A saved snapshot expires 24 hours
+after its first save. Reopen the same PDF to resume or discard it.
 See the [iPad build roadmap and acceptance gates](ROADMAP.md).
 
 ## Reader acceptance checks
@@ -229,3 +231,19 @@ text line, original page labels, keyboard navigation and visible highlights.
 `NoteUITests` checks a Unicode sticky note on a rotated, zoomed page, the
 accessible placement action, cancellation, and refusal of protected or
 changed sources. Recopy the three note fixtures before repeating these tests.
+
+### Review Binder simulation
+
+Open a synthetic PDF and choose **Binder** (Shift–Command–B). Create a review
+from the open pages. In **Preparer**, mark pages, add comments and attach
+named snapshots of committed calculator entries. Changing the live tape leaves
+existing snapshots alone. Switch to **Reviewer** with the role button to raise
+findings. In **Queue**, the preparer submits a correction and the reviewer
+returns or resolves it. Reviewers sign each page explicitly. Reopening a
+finding or changing page evidence removes the affected sign-off.
+
+This is a single-window role simulation. Closing the panel preserves the
+review in memory. Replacing the PDF or ending the session loses it. Protected
+calculator drafts exclude all binder work. The simulation provides no identity
+verification, durable approvals, collaboration or PDF export. See the
+[synthetic review checks](Tests/Binder/README.md) for scope and limitations.

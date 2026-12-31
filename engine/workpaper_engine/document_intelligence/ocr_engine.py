@@ -38,7 +38,7 @@ from pypdf.generic import NameObject
 import pypdfium2 as pdfium
 from reportlab.pdfgen import canvas as rl_canvas
 
-from .. import ocr_careful
+from .. import bundled_tesseract, ocr_careful
 from ..geometry import PageGeom, visual_to_user
 from ..pdf_snapshot import read_pdf_snapshot
 from . import (
@@ -347,6 +347,10 @@ def _resolve_onnx_model(explicit_path: str | None = None) -> Path | None:
 
 def _find_tesseract_exe() -> str | None:
     """Locate local Tesseract executable across Linux, macOS (Homebrew/MacPorts), and Windows."""
+    return bundled_tesseract.find(_installed_tesseract_exe)
+
+
+def _installed_tesseract_exe() -> str | None:
     found = shutil.which("tesseract")
     if found:
         return found
@@ -368,7 +372,18 @@ def available_ocr_backends(*, onnx_model_path: str | None = None) -> list[dict[s
     tess = _find_tesseract_exe()
     tess_langs: list[str] = []
     if tess:
-        r = subprocess.run([tess, "--list-langs"], capture_output=True, text=True, timeout=10)
+        ours = {}
+        if bundled_tesseract.ours_only():
+            ours = {
+                # The first line names the data folder in UTF-8, whatever the PC's own encoding is.
+                "encoding": "utf-8",
+                "errors": "replace",
+                # Tesseract looks at this folder even when told another one, and it can be on a drive that no longer answers.
+                "env": {key: value for key, value in os.environ.items() if key.upper() != "TESSDATA_PREFIX"},
+            }
+        r = subprocess.run(
+            [tess, *bundled_tesseract.data_args(), "--list-langs"], capture_output=True, text=True, timeout=10, **ours
+        )
         if r.returncode == 0:
             tess_langs = [ln.strip() for ln in r.stdout.splitlines()[1:] if ln.strip()]
     backends.append(
@@ -380,6 +395,7 @@ def available_ocr_backends(*, onnx_model_path: str | None = None) -> list[dict[s
             "languages": tess_langs,
             "osdSupported": "osd" in tess_langs,
             "portable": ["macOS", "Windows", "Linux"],
+            **({"note": f"{bundled_tesseract.DAMAGED}."} if not tess and bundled_tesseract.ours_only() else {}),
         }
     )
 
@@ -462,7 +478,8 @@ def candidate_ocr_backends(requested: str, *, onnx_model_path: str | None = None
         if not avail:
             raise DocumentIntelligenceError(
                 "NO_OCR_BACKEND",
-                "No local OCR backend is available on this machine (checked macos-vision, tesseract, onnxruntime, windows-ocr).",
+                "No local OCR backend is available on this machine (checked macos-vision, tesseract, onnxruntime, windows-ocr)."
+                + (f" {bundled_tesseract.DAMAGED}." if bundled_tesseract.ours_only() else ""),
             )
         return avail
 
@@ -559,7 +576,7 @@ def _run_onnx_ocr_words(
 
 def _tesseract_env(work_dir: str) -> dict[str, str]:
     env = {"PATH": os.environ.get("PATH", ""), "HOME": work_dir, "OMP_THREAD_LIMIT": "1"}
-    if os.environ.get("TESSDATA_PREFIX"):
+    if os.environ.get("TESSDATA_PREFIX") and not bundled_tesseract.ours_only():
         env["TESSDATA_PREFIX"] = os.environ["TESSDATA_PREFIX"]
     return env
 
@@ -568,7 +585,7 @@ def _tesseract_osd(exe: str, png_path: str) -> tuple[int, str, float]:
     """Run Tesseract Orientation & Script Detection (--psm 0) returning (rot_deg, script, confidence)."""
     try:
         r = subprocess.run(
-            [exe, png_path, "stdout", "--psm", "0"],
+            [exe, *bundled_tesseract.data_args(), png_path, "stdout", "--psm", "0"],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -601,7 +618,7 @@ def _run_tesseract_tsv(
     with tempfile.TemporaryDirectory(prefix="ledgerpdf-ocr-") as tmp:
         png = os.path.join(tmp, "page.png")
         img.save(png, format="PNG")
-        cmd = [exe, png, "stdout", "-l", lang, "--psm", str(psm)]
+        cmd = [exe, *bundled_tesseract.data_args(), png, "stdout", "-l", lang, "--psm", str(psm)]
         if extra_args:
             cmd.extend(extra_args)
         cmd.append("tsv")

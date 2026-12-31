@@ -3,7 +3,6 @@ import { lstat, realpath, stat } from 'node:fs/promises'
 import { realpathSync, statSync } from 'node:fs'
 import path from 'node:path'
 import { BrowserWindow, ipcMain, type Dialog, type IpcMainInvokeEvent, type WebContents } from 'electron'
-import { OCR_PROGRAM_MISSING } from '../shared/document-edit'
 import { bookmarkSectionIndices, extractApplySchema, extractInfoSchema, extractPlanSchema, extractPreviewSchema,
   type ExtractInfo, type ExtractPlan, type ExtractPreview, type ExtractSaved,
   type ExtractSelection } from '../shared/extract-pages'
@@ -110,7 +109,7 @@ function safeSearchableEngineError(reason: unknown): ExtractUserError {
   switch (code) {
     case 'SEARCHABLE_SOURCE_CHANGED': return refuse('The selected PDF changed. Choose it again before making a searchable copy.')
     case 'SEARCHABLE_OUTPUT_EXISTS': return refuse('That destination already exists. Choose a new PDF filename.')
-    case 'SEARCHABLE_NO_BACKEND': return refuse(OCR_PROGRAM_MISSING)
+    case 'SEARCHABLE_NO_BACKEND': return refuse('The chosen program for reading scanned pages is not available on this computer. Choose another one. If it is Tesseract, reinstall LedgerPDF on Windows, or install Tesseract on other computers.')
     case 'SEARCHABLE_READ_FAILED': return refuse('The program that reads scanned pages failed or took too long on this page. Try it again.')
     case 'SEARCHABLE_PAGE_FAILED': return refuse('This page could not be drawn, so it could not be read. The source PDF was not modified.')
     case 'SEARCHABLE_NO_TEXT': return refuse('No readable words were found on this page. Try another scanned page.')

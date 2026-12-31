@@ -80,6 +80,31 @@ const [nodeSbom, pythonInventory, npmTreeRaw, pythonLicensesRaw] = await Promise
   capture(npm, ['ls', '--omit=dev', '--all', '--json', '--long'], appDir),
   capture(python, [pythonLicenseScript], repoDir, pythonUtf8Env)
 ])
+async function bundledTesseractSections() {
+  if (process.platform !== 'win32') return []
+  const dir = path.join(buildDir, 'engine-sidecar', 'workpaper-engine', 'tesseract')
+  const pins = JSON.parse(await readFile(path.join(dir, 'sources.json'), 'utf8'))
+  const programs = await Promise.all(
+    pins.sources.map(async (pin) =>
+      [
+        `BUNDLED PROGRAM: ${pin.name}@${pin.version}`,
+        `Declared license: ${pin.license}`,
+        `Source: ${pin.urls[0]}`,
+        `\n--- ${pin.licenseFile} ---\n`,
+        (await readFile(path.join(dir, 'licenses', `${pin.name}.txt`), 'utf8')).trim()
+      ].join('\n')
+    )
+  )
+  const data = pins.data.map((pin) =>
+    [
+      `BUNDLED DATA: ${pin.name} (${pin.version})`,
+      `Declared license: ${pin.license}, the same text as tesseract above`,
+      `Source: ${pin.urls[0]}`
+    ].join('\n')
+  )
+  return [...programs, ...data]
+}
+
 const nodeLicenses = await nodeLicenseSections(JSON.parse(npmTreeRaw))
 const pythonLicenses = JSON.parse(pythonLicensesRaw)
 const licenseBundle = [
@@ -95,7 +120,8 @@ const licenseBundle = [
         ? pkg.files.flatMap((file) => [`\n--- ${file.path} ---\n`, file.text.trim()])
         : ['License file: not included by the distribution; see its declared license above.'])
     ].join('\n')
-  )
+  ),
+  ...(await bundledTesseractSections())
 ].join(`\n\n${'='.repeat(78)}\n\n`) + '\n'
 await writeFile(path.join(buildDir, 'npm-sbom.cdx.json'), nodeSbom, 'utf8')
 await writeFile(path.join(buildDir, 'python-environment.json'), pythonInventory, 'utf8')

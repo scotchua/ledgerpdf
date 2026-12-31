@@ -819,9 +819,10 @@ class RasterLineStrategy:
 
         # Refine empty or low-confidence cells by cropping cell interior without black borders
         import shutil
+        from .. import bundled_tesseract
         from .ocr_engine import _run_tesseract_tsv
 
-        tess_exe = shutil.which("tesseract")
+        tess_exe = bundled_tesseract.find(lambda: shutil.which("tesseract"))
         if tess_exe:
             pad_x = max(4, int(w_px * 0.005))
             pad_y = max(4, int(h_px * 0.005))

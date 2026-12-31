@@ -32,6 +32,7 @@ struct ReaderView: View {
                         .frame(width: 44, height: 44).accessibilityIdentifier("matrix.\(width)")
                 }
                 Button("Seed") {
+                    guard !drafts.presented, !drafts.busy else { return }
                     var seed = CalculatorTape()
                     seed.begin(.stated)
                     seed.input = "250.00"
@@ -73,6 +74,11 @@ struct ReaderView: View {
     private let noteTestDestination: URL?
     @State private var pdf: LocalPDF?
     @State private var tape = CalculatorTape()
+    @State private var binder: ReviewBinder?
+    @State private var showingBinder = false
+    @AccessibilityFocusState private var binderButtonFocused: Bool
+    @StateObject private var drafts = ReaderDrafts()
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var textSize
     @Environment(\.displayScale) private var displayScale
     @State private var readerWidth: CGFloat = 0
@@ -158,6 +164,7 @@ struct ReaderView: View {
     @FocusState private var pageEntryFocused: Bool
     @AccessibilityFocusState private var outlineButtonFocused: Bool
     @AccessibilityFocusState private var positionAccessibilityFocused: Bool
+    @AccessibilityFocusState private var draftsButtonFocused: Bool
 
     #if DEBUG
     init(initialDocument: URL? = nil, noteTestDestination: URL? = nil,
@@ -253,7 +260,34 @@ struct ReaderView: View {
             .navigationTitle("PDF reader")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        guard !presentationBusy, pdf != nil else { return }
+                        pageEntryFocused = false
+                        showingBinder = true
+                    } label: {
+                        Label("Binder", systemImage: "books.vertical")
+                            .labelStyle(.titleAndIcon)
+                            .frame(minHeight: 44)
+                    }
+                    .disabled(pdf == nil || presentationBusy)
+                    .keyboardShortcut("b", modifiers: [.command, .shift])
+                    .accessibilityIdentifier("reader.binder")
+                    .accessibilityFocused($binderButtonFocused)
+                }
                 #if DEBUG
+                if ProcessInfo.processInfo.arguments.contains("--reader-binder-gates"),
+                   ProcessInfo.processInfo.arguments.contains("--reader-tape-fixture"),
+                   let folder = initialDocument?.deletingLastPathComponent() {
+                    ToolbarItem(placement: .principal) {
+                        HStack {
+                            Button("Swap") { open(folder.appendingPathComponent("Second/Statement.pdf")) }
+                                .accessibilityIdentifier("gate.replace")
+                            Button("Fail") { open(folder.appendingPathComponent("Missing.pdf")) }
+                                .accessibilityIdentifier("gate.failed")
+                        }
+                    }
+                }
                 // Reuse the title area so the width selector does not take
                 // a row of working height away from the production layout.
                 if matrix && !testingTape {
@@ -299,7 +333,7 @@ struct ReaderView: View {
                     .accessibilityIdentifier("reader.open")
                 }
             }
-            .alert("Discard this session’s tape?", isPresented: $confirmReplacement, presenting: pendingReplacement) { candidate in
+            .alert(binder == nil ? "Discard this session’s tape?" : "Discard binder and live tape?", isPresented: $confirmReplacement, presenting: pendingReplacement) { candidate in
                 Button("Keep current PDF", role: .cancel) {
                     if candidate.request == openSequence { pendingReplacement = nil }
                 }
@@ -309,7 +343,11 @@ struct ReaderView: View {
                     }
                 }
             } message: { candidate in
-                Text("Open \(candidate.name)? This will remove all tape entries and unsaved input. The original PDF stays unchanged.")
+                if binder != nil {
+                    Text("Opening \(candidate.name) will permanently discard this window’s binder, history and live tape. Saved tape drafts do not contain binder work.")
+                } else {
+                    Text("Open \(candidate.name)? This will remove all tape entries and unsaved input. The original PDF stays unchanged.")
+                }
             }
             .fileImporter(isPresented: $showingImporter, allowedContentTypes: [.pdf]) { result in
                 switch result {
@@ -492,6 +530,46 @@ struct ReaderView: View {
                         })
                 }
             }
+            .sheet(isPresented: $showingBinder, onDismiss: { binderButtonFocused = true }) {
+                if let pdf {
+                    BinderPanel(binder: $binder, pdf: pdf, tape: tape, initialIndex: currentPageIndex) { index in
+                        guard self.pdf === pdf, showingBinder else { return }
+                        showingBinder = false
+                        showingFind = false
+                        closeOutline(restoreFocus: false)
+                        navigate(pdf.go(toPage: index, from: visibleViewport(in: pdf)), in: pdf)
+                    }
+                }
+            }
+            .sheet(isPresented: Binding(get: { drafts.presented }, set: { open in
+                if !open { drafts.close() }
+            }), onDismiss: {
+                draftsButtonFocused = showingTape || !drafts.visibleTickets.isEmpty
+            }) {
+                if let pdf {
+                    DraftPanel(drafts: drafts, hasLiveWork: tapeCanBeSaved,
+                               onSave: { updating in
+                                   guard self.pdf === pdf, tapeCanBeSaved else { return }
+                                   drafts.save(tape, for: pdf, updatingExisting: updating)
+                               },
+                               onResume: { resumeDraft($0, in: pdf) })
+                }
+            }
+            .onChange(of: scenePhase, initial: true) { _, phase in
+                drafts.sceneDidChange(active: phase == .active)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in
+                drafts.protectedDataChanged(available: false)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+                drafts.protectedDataChanged(available: true)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .init("LedgerPDFDraftsExpired"))) { _ in
+                drafts.refresh()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: ReaderDrafts.changeNotification)) {
+                drafts.changed($0)
+            }
             .onChange(of: noteText) { old, new in
                 if old != new { invalidatePreparedNote() }
             }
@@ -530,6 +608,7 @@ struct ReaderView: View {
                 invalidateFind(clearWorker: true)
                 tapeSourceMatch = nil
                 tapeJumpProblem = nil
+                drafts.reset()
                 invalidateOutline()
                 cancelNote()
                 showingFooting = false
@@ -577,6 +656,7 @@ struct ReaderView: View {
                             }
                     }
                     TapePanel(tape: tapeBinding(in: pdf), docked: wide, sourceProblem: tapeJumpProblem,
+                              draftsPresented: drafts.presented,
                               onEntry: { showReaderTools = false },
                               onSource: { jump(to: $0, in: pdf) }, close: {
                                   leaveTapeSource(in: pdf)
@@ -908,7 +988,11 @@ struct ReaderView: View {
 
     private func controls(for pdf: LocalPDF) -> some View {
         VStack(spacing: 8) {
-            let narrow = readerWidth < (textSize >= .xxLarge ? 720 : 550)
+            let narrow = readerWidth < (textSize >= .xxLarge ? 980 : 700)
+            let compact = readerWidth < (textSize >= .xxLarge ? 510 : 405)
+            let hasDrafts = !drafts.visibleTickets.isEmpty
+            let showBack = showingTape && !showReaderTools && pdf.canGoBack &&
+                (tape.statedSource != nil || tape.lines.contains(where: { $0.source != nil }))
             let position = Text("Page \(currentPageIndex + 1) of \(pdf.pageCount)")
                     .font(.subheadline.monospacedDigit())
                     .accessibilityFocused($positionAccessibilityFocused)
@@ -923,11 +1007,10 @@ struct ReaderView: View {
                         .truncationMode(.middle)
                         .font(narrow ? .subheadline.bold() : .headline)
                         .accessibilityIdentifier("reader.filename")
-                    if narrow { position }
+                    if narrow { position.lineLimit(1).minimumScaleFactor(0.8) }
                 }
                 Spacer(minLength: 2)
-                if showingTape && !showReaderTools && pdf.canGoBack &&
-                    (tape.statedSource != nil || tape.lines.contains(where: { $0.source != nil })) {
+                if showBack {
                     Button {
                         goBack(in: pdf)
                     } label: {
@@ -951,7 +1034,13 @@ struct ReaderView: View {
                     if showingTape { leaveTapeSource(in: pdf) }
                     showingTape.toggle()
                 } label: {
-                    Label(narrow ? "Tape" : "Calculator Tape", systemImage: "plus.forwardslash.minus")
+                    Group {
+                        if compact {
+                            Text("Tape").font(.subheadline.bold())
+                        } else {
+                            Label(narrow ? "Tape" : "Calculator Tape", systemImage: "plus.forwardslash.minus")
+                        }
+                    }
                         .lineLimit(1).frame(minWidth: 44, minHeight: 34)
                         .accessibilityLabel("Calculator Tape")
                 }
@@ -959,6 +1048,45 @@ struct ReaderView: View {
                 .tint(showingTape ? .teal : .indigo)
                 .keyboardShortcut("t", modifiers: [.command, .shift])
                 .accessibilityIdentifier("reader.tape")
+                if showingTape || hasDrafts {
+                    Button {
+                        guard !presentationBusy, self.pdf === pdf else { return }
+                        pageEntryFocused = false
+                        drafts.open()
+                    } label: {
+                        Group {
+                            if compact && (showBack || textSize.isAccessibilitySize) {
+                                Image(systemName: hasDrafts ? "tray.full.fill" : "tray")
+                            } else if compact {
+                                Text("Drafts").font(.subheadline.bold())
+                                    .overlay(alignment: .topTrailing) {
+                                        if hasDrafts {
+                                            Circle().frame(width: 7, height: 7).offset(x: 5, y: -3)
+                                                .accessibilityHidden(true)
+                                        }
+                                    }
+                            } else if narrow {
+                                Text(hasDrafts ? "Saved Drafts" : "Drafts")
+                            } else {
+                                Label(drafts.visibleTickets.isEmpty ? "Drafts" : "Drafts available",
+                                      systemImage: drafts.visibleTickets.isEmpty ? "tray" : "tray.full.fill")
+                            }
+                        }
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .padding(.horizontal, compact ? 0 : 6)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Color.accentColor)
+                    .keyboardShortcut("d", modifiers: [.command, .shift])
+                    .accessibilityLabel("Drafts")
+                    .accessibilityValue(drafts.visibleTickets.isEmpty ? "" : "Saved drafts available")
+                    .accessibilityIdentifier("tape.drafts")
+                    .accessibilityFocused($draftsButtonFocused)
+                }
                 if showingTape {
                     Button {
                         showReaderTools.toggle()
@@ -1116,6 +1244,8 @@ struct ReaderView: View {
     }
 
     private func install(_ opened: LocalPDF, name: String) {
+        binder = nil
+        showingBinder = false
         showingFooting = false
         footingFocusDocument = nil
         footingFocusTarget = nil
@@ -1137,6 +1267,7 @@ struct ReaderView: View {
         tapeJumpProblem = nil
         tape = CalculatorTape()
         pdf = opened
+        drafts.track(session: opened.tapeSessionID, digest: opened.sourceSHA256)
         rulerEnabled = false
         rulerFraction = 0.5
         invalidateFind(clearWorker: true)
@@ -1162,7 +1293,28 @@ struct ReaderView: View {
         opening || showingImporter || confirmReplacement || pendingReplacement != nil ||
             showingLabels || showingFooting || showingInk || showingComments ||
             pageLinksRequest != nil || outlineSheet || showingNoteDraft ||
-            highlightRequest != nil || noteBusy || noteChecking
+            highlightRequest != nil || noteBusy || noteChecking || drafts.presented || drafts.busy || showingBinder
+    }
+
+    private var tapeCanBeSaved: Bool { tape.hasWork || tape.editing || tape.problem != nil }
+
+    private func resumeDraft(_ ticket: DraftTicket, in pdf: LocalPDF) {
+        guard self.pdf === pdf, drafts.presented else { return }
+        if tapeCanBeSaved, drafts.decision != .resume(ticket) {
+            drafts.ask(.resume(ticket))
+            return
+        }
+        drafts.resume(ticket, for: pdf) { candidate in
+            guard self.pdf === pdf else { return }
+            closeOutline(restoreFocus: false)
+            if findSearching { cancelFind() }
+            showingFind = false
+            cancelNote()
+            leaveTapeSource(in: pdf)
+            tape = candidate
+            showingTape = true
+            showReaderTools = false
+        }
     }
 
     private func choosePDF() {
@@ -1206,7 +1358,7 @@ struct ReaderView: View {
                         message = "This PDF has no pages to read."
                         return
                     }
-                    if tape.hasWork {
+                    if tapeCanBeSaved || binder != nil {
                         pendingReplacement = Replacement(document: opened, name: url.lastPathComponent, request: request)
                         confirmReplacement = true
                     } else {

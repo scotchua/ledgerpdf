@@ -31,7 +31,7 @@ commands the desktop app sends to its engine.
 | Platform | OCR engine | Runs |
 | --- | --- | --- |
 | macOS | Apple Vision, plus Tesseract when the user has installed it | Page reading with Vision. Scan review with Vision and Tesseract. Scan review with Vision alone, which is what a Mac without Tesseract gets. |
-| Windows | Tesseract, installed by the user | Page reading, scan review |
+| Windows | Tesseract, included in the app. A source checkout uses an installed copy. | Page reading, scan review |
 | Linux | Tesseract, installed by the user | Page reading, scan review |
 
 If the expected engine is missing, fails, or a different one answers, the gate
@@ -170,8 +170,9 @@ engine, on an Apple M4 Max with macOS 27.3 and Tesseract 5.5.3:
 | Page reading, Tesseract alone | 99.40% | **7** | **2** | 99.68% | 97.70% | 15 | Fails |
 | Scan review, Tesseract alone | 99.15% | **10** | 0 | 99.68% | 98.02% | 796 | Fails |
 
-The Tesseract runs were forced on a Mac to stand in for Windows and Linux. Those
-platforms have not been measured. Their Tesseract version may differ.
+The Tesseract runs were forced on a Mac to stand in for Windows and Linux. The
+Windows workflow measures the Tesseract that ships in the Windows app on every
+packaged build.
 
 What is left: on the faxed, speckled trial balance Tesseract reads a 1 that lost
 part of its stem as a 2, and every pass agrees (`193.79` as `293.79`). Printed

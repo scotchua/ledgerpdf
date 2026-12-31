@@ -7,7 +7,7 @@ import { OCR_PROGRAM_MISSING } from '../document-edit'
 import { plainError } from '../plain-errors'
 
 const OCR_CHOICE_MISSING =
-  'The program chosen for reading scanned pages is not available on this computer. If it is Tesseract, install it, or choose Auto in Preferences.'
+  'The program chosen for reading scanned pages is not available on this computer. Choose Auto in Preferences. If it is Tesseract, reinstall LedgerPDF on Windows, or install Tesseract on other computers.'
 
 const DOC_INTEL_ERROR_MESSAGES: Readonly<Record<string, string>> = {
   NO_APPROVED_ROOTS:
