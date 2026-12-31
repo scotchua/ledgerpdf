@@ -1,9 +1,9 @@
 """Black out words that a person sees in a picture, such as a scanned page.
 
 Taking a word out of the text layer of a scan hides nothing: the picture still
-shows it, even under a black rectangle. A page with such a match is therefore
-drawn again as one new picture with the words painted out of its pixels, and the
-old picture is removed from the file.
+shows it, even under a black rectangle. When a match is part of a picture, the
+whole copy is therefore built as a new file of page pictures with the words
+painted out of their pixels. Nothing from the old file is carried over.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ from hashlib import sha256
 from io import BytesIO
 import math
 import re
+import time
 from typing import Any
 
 import numpy as np
@@ -22,19 +23,22 @@ import pypdfium2 as pdfium
 
 from . import ocr
 
-DPI = 250
-MAX_PIXELS = 40_000_000
+DPI = 200
+MAX_PIXELS = 16_000_000
+MAX_PAGES = 500
+MAX_OUTPUT_BYTES = 256 * 1024 * 1024
 MAX_DEPTH = 8
 #: Pictures covering this much of a page may hold words of their own. A logo is smaller.
 PICTURE_SHARE = 0.03
-#: What a page keeps when its content is replaced.
-PAGE_KEYS = {"/Type", "/Parent", "/MediaBox", "/CropBox", "/TrimBox", "/BleedBox", "/ArtBox", "/Rotate", "/UserUnit", "/Annots"}
-
 Box = list[float]
 
 
 class TooClose(ValueError):
     """A match to black out lies over one that is staying."""
+
+
+class CannotRebuild(ValueError):
+    """The copy is too large or slow to build, or does not check out."""
 
 
 def _multiply(m: tuple[float, ...], n: tuple[float, ...]) -> tuple[float, ...]:
@@ -44,15 +48,12 @@ def _multiply(m: tuple[float, ...], n: tuple[float, ...]) -> tuple[float, ...]:
 
 
 class PageArt:
-    """Where a page draws pictures, whether it holds hidden text, and what it draws them from."""
+    """Where a page draws pictures, and whether it shows or hides text."""
 
     def __init__(self, page: Any):
         self.pictures: list[Box] = []
-        #: Each picture or form with where it is drawn.
-        self.placed: list[tuple[Box, tuple[int, int]]] = []
         self.hidden_text = False
         self.shows_text = False
-        self.objects: dict[tuple[int, int], Any] = {}
         self.unreadable = False
         self.box = [float(v) for v in page.cropbox]
         self.box = [min(self.box[0], self.box[2]), min(self.box[1], self.box[3]),
@@ -60,10 +61,9 @@ class PageArt:
         self._walk(page, page.obj.get("/Resources") or _inherited(page.obj, "/Resources"), (1.0, 0.0, 0.0, 1.0, 0.0, 0.0), 0)
 
     @staticmethod
-    def _bounds(ctm: tuple[float, ...], area: tuple[float, ...] = (0.0, 0.0, 1.0, 1.0)) -> Box:
+    def _bounds(ctm: tuple[float, ...]) -> Box:
         a, b, c, d, e, f = ctm
-        corners = [(x, y) for x in (area[0], area[2]) for y in (area[1], area[3])]
-        xs, ys = [a * x + c * y + e for x, y in corners], [b * x + d * y + f for x, y in corners]
+        xs, ys = [e, e + a, e + c, e + a + c], [f, f + b, f + d, f + b + d]
         return [min(xs), min(ys), max(xs), max(ys)]
 
     def _walk(self, content: Any, resources: Any, ctm: tuple[float, ...], depth: int) -> None:
@@ -88,10 +88,10 @@ class PageArt:
                 ctm = _multiply(tuple(float(v) for v in operands[:6]), ctm)
             elif op == "Tr" and operands:
                 mode = int(operands[0])
-            elif op in ("Tj", "TJ", "'", '"'):
+            elif op in ("Tj", "TJ", "'", '"') and _has_letters(operands):
                 if mode in (3, 7):
                     self.hidden_text = True
-                elif _has_letters(operands):
+                else:
                     self.shows_text = True
             elif op in ("scn", "SCN") and operands and isinstance(operands[-1], Name):
                 paint = (resources.get("/Pattern") or {}).get(str(operands[-1])) if isinstance(resources, Dictionary) else None
@@ -104,15 +104,11 @@ class PageArt:
                 target = xobjects.get(str(operands[0]))
                 if not isinstance(target, Stream):
                     continue
-                self.objects[target.objgen] = target
                 if target.get("/Subtype") == Name.Image:
                     self.pictures.append(self._bounds(ctm))
-                    self.placed.append((self.pictures[-1], target.objgen))
                 elif target.get("/Subtype") == Name.Form:
                     matrix = target.get("/Matrix")
                     inner = _multiply(tuple(float(v) for v in matrix), ctm) if matrix is not None else ctm
-                    area = target.get("/BBox")
-                    self.placed.append((self._bounds(inner, tuple(float(v) for v in area)) if area is not None else list(self.box), target.objgen))
                     self._walk(target, target.get("/Resources") or resources, inner, depth + 1)
 
     def under(self, boxes: list[Box]) -> bool:
@@ -146,14 +142,17 @@ def _inherited(node: Any, key: str) -> Any:
     return None
 
 
-def picture_pages(pdf: pikepdf.Pdf) -> tuple[list[int], list[int]]:
-    """Pages whose words were read from a picture, and pages with a picture whose words were not."""
-    read, unread = [], []
+def picture_pages(pdf: pikepdf.Pdf) -> tuple[list[int], list[int], list[int]]:
+    """Pages whose words were read from a picture, pages with a picture whose words were not, and pages
+    with only small unread pictures beside their text, such as a logo or a pasted receipt."""
+    read, unread, small = [], [], []
     for index, page in enumerate(pdf.pages):
         art = PageArt(page)
         if art.large_picture() or art.unreadable or (art.pictures and not art.shows_text):
             (read if art.hidden_text else unread).append(index)
-    return read, unread
+        elif art.pictures:
+            small.append(index)
+    return read, unread, small
 
 
 def looks(note: Any) -> list[Any]:
@@ -166,16 +165,6 @@ def looks(note: Any) -> list[Any]:
         elif isinstance(look, Dictionary):
             found.extend(look.values())
     return streams
-
-
-def stamp_pictures(page: Any) -> list[Box]:
-    """Where a page has marks or stamps that hold a picture, shown or hidden, in any of their looks."""
-    out = []
-    for note in page.obj.get("/Annots") or []:
-        if isinstance(note, Dictionary) and any(_holds_picture(look, 0) for look in looks(note)):
-            box = [float(v) for v in note.get("/Rect") or [0, 0, 0, 0]]
-            out.append([min(box[0], box[2]), min(box[1], box[3]), max(box[0], box[2]), max(box[1], box[3])])
-    return out
 
 
 def _holds_picture(content: Any, depth: int) -> bool:
@@ -207,24 +196,8 @@ def _listed(resources: Any) -> list[Any]:
     return [item for item in out if isinstance(item, Stream)]
 
 
-def _with_inner(streams: list[Any]) -> dict[tuple[int, int], Any]:
-    """These streams with everything they draw from: masks, inner forms, patterns and pictures."""
-    out: dict[tuple[int, int], Any] = {}
-    todo = list(streams)
-    while todo:
-        item = todo.pop()
-        if not isinstance(item, Stream) or item.objgen in out:
-            continue
-        out[item.objgen] = item
-        todo.extend(_listed(item.get("/Resources")))
-        todo.extend(item.get(key) for key in ("/SMask", "/Mask"))
-        for other in item.get("/Alternates") or []:
-            todo.append(other.get("/Image"))
-    return out
-
-
-def _draw(page: Any, scale: float) -> Any:
-    bitmap = page.render(scale=scale, draw_annots=False)
+def _draw(page: Any, scale: float, marks: bool = False) -> Any:
+    bitmap = page.render(scale=scale, draw_annots=marks, may_draw_forms=marks)
     try:
         return bitmap.to_pil().convert("RGB")
     finally:
@@ -263,19 +236,21 @@ def _frame(page: Any) -> Box:
     return [max(left, media[0]), max(bottom, media[1]), min(right, media[2]), min(top, media[3])]
 
 
-def _grown(gray: Any, area: tuple[int, int, int, int], keep: list[tuple[int, int, int, int]]) -> tuple[int, int, int, int]:
+def _grown(gray: Any, area: tuple[int, int, int, int], keep: list[tuple[int, int, int, int]]) -> tuple[tuple[int, int, int, int], bool]:
     """Text read from a picture sits near the words, not exactly on them. Widen the area until its edges are clear.
 
-    Ruled lines of a form run on past the words, so they do not count, and the
-    area never spreads into a match that is staying.
+    Going sideways it steps over the gaps between letters, but not between
+    words. Ruled lines of a form run on past the words, so they do not count,
+    and the area never spreads into a match that is staying. Also says whether
+    the edges came out clear.
     """
     left, top, right, bottom = area
     height = max(4, bottom - top)
-    limit = max(3, round(height * 0.6))
-    x0, y0 = max(0, left - limit), max(0, top - limit)
-    zone = np.asarray(gray.crop((x0, y0, min(gray.width, right + limit), min(gray.height, bottom + limit))), dtype=np.int16)
+    up, side = max(3, round(height * 0.6)), max(6, round(height * 1.2))
+    x0, y0 = max(0, left - side), max(0, top - up)
+    zone = np.asarray(gray.crop((x0, y0, min(gray.width, right + side), min(gray.height, bottom + up))), dtype=np.int16)
     if not zone.size:
-        return area
+        return area, False
     paper = int(np.bincount(zone.ravel().astype(np.int64), minlength=256).argmax())
     ink = np.abs(zone - paper) > 48
     ink[:, ink.mean(axis=0) > 0.9] = False
@@ -285,10 +260,16 @@ def _grown(gray: Any, area: tuple[int, int, int, int], keep: list[tuple[int, int
         t -= 1
     while b < zone.shape[0] and ink[b, l:r].any():
         b += 1
-    while l > 0 and ink[t:b, l - 1].any():
-        l -= 1
-    while r < zone.shape[1] and ink[t:b, r].any():
-        r += 1
+    gap = max(3, math.ceil(height * 0.3))
+    wide = zone.shape[1]
+    # The core rows only: a line above or below must not pull the area sideways.
+    rows = slice(max(t, top - y0), min(b, bottom - y0))
+    while l > 0 and (near := np.flatnonzero(ink[rows, max(0, l - gap):l].any(axis=0))).size:
+        l = max(0, l - gap) + int(near[0])
+    while r < wide and (near := np.flatnonzero(ink[rows, r:r + gap].any(axis=0))).size:
+        r += int(near[-1]) + 1
+    clear = (t > 0 or y0 == 0) and (b < zone.shape[0] or y0 + b >= gray.height) and \
+        (l > 0 or x0 == 0) and (r < wide or x0 + r >= gray.width)
     margin = max(2, round(height * 0.12))
     grown = [x0 + l - margin, y0 + t - margin, x0 + r + margin, y0 + b + margin]
     for k in keep:
@@ -308,105 +289,115 @@ def _grown(gray: Any, area: tuple[int, int, int, int], keep: list[tuple[int, int
             grown[2] = min(grown[2], k[0])
         else:
             grown[0] = max(grown[0], k[2])
-    return max(0, grown[0]), max(0, grown[1]), min(gray.width, grown[2]), min(gray.height, grown[3])
+    return (max(0, grown[0]), max(0, grown[1]), min(gray.width, grown[2]), min(gray.height, grown[3])), clear
 
 
 def _overlap(box: Box, boxes: list[Box]) -> bool:
     return any(box[0] < b[2] and b[0] < box[2] and box[1] < b[3] and b[1] < box[3] for b in boxes)
 
 
-def replace_pages(
-    pdf: pikepdf.Pdf, data: bytes, boxes_by_page: dict[int, list[Box]], keep_by_page: dict[int, list[Box]],
-) -> tuple[list[str], set[int], set[int]]:
-    """Replace each page with one new picture, black where the boxes are.
+def rebuild(
+    data: bytes, boxes_by_page: dict[int, list[Box]], keep_by_page: dict[int, list[Box]], exact: set[int], deadline: float,
+) -> tuple[bytes, dict[int, list[Box]], list[int]]:
+    """A new file with one picture for each page, black where the boxes are.
 
-    Returns digests that must be gone from the file, and other pages that also
-    draw a picture from under a match: from a scan, and from an ordinary page.
+    On the exact pages the words were already taken out as text, so the boxes
+    are right and are not widened.
+
+    Returns the file, what was blacked out on each page in PDF points, and the
+    pages where ink ran on past the edge of a black area.
     """
-    old: dict[tuple[int, int], Any] = {}
-    kept: dict[tuple[int, int], set[int]] = {}
-    from_scan, from_text = set(), set()
-    gone = []
-    for index, page in enumerate(pdf.pages):
-        art = PageArt(page)
-        listed = _listed(page.obj.get("/Resources") or _inherited(page.obj, "/Resources"))
-        # What a page only names, without drawing it, does not count as in use.
-        unplaced = [s for s in listed if s.get("/Subtype") not in (Name.Image, Name.Form)]
-        thumb = page.obj.get("/Thumb")
-        in_use = _with_inner([*art.objects.values(), *unplaced, thumb])
-        if index not in boxes_by_page:
-            for key in in_use:
-                kept.setdefault(key, set()).add(index)
-            continue
-        old.update(in_use)
-        touching = {key for box, key in art.placed if _overlap(box, boxes_by_page[index])}
-        # Only a picture whose every place is known, and clear of the matches, is harmless elsewhere.
-        clear = _with_inner([art.objects[key] for _, key in art.placed if key not in touching])
-        risky = {key for key in in_use if key not in clear}
-        risky |= set(_with_inner([s for key, s in art.objects.items() if key in touching and s.get("/Subtype") == Name.Image]))
-        risky |= set(_with_inner([*unplaced, thumb]))
-        (from_scan if art.hidden_text else from_text).update(risky)
-    also_scan = {i for key in from_scan for i in kept.get(key, ())}
-    also_text = {i for key in from_text for i in kept.get(key, ())}
-    with pdfium.PdfDocument(data) as doc:
-        for index, boxes in boxes_by_page.items():
-            source = doc[index]
-            source.set_rotation(0)
-            frame = _frame(source)
+    digests, black, points, unclear = [], {}, {}, []
+    with pdfium.PdfDocument(data) as doc, pikepdf.Pdf.new() as out, pikepdf.open(BytesIO(data)) as source:
+        if len(doc) != len(source.pages) or len(doc) > MAX_PAGES:
+            raise CannotRebuild
+        doc.init_forms()
+        total = 0
+        for index in range(len(doc)):
+            if time.monotonic() > deadline:
+                raise CannotRebuild
+            page = doc[index]
+            turn = page.get_rotation() % 360
+            page.set_rotation(0)
+            frame = _frame(page)
             wide, high = frame[2] - frame[0], frame[3] - frame[1]
-            scale = min(DPI / 72, math.sqrt(MAX_PIXELS / max(1.0, wide * high)))
-            image = _draw(source, scale)
-            gray = image.convert("L")
-            pen = ImageDraw.Draw(image)
-            staying = [_region(box, frame, scale, image.size) for box in keep_by_page.get(index, [])]
-            for box in boxes:
-                left, top, right, bottom = _grown(gray, _region(box, frame, scale, image.size), staying)
-                pen.rectangle((left, top, right - 1, bottom - 1), fill=(0, 0, 0))
+            if not (wide > 0 and high > 0):
+                raise CannotRebuild
+            scale = min(DPI / 72, math.sqrt(MAX_PIXELS / (wide * high)))
+            image = _draw(page, scale, marks=True)
+            page.close()
+            boxes = boxes_by_page.get(index, [])
+            if boxes:
+                gray = image.convert("L")
+                staying = [_region(box, frame, scale, image.size) for box in keep_by_page.get(index, [])]
+                pen = ImageDraw.Draw(image)
+                for box in boxes:
+                    area, clear = _region(box, frame, scale, image.size), True
+                    if index not in exact:
+                        area, clear = _grown(gray, area, staying)
+                    if area[0] >= area[2] or area[1] >= area[3]:
+                        raise CannotRebuild
+                    pen.rectangle((area[0], area[1], area[2] - 1, area[3] - 1), fill=(0, 0, 0))
+                    black.setdefault(index, []).append(area)
+                    points.setdefault(index, []).append([
+                        frame[0] + area[0] / scale, frame[3] - area[3] / scale, frame[0] + area[2] / scale, frame[3] - area[1] / scale])
+                    if not clear and index not in unclear:
+                        unclear.append(index)
             channels = image.split()
             if all(ImageChops.difference(channels[0], other).getextrema()[1] <= 8 for other in channels[1:]):
                 image = image.convert("L")
             coded = BytesIO()
-            image.save(coded, "JPEG", quality=88)
-            picture = Stream(pdf, coded.getvalue())
-            for key, value in {"/Type": Name.XObject, "/Subtype": Name.Image, "/Width": image.width, "/Height": image.height,
-                               "/ColorSpace": Name.DeviceGray if image.mode == "L" else Name.DeviceRGB,
-                               "/BitsPerComponent": 8, "/Filter": Name.DCTDecode}.items():
-                picture[key] = value
-            page = pdf.pages[index].obj
-            rotate = _inherited(page, "/Rotate")
-            for key in list(page.keys()):
-                if key not in PAGE_KEYS:
-                    del page[key]
-            page.MediaBox = Array([round(v, 4) for v in frame])
-            page.CropBox = Array([round(v, 4) for v in frame])
-            page.Rotate = int(rotate or 0)
-            page.Resources = Dictionary(XObject=Dictionary(Page=pdf.make_indirect(picture)))
-            page.Contents = pdf.make_indirect(Stream(
-                pdf, f"q {wide:.4f} 0 0 {high:.4f} {frame[0]:.4f} {frame[1]:.4f} cm /Page Do Q".encode()))
-    # Another page's list of resources may still name an old picture that only these pages showed.
-    for key, item in old.items():
-        if key in kept:
-            continue
-        raw = item.read_raw_bytes()
-        if len(raw) > 64:
-            gone.append(sha256(raw).hexdigest())
-        for name in list(item.keys()):
-            if name != "/Length":
-                del item[name]
-        item.write(b"\xff")
-        for name, value in {"/Type": Name.XObject, "/Subtype": Name.Image, "/Width": 1, "/Height": 1,
-                            "/ColorSpace": Name.DeviceGray, "/BitsPerComponent": 8}.items():
-            item[name] = value
-    return gone, also_scan, also_text - also_scan
+            image.save(coded, "JPEG", quality=85)
+            total += coded.tell()
+            if total > MAX_OUTPUT_BYTES:
+                raise CannotRebuild
+            digests.append(sha256(coded.getvalue()).hexdigest())
+            fresh = out.add_blank_page(page_size=(wide, high))
+            fresh.obj.MediaBox = Array([round(v, 4) for v in frame])
+            if turn:
+                fresh.obj.Rotate = turn
+            unit = source.pages[index].obj.get("/UserUnit")
+            if unit is not None:
+                fresh.obj.UserUnit = float(unit)
+            fresh.obj.Resources = Dictionary(XObject=Dictionary(Page=out.make_indirect(Stream(
+                out, coded.getvalue(), Type=Name.XObject, Subtype=Name.Image, Width=image.width, Height=image.height,
+                ColorSpace=Name.DeviceGray if image.mode == "L" else Name.DeviceRGB, BitsPerComponent=8, Filter=Name.DCTDecode))))
+            fresh.obj.Contents = out.make_stream(
+                f"q {wide:.4f} 0 0 {high:.4f} {frame[0]:.4f} {frame[1]:.4f} cm /Page Do Q".encode())
+        coded = BytesIO()
+        out.save(coded, object_stream_mode=pikepdf.ObjectStreamMode.disable, deterministic_id=True)
+    candidate = coded.getvalue()
+    _confirm(candidate, digests, black)
+    return candidate, points, unclear
 
 
-def holds_any(candidate: bytes, digests: list[str]) -> bool:
-    """Whether the file still holds one of the replaced pictures."""
-    wanted = set(digests)
-    if not wanted:
-        return False
+def _confirm(candidate: bytes, digests: list[str], black: dict[int, list[tuple[int, int, int, int]]]) -> None:
+    """The new file holds the new pictures and nothing else, and the areas are black in them."""
+    with pikepdf.open(BytesIO(candidate), attempt_recovery=False) as pdf:
+        allowed = {pdf.Root.objgen, pdf.Root.Pages.objgen}
+        fine = len(pdf.pages) == len(digests) and set(pdf.Root.keys()) == {"/Type", "/Pages"} and "/Info" not in pdf.trailer
+        for index, page in enumerate(pdf.pages):
+            image = page.obj.Resources.XObject.Page
+            allowed |= {page.obj.objgen, page.obj.Contents.objgen, image.objgen}
+            fine = (fine and set(page.obj.keys()) <= {"/Type", "/Parent", "/MediaBox", "/Rotate", "/UserUnit", "/Resources", "/Contents"}
+                    and set(page.obj.Resources.keys()) == {"/XObject"} and set(page.obj.Resources.XObject.keys()) == {"/Page"}
+                    and sha256(image.read_raw_bytes()).hexdigest() == digests[index])
+            if fine and black.get(index):
+                pixels = pikepdf.PdfImage(image).as_pil_image().convert("L")
+                fine = all(pixels.crop(area).getextrema()[1] <= 40 for area in black[index])
+        if not fine or {item.objgen for item in pdf.objects} != allowed:
+            raise CannotRebuild
+    with pdfium.PdfDocument(candidate) as doc:
+        for page in doc:
+            if page.get_textpage().count_chars():
+                raise CannotRebuild
+
+
+def holds(candidate: bytes, digests: set[str]) -> bool:
+    """Whether the file still holds one of these streams."""
     with pikepdf.open(BytesIO(candidate)) as pdf:
-        return any(isinstance(item, Stream) and sha256(item.read_raw_bytes()).hexdigest() in wanted for item in pdf.objects)
+        return bool(digests) and any(
+            isinstance(item, Stream) and sha256(item.read_raw_bytes()).hexdigest() in digests for item in pdf.objects)
 
 
 def read_page(candidate: bytes, index: int) -> list[list[tuple[str, Box]]] | None:
@@ -439,21 +430,35 @@ def _unturned(box: list[float], turn: int, frame: Box) -> Box:
 
 
 def find_in_lines(lines: list[list[tuple[str, Box]]], patterns: list[re.Pattern[str]]) -> list[tuple[str, list[Box]]]:
-    """Each match in the words that were read, once, with the boxes of its words. A match may run on to the next line."""
+    """Each match in the words that were read, once, with the boxes of its words. A match may run on to the
+    next line. Where two overlap, the longer one is what the page says."""
     text, spans = "", []
     for word, box in (item for line in lines for item in line):
-        text += " " if text else ""
+        text += " " if text and not text.endswith("-") else ""
         spans.append((len(text), len(text) + len(word), box))
         text += word
     out: list[tuple[str, list[Box]]] = []
     seen: list[tuple[int, int]] = []
-    for rx in patterns:
-        for m in rx.finditer(text):
-            if m.start() == m.end() or any(m.start() < b and a < m.end() for a, b in seen):
-                continue
-            seen.append(m.span())
-            out.append((m.group(0), [box for a, b, box in spans if a < m.end() and m.start() < b]))
+    every = sorted({m.span() for rx in patterns for m in rx.finditer(text) if m.end() > m.start()}, key=lambda s: (s[0] - s[1], s[0]))
+    for start, end in every:
+        if any(start < b and a < end for a, b in seen):
+            continue
+        seen.append((start, end))
+        out.append((text[start:end], [box for a, b, box in spans if a < end and start < b]))
     return out
+
+
+def scraps(lines: list[list[tuple[str, Box]]], black: list[Box], removed: list[str]) -> bool:
+    """Whether a word beside a black area could be a piece of what was removed, such as a last digit."""
+    for word, box in (item for line in lines for item in line):
+        part = squeezed(word)
+        if not part or not any(part in whole for whole in removed):
+            continue
+        for b in black:
+            high = b[3] - b[1]
+            if box[1] < b[3] and b[1] < box[3] and box[0] < b[2] + high and b[0] - high < box[2]:
+                return True
+    return False
 
 
 def loose(text: str) -> re.Pattern[str]:

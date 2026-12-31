@@ -15,7 +15,9 @@ export interface TextRedactionSearchResult {
   nonStreamHits: Record<string, string[]>
   /** Pages whose words were read from a scan, so some may have been missed. */
   scannedPages?: number[]
-  /** Scanned pages with no text. Nothing on them was searched. */
+  /** Pages with only small pictures beside their text. The pictures were not searched. */
+  smallPicturesNotSearched?: number[]
+  /** Pages with a picture whose words were not read, so it was not searched. */
   pagesNotSearched?: number[]
 }
 
@@ -28,8 +30,9 @@ export interface TextRedactionApplyResult {
   excisedCharCount: number
   scrubbedMetadataCount: number
   rasterizedPages: number
-  /** Pages replaced with one new picture because the match was part of a picture. */
-  redrawnPages?: number[]
+  /** The whole copy was built as new page pictures, because a match was part of a picture. */
+  rebuilt?: boolean
+  smallPicturesNotSearched?: number[]
   scannedPages?: number[]
   verification: {
     verified: boolean
@@ -37,14 +40,12 @@ export interface TextRedactionApplyResult {
     extractors: Record<string, { leaks: string[]; clean: boolean }>
     /** Attached files that could not be searched, such as zip, Office or locked files. */
     attachmentsNotChecked?: string[]
-    /** Redrawn pages that could not be read again to check them. */
+    /** Pages of a rebuilt copy that could not be fully checked. */
     pictureNotRead?: number[]
-    /** Redrawn pages where reading them again found another match. */
+    /** Pages of a rebuilt copy where reading them again found another match. */
     pictureMoreFound?: number[]
     /** Pages with a stamp or mark that holds a picture, which is not searched, or another match. */
     stampsNotChecked?: number[]
-    /** Other pages that also use a picture from under a removed match. */
-    pictureReused?: number[]
     pagesNotSearched?: number[]
   }
 }

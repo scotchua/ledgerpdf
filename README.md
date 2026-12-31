@@ -82,11 +82,12 @@ tapes that show their addends, and link a figure to the page that supports it.
   with the selected areas permanently blacked out. Every page becomes a
   144 dpi image. Other occurrences of the same information stay visible.
 - **Find and redact text.** Search a saved PDF for words, SSNs, EINs or account
-  numbers and remove them from a separate copy. Pages of real text stay
-  searchable. A page where the words are part of a picture, such as a scan, or
-  cannot be taken out as text becomes a new picture with the words blacked out.
-  Run OCR on scans first or their words are not searched, and look at each
-  scanned page yourself, since OCR can miss a number.
+  numbers and remove them from a separate copy. Text stays searchable
+  unless a match is part of a picture, such as a scan. Then the whole copy is
+  rebuilt as page pictures with the words blacked out, without searchable text,
+  links, bookmarks or attached files. Run OCR on scans first or their words are
+  not searched, and look at each scanned page yourself, since OCR can miss a
+  number.
 - **Fill a PDF form.** Enter text or check boxes across several pages of a
   saved form. Review the changes together and save one new interactive PDF.
 - **Agents work in the same binder.** Not a chat box bolted onto a GUI — an MCP

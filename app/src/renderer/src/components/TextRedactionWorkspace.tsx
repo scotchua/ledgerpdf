@@ -25,14 +25,18 @@ function Warning({ children }: { children: ReactNode }): React.JSX.Element {
   )
 }
 
-function ScanWarnings({ scanned, notSearched }: { scanned: number[]; notSearched: number[] }): React.JSX.Element {
+function ScanWarnings({ scanned, notSearched, small }: Record<'scanned' | 'notSearched' | 'small', number[]>): React.JSX.Element {
   return (
     <>
       {notSearched.length > 0 && (
         <Warning>
-          Pictures here were not searched: <strong>{pageList(notSearched)}</strong>. If they show words, run OCR
-          first, then search again.
+          Pictures here were not searched: <strong>{pageList(notSearched)}</strong>. If a page is only a
+          picture, run OCR first and search again. If a picture sits beside typed text, look at it, and use Redact a copy
+          to black out anything in it.
         </Warning>
+      )}
+      {small.length > 0 && (
+        <p>Small pictures, such as logos, were not searched: {pageList(small)}. Look at them if they could show words.</p>
       )}
       {scanned.length > 0 && (
         <Warning>
@@ -69,7 +73,7 @@ export function TextRedactionWorkspace({
   const [matches, setMatches] = useState<TextRedactionMatch[]>([])
   const [selectedIds, setSelectedIds] = useState<string[]>([])
   const [result, setResult] = useState<TextRedactionApplyResult | null>(null)
-  const [scans, setScans] = useState<{ scanned: number[]; notSearched: number[] }>({ scanned: [], notSearched: [] })
+  const [scans, setScans] = useState<Record<'scanned' | 'notSearched' | 'small', number[]>>({ scanned: [], notSearched: [], small: [] })
   const [recheckNotSearched, setRecheckNotSearched] = useState<number[]>([])
   const [recheckMatches, setRecheckMatches] = useState<number | null>(null)
 
@@ -117,7 +121,11 @@ export function TextRedactionWorkspace({
       setSourceSha(preview.source_sha256)
       setPreviewId(preview.preview_id)
       setMatches(preview.matches)
-      setScans({ scanned: preview.scannedPages ?? [], notSearched: preview.pagesNotSearched ?? [] })
+      setScans({
+        scanned: preview.scannedPages ?? [],
+        notSearched: preview.pagesNotSearched ?? [],
+        small: preview.smallPicturesNotSearched ?? []
+      })
       setSelectedIds(preview.matches.map((m) => m.matchId))
     } catch (err) {
       setError(plainError(err, 'This PDF could not be searched.'))
@@ -218,8 +226,8 @@ export function TextRedactionWorkspace({
         <div className="preflight-body">
           <div className="preflight-fact">
             Removes the text you find from a separate copy. The original is not changed. The rest of each
-            page stays real, searchable text. If the words are part of a picture, such as a scan, or cannot be
-            taken out as text, the whole page becomes a new picture with the words blacked out.
+            page stays real, searchable text, unless some of the words are part of a picture, such as a scan. Then every
+            page of the copy becomes a new picture with the words blacked out.
           </div>
 
           {!result && (
@@ -267,7 +275,7 @@ export function TextRedactionWorkspace({
           {previewId && !result && (
             <section aria-label="Previewed redaction matches">
               <h3>Matches ({matches.length}) · Preview <code>{previewId.slice(0, 12)}…</code></h3>
-              <ScanWarnings scanned={scans.scanned} notSearched={scans.notSearched} />
+              <ScanWarnings scanned={scans.scanned} notSearched={scans.notSearched} small={scans.small} />
               {matches.length === 0 ? (
                 <p>No matching sensitive text found.</p>
               ) : (
@@ -307,10 +315,10 @@ export function TextRedactionWorkspace({
                   </li>
                 ))}
               </ul>
-              {!!result.redrawnPages?.length && (
+              {result.rebuilt && (
                 <p>
-                  Replaced with a new picture: <strong>{pageList(result.redrawnPages)}</strong>. Run OCR on the copy
-                  to make {result.redrawnPages.length === 1 ? 'it' : 'them'} searchable again.
+                  Some of the text was part of a picture, so every page of this copy is a new picture. Searchable text,
+                  links, bookmarks, form boxes and attached files are not in it. Run OCR on the copy to search it.
                 </p>
               )}
               {!!result.verification.pictureMoreFound?.length && (
@@ -321,15 +329,8 @@ export function TextRedactionWorkspace({
               )}
               {!!result.verification.pictureNotRead?.length && (
                 <Warning>
-                  {pageList(result.verification.pictureNotRead)} could not be read again to check the result. Look at{' '}
-                  {result.verification.pictureNotRead.length === 1 ? 'it' : 'them'} before you share the copy.
-                </Warning>
-              )}
-              {!!result.verification.pictureReused?.length && (
-                <Warning>
-                  A picture from behind the removed text is also used on{' '}
-                  <strong>{pageList(result.verification.pictureReused)}</strong>. If it shows the same words, they are
-                  still there.
+                  {pageList(result.verification.pictureNotRead)} could not be fully checked. Look closely around the black
+                  areas before you share the copy.
                 </Warning>
               )}
               {!!result.verification.stampsNotChecked?.length && (
@@ -339,7 +340,11 @@ export function TextRedactionWorkspace({
                   copy.
                 </Warning>
               )}
-              <ScanWarnings scanned={result.scannedPages ?? []} notSearched={result.verification.pagesNotSearched ?? []} />
+              <ScanWarnings
+                scanned={result.scannedPages ?? []}
+                notSearched={result.verification.pagesNotSearched ?? []}
+                small={result.smallPicturesNotSearched ?? []}
+              />
               {!!result.verification.attachmentsNotChecked?.length && (
                 <div className="preflight-row attention" role="alert">
                   <span>!</span>

@@ -11,11 +11,13 @@ Versioning once a stable compatibility promise is published.
   took a word out of a scan's searchable text and drew a black box over it, but
   the scanned picture underneath still showed it, and the copy was reported as
   clean. **Check any scan you redacted this way in an earlier version, and make
-  the copy again before you share it.** Now a page where the match is part of a
-  picture, or cannot be taken out as text, is replaced with one new picture with the words blacked out, the old
-  picture leaves the file, and the page is read again before the copy is saved.
-  Those pages lose their searchable text until you run OCR again. The report
-  names pages to look at yourself, including scans that were never read.
+  the copy again before you share it.** Now, when a match is part of a
+  picture or cannot be shown to be gone, the whole copy is rebuilt as new page
+  pictures with the words blacked out. Nothing from the old file is carried over,
+  so that copy has no searchable text, links, bookmarks or attached files until
+  you run OCR on it. Pages with a match are read again before the copy is saved,
+  and the report names pages to look at yourself, including pictures that were
+  never searched. Other files keep their real text.
   **Redact a PDF copy**, where you draw the areas, was not affected.
 
 ### Added

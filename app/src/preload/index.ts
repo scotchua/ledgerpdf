@@ -374,6 +374,7 @@ const api = {
     nonStreamHits: Record<string, string[]>
     scannedPages?: number[]
     pagesNotSearched?: number[]
+    smallPicturesNotSearched?: number[]
   }> => ipcRenderer.invoke('redact:preview_text', req),
   textRedactSave: (req: {
     path: string
