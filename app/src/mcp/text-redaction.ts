@@ -67,7 +67,7 @@ export function registerTextRedactionMcpTools(server: McpServer, deps: Deps): vo
   server.registerTool(
     'pdf_redact_sensitive_text_apply',
     {
-      description: 'Apply approved vector text redactions to a separate copy. If a match is part of a picture, such as a scan, or cannot be shown to be gone, the whole copy is rebuilt as page pictures with the matches blacked out and no text layer (rebuilt: true). Check verification.verified: false means some pages or attachments were not proven clean. Requires explicit preview_id bound to exact source SHA and match IDs.',
+      description: 'Apply approved vector text redactions to a separate copy. If a match is part of a picture, such as a scan, or cannot be shown to be gone, the whole copy is rebuilt as page pictures with the matches blacked out and no text layer (rebuilt: true). Check verification.verified: false means some pages were not proven clean. Attached files are never carried into the copy (attachmentsRemoved). Requires explicit preview_id bound to exact source SHA and match IDs.',
       inputSchema: {
         path: z.string().min(1),
         output_path: z.string().min(1),

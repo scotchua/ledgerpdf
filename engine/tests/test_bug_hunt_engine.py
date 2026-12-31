@@ -243,12 +243,12 @@ def test_bht4_redaction_finds_nested_pdf_attachment(tmp_path):
     output = tmp_path / "redacted.pdf"
     cmd = {"path": str(outer), "output_path": str(output), "terms": [secret]}
     assert search_sensitive_text(cmd)["nonStreamHits"]["attachments"] == ["middle.pdf/inner.pdf"]
-    with pytest.raises(TextRedactionRefusal, match="ATTACHMENT_CONTAINS_MATCH.*middle.pdf/inner.pdf"):
-        redact_sensitive_text(cmd)
-    assert not output.exists()
+    assert redact_sensitive_text(cmd)["attachmentsRemoved"] == 1
+    with pikepdf.open(output) as pdf:
+        assert not pdf.attachments
 
 
-def test_unchecked_attachments_are_reported_without_blocking_save(tmp_path):
+def test_attached_files_are_left_out_of_a_redacted_copy(tmp_path):
     src = _pages(tmp_path / "source.pdf", ["SYNTHETIC REDACTION TARGET"])
     with pikepdf.open(src, allow_overwriting_input=True) as pdf:
         archive = BytesIO()
@@ -265,12 +265,11 @@ def test_unchecked_attachments_are_reported_without_blocking_save(tmp_path):
     output = tmp_path / "redacted.pdf"
     cmd = {"path": str(src), "output_path": str(output), "terms": ["SYNTHETIC REDACTION TARGET"]}
     result = redact_sensitive_text(cmd)
-    unchecked = {"archive.zip", "damaged.pdf", "encrypted.pdf"}
-    assert set(result["verification"]["attachmentsNotChecked"]) == unchecked
-    assert not result["verification"]["verified"]
+    assert result["attachmentsRemoved"] == 3
+    assert result["verification"]["verified"]
     assert "SYNTHETIC REDACTION TARGET" not in PdfReader(output).pages[0].extract_text()
     with pikepdf.open(output) as pdf:
-        assert set(pdf.attachments) == unchecked
+        assert not pdf.attachments
 
 
 @pytest.mark.parametrize("location", ["stream", "metadata"])
@@ -291,12 +290,12 @@ def test_redaction_finds_nonpage_content_inside_pdf_attachment(tmp_path, locatio
     output = tmp_path / "redacted.pdf"
     cmd = {"path": str(src), "output_path": str(output), "terms": [secret]}
     assert search_sensitive_text(cmd)["nonStreamHits"]["attachments"] == ["details.pdf"]
-    with pytest.raises(TextRedactionRefusal, match="ATTACHMENT_CONTAINS_MATCH"):
-        redact_sensitive_text(cmd)
-    assert not output.exists()
+    assert redact_sensitive_text(cmd)["attachmentsRemoved"] == 1
+    with pikepdf.open(output) as pdf:
+        assert not pdf.attachments
 
 
-def test_redaction_reports_attachment_limits(tmp_path, monkeypatch):
+def test_search_reports_attachment_limits(tmp_path, monkeypatch):
     from workpaper_engine import text_redaction
 
     inner = BytesIO()
@@ -311,12 +310,8 @@ def test_redaction_reports_attachment_limits(tmp_path, monkeypatch):
         pdf.save(src)
     monkeypatch.setattr(text_redaction, "MAX_ATTACHMENT_BYTES", 4_096, raising=False)
     monkeypatch.setattr(text_redaction, "MAX_ATTACHMENT_DEPTH", 1, raising=False)
-    output = tmp_path / "redacted.pdf"
-    result = redact_sensitive_text({"path": str(src), "output_path": str(output),
-                                    "terms": ["SYNTHETIC REDACTION TARGET"]})
-    assert set(result["verification"]["attachmentsNotChecked"]) == {"inner.pdf/too-deep.txt", "too-large.txt"}
-    with pikepdf.open(output) as pdf:
-        assert set(pdf.attachments) == {"inner.pdf", "too-large.txt"}
+    found = search_sensitive_text({"path": str(src), "terms": ["SYNTHETIC REDACTION TARGET"]})
+    assert set(found["nonStreamHits"]["attachmentsNotChecked"]) == {"inner.pdf/too-deep.txt", "too-large.txt"}
 
 
 def test_bht5_assembly_keeps_basestate_and_overrides_per_source(tmp_path):

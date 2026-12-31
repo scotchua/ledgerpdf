@@ -34,12 +34,12 @@ export interface TextRedactionApplyResult {
   rebuilt?: boolean
   smallPicturesNotSearched?: number[]
   scannedPages?: number[]
+  /** Files attached to the source. None of them go into the copy. */
+  attachmentsRemoved?: number
   verification: {
     verified: boolean
     rawBytesClean: boolean
     extractors: Record<string, { leaks: string[]; clean: boolean }>
-    /** Attached files that could not be searched, such as zip, Office or locked files. */
-    attachmentsNotChecked?: string[]
     /** Pages of a rebuilt copy that could not be fully checked. */
     pictureNotRead?: number[]
     /** Pages of a rebuilt copy where reading them again found another match. */

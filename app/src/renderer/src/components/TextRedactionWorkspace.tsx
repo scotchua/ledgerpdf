@@ -75,6 +75,7 @@ export function TextRedactionWorkspace({
   const [result, setResult] = useState<TextRedactionApplyResult | null>(null)
   const [scans, setScans] = useState<Record<'scanned' | 'notSearched' | 'small', number[]>>({ scanned: [], notSearched: [], small: [] })
   const [recheckNotSearched, setRecheckNotSearched] = useState<number[]>([])
+  const [offPage, setOffPage] = useState(false)
   const [recheckMatches, setRecheckMatches] = useState<number | null>(null)
 
   useEffect(() => {
@@ -126,6 +127,7 @@ export function TextRedactionWorkspace({
         notSearched: preview.pagesNotSearched ?? [],
         small: preview.smallPicturesNotSearched ?? []
       })
+      setOffPage(Object.entries(preview.nonStreamHits).some(([kind, hits]) => kind !== 'attachmentsNotChecked' && hits.length > 0))
       setSelectedIds(preview.matches.map((m) => m.matchId))
     } catch (err) {
       setError(plainError(err, 'This PDF could not be searched.'))
@@ -275,6 +277,12 @@ export function TextRedactionWorkspace({
           {previewId && !result && (
             <section aria-label="Previewed redaction matches">
               <h3>Matches ({matches.length}) · Preview <code>{previewId.slice(0, 12)}…</code></h3>
+              {offPage && matches.length === 0 && (
+                <Warning>
+                  The same text is in this PDF’s title, bookmarks, tags or attached files, not on a page. Use Redact a
+                  copy, which leaves all of those out.
+                </Warning>
+              )}
               <ScanWarnings scanned={scans.scanned} notSearched={scans.notSearched} small={scans.small} />
               {matches.length === 0 ? (
                 <p>No matching sensitive text found.</p>
@@ -346,15 +354,11 @@ export function TextRedactionWorkspace({
                 notSearched={result.verification.pagesNotSearched ?? []}
                 small={result.smallPicturesNotSearched ?? []}
               />
-              {!!result.verification.attachmentsNotChecked?.length && (
-                <div className="preflight-row attention" role="alert">
-                  <span>!</span>
-                  <p>
-                    These attached files could not be searched and are still in the copy:{' '}
-                    <strong>{result.verification.attachmentsNotChecked.join(', ')}</strong>.
-                    Open them and check for the same text before you share it.
-                  </p>
-                </div>
+              {!!result.attachmentsRemoved && (
+                <p>
+                  {result.attachmentsRemoved === 1 ? 'The file' : `The ${result.attachmentsRemoved} files`} attached to
+                  this PDF {result.attachmentsRemoved === 1 ? 'was' : 'were'} left out of the copy.
+                </p>
               )}
               {recheckMatches !== null && (
                 <p>

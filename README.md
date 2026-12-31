@@ -83,10 +83,10 @@ tapes that show their addends, and link a figure to the page that supports it.
   144 dpi image. Other occurrences of the same information stay visible.
 - **Find and redact text.** Search a saved PDF, its form boxes, stamps and notes
   for words, SSNs, EINs, account numbers or email addresses and remove them from
-  a separate copy. Text stays searchable unless a match is part of a picture,
+  a separate copy. Attached files are left out of it. Text stays searchable unless a match is part of a picture,
   such as a scan, is in a form box or stamp, or cannot be shown to be gone. Then
   the whole copy is rebuilt as page pictures with the words blacked out, without
-  searchable text, links, bookmarks or attached files. Run OCR on scans first or
+  searchable text, links or bookmarks. Run OCR on scans first or
   their words are not searched, and look at each scanned page yourself, since OCR
   can miss a number.
 - **Fill a PDF form.** Enter text or check boxes across several pages of a

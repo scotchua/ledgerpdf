@@ -24,10 +24,15 @@ Versioning once a stable compatibility promise is published.
   that was only typed in a form box was not found, stayed in the copy, and the
   copy was reported as clean. **Check any filled form you redacted this way.** A
   form box with a match is blacked out whole, and the copy is rebuilt as pictures.
+- **A redacted copy no longer carries attached files.** They cannot be redacted
+  here, so they are left out, and the report says how many.
 - Searching for text to redact also finds capitals and small letters alike,
   numbers with the special dashes Word uses, numbers printed one digit to a box or
-  split over several form boxes, and numbers a scan was read slightly wrong. It no
-  longer stops after 500 matches.
+  split over several form boxes, numbers partly printed and partly typed in, EINs
+  without a dash, and numbers a scan was read slightly wrong. It no longer stops
+  after 500 matches.
+- Redacting text checks that every other letter stays where it was. In some files
+  the words after a removed name used to shift.
 
 ### Added
 

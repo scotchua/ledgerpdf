@@ -20,6 +20,7 @@ import pikepdf
 from pikepdf import Array, Dictionary, Name, Stream
 from PIL import ImageChops, ImageDraw
 import pypdfium2 as pdfium
+import pypdfium2.raw as pdfium_c
 
 from . import ocr
 
@@ -31,6 +32,10 @@ MAX_DEPTH = 8
 #: Word and other programs print dashes and spaces that look ordinary and are not.
 LOOKALIKES = str.maketrans({**dict.fromkeys("\u2010\u2011\u2012\u2013\u2014\u2015\u2212\xad\ufe58\ufe63\uff0d\x02", "-"),
                             **dict.fromkeys("\xa0\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u202f\u3000\t", " ")})
+#: Words further apart than this, in points, are not read as one number.
+MAX_GAP = 20.0
+#: An amount, a date or a short number.
+PLAIN_NUMBER = re.compile(r"^(?:[($-]*\d{1,3}(?:,\d{3})*(?:\.\d\d)?\)?%?|\d{1,2}/\d{1,2}/\d{2,4}|\d{1,4})$")
 #: A word read with less confidence than this, out of 100, is not relied on.
 SURE = 60.0
 #: Pictures covering this much of a page may hold words of their own. A logo is smaller.
@@ -57,6 +62,10 @@ class PageArt:
 
     def __init__(self, page: Any):
         self.pictures: list[Box] = []
+        #: The picture itself for each place, where there is one.
+        self.images: list[Any] = []
+        #: Letters drawn in a font that does not say which letters they are.
+        self.unsure_letters = False
         self.hidden_text = False
         self.shows_text = False
         #: Where each run of hidden text lies. Its end is a generous guess.
@@ -84,7 +93,7 @@ class PageArt:
             return
         xobjects = resources.get("/XObject") if isinstance(resources, Dictionary) else None
         stack: list[tuple[tuple[float, ...], int]] = []
-        mode, leading, size, gone = 0, 0.0, 12.0, 0.0
+        mode, leading, size, gone, unsure = 0, 0.0, 12.0, 0.0, False
         line = place = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
         for operands, operator in instructions:
             op = str(operator)
@@ -98,6 +107,8 @@ class PageArt:
                 mode = int(operands[0])
             elif op == "Tf" and len(operands) >= 2:
                 size = float(operands[1])
+                font = (resources.get("/Font") or {}).get(str(operands[0])) if isinstance(resources, Dictionary) else None
+                unsure = isinstance(font, Dictionary) and _unsearchable_font(font)
             elif op == "BT":
                 line = place = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
                 gone = 0.0
@@ -119,7 +130,7 @@ class PageArt:
                 mask = state.get("/SMask") if isinstance(state, Dictionary) else None
                 if isinstance(mask, Dictionary) and isinstance(mask.get("/G"), Stream) and _shows_words(mask.get("/G"), resources, depth + 1):
                     # A mask can show words anywhere it is painted through.
-                    self.pictures.append(list(self.box))
+                    self._add(list(self.box))
             elif op in ("Tj", "TJ", "'", '"'):
                 if op in ("'", '"'):
                     gone = 0.0
@@ -135,23 +146,43 @@ class PageArt:
                     self.hidden.append([min(x for x, _ in ends), min(y for _, y in ends), max(x for x, _ in ends), max(y for _, y in ends)])
                 else:
                     self.shows_text = True
+                    self.unsure_letters |= unsure
             elif op in ("scn", "SCN") and operands and isinstance(operands[-1], Name):
                 paint = (resources.get("/Pattern") or {}).get(str(operands[-1])) if isinstance(resources, Dictionary) else None
                 if isinstance(paint, Stream) and _holds_picture(paint, depth + 1):
                     # A picture laid down as tiles can be anywhere on the page.
-                    self.pictures.append(list(self.box))
+                    self._add(list(self.box))
             elif op == "INLINE IMAGE":
-                self.pictures.append(self._bounds(ctm))
+                self._add(self._bounds(ctm))
             elif op == "Do" and operands and isinstance(xobjects, Dictionary):
                 target = xobjects.get(str(operands[0]))
                 if not isinstance(target, Stream):
                     continue
                 if target.get("/Subtype") == Name.Image:
-                    self.pictures.append(self._bounds(ctm))
+                    self._add(self._bounds(ctm), target)
                 elif target.get("/Subtype") == Name.Form:
                     matrix = target.get("/Matrix")
                     inner = _multiply(tuple(float(v) for v in matrix), ctm) if matrix is not None else ctm
                     self._walk(target, target.get("/Resources") or resources, inner, depth + 1)
+
+    def _add(self, box: Box, image: Any = None) -> None:
+        self.pictures.append(box)
+        self.images.append(image)
+
+    def measure_hidden(self, page: Any) -> "PageArt":
+        """Take the places of hidden text from the PDF reader, which knows how wide the letters are."""
+        if self.hidden:
+            found: list[Box] = []
+            text = page.get_textpage()
+            for i in range(text.count_chars()):
+                drawn = pdfium_c.FPDFText_GetTextObject(text, i)
+                if drawn and pdfium_c.FPDFTextObj_GetTextRenderMode(drawn) in (3, 7):
+                    l, b, r, t = text.get_charbox(i, loose=True)
+                    if r > l and t > b:
+                        found.append([l, b, r, t])
+            text.close()
+            self.hidden = found or self.hidden
+        return self
 
     def under(self, boxes: list[Box]) -> bool:
         """Whether a picture lies under any of these boxes, or may."""
@@ -173,7 +204,7 @@ class PageArt:
         scanners cut a page into, are left out."""
         read, bare = [], []
         image = None
-        for pic in self.pictures:
+        for pic, drawn in zip(self.pictures, self.images):
             if _overlap(pic, self.hidden):
                 read.append(pic)
                 continue
@@ -182,10 +213,9 @@ class PageArt:
                 page.set_rotation(0)
                 image = _draw(page, 1.0).convert("L")
             area = _region(pic, frame, 1.0, image.size)
-            if area[0] >= area[2] or area[1] >= area[3]:
-                continue
-            low, high = image.crop(area).getextrema()
-            if high - low > 16:
+            low, high = image.crop(area).getextrema() if area[0] < area[2] and area[1] < area[3] else (0, 0)
+            # A picture that looks blank may be cropped or covered. What it holds is still in the file.
+            if high - low > 16 or (drawn is not None and not _blank(drawn)):
                 bare.append(pic)
         return read, bare
 
@@ -197,6 +227,14 @@ class PageArt:
                 max(0.0, min(pic[3], self.box[3]) - max(pic[1], self.box[1]))
         # Many scanners cut a page into strips, so the pieces count together.
         return shown / area >= PICTURE_SHARE
+
+
+def _blank(image: Any) -> bool:
+    try:
+        low, high = pikepdf.PdfImage(image).as_pil_image().convert("L").getextrema()
+    except Exception:  # the reader raises many kinds of errors; a picture it cannot open is not known to be blank
+        return False
+    return high - low <= 16
 
 
 def _longest(operands: Any) -> float:
@@ -232,11 +270,11 @@ def picture_pages(pdf: pikepdf.Pdf, data: bytes) -> tuple[list[int], list[int], 
     read, unread, small = [], [], []
     with pdfium.PdfDocument(data) as doc:
         for index, page in enumerate(pdf.pages):
-            art = PageArt(page)
+            art = PageArt(page).measure_hidden(doc[index])
             over, bare = art.split(doc[index])
             if over:
                 read.append(index)
-            if art.unreadable or (bare and (art._share(bare) >= PICTURE_SHARE or not (art.shows_text or over))):
+            if art.unreadable or art.unsure_letters or (bare and (art._share(bare) >= PICTURE_SHARE or not (art.shows_text or over))):
                 unread.append(index)
             elif bare:
                 small.append(index)
@@ -282,6 +320,10 @@ def _shows_words(group: Any, outer: Any, depth: int) -> bool:
             op = str(operator)
             if op in ("INLINE IMAGE", "Tj", "TJ", "'", '"'):
                 return True
+            if op == "gs" and operands:
+                state = (resources.get("/ExtGState") or {}).get(str(operands[0])) if isinstance(resources, Dictionary) else None
+                if not isinstance(state, Dictionary) or isinstance(state.get("/SMask"), Dictionary):
+                    return True
             shapes += op in ("c", "v", "y", "l", "re")
             if op == "scn" and operands and isinstance(operands[-1], Name):
                 paint = (resources.get("/Pattern") or {}).get(str(operands[-1])) if isinstance(resources, Dictionary) else None
@@ -289,7 +331,7 @@ def _shows_words(group: Any, outer: Any, depth: int) -> bool:
                     return True
             if op == "Do" and operands:
                 inner = (resources.get("/XObject") or {}).get(str(operands[0])) if isinstance(resources, Dictionary) else None
-                if isinstance(inner, Stream) and (inner.get("/Subtype") == Name.Image or _shows_words(inner, resources, depth + 1)):
+                if not isinstance(inner, Stream) or inner.get("/Subtype") == Name.Image or _shows_words(inner, resources, depth + 1):
                     return True
     except (pikepdf.PdfError, ValueError, RuntimeError, TypeError):
         return True
@@ -315,7 +357,22 @@ def _names_disagree(font: Any) -> bool:
         if shown is not None and code in meant and meant[code] not in (shown, "\xad", "\xa0", "\u2010", "\u2011", "\u2212"):
             return True
         code += 1
+    # With the usual encoding, or none, the codes for digits show digits.
+    base = encoding.get("/BaseEncoding") if isinstance(encoding, Dictionary) else encoding
+    about = font.get("/FontDescriptor")
+    own = isinstance(about, Dictionary) and any(k in about for k in ("/FontFile", "/FontFile2", "/FontFile3"))
+    if font.get("/Subtype") in (Name.Type1, Name.TrueType, Name.MMType1) and (base is not None or not own) and not names:
+        return any(meant.get(code, chr(code)) != chr(code) for code in range(0x30, 0x3A))
     return False
+
+
+def _unsearchable_font(font: Any) -> bool:
+    """Whether a page's words in this font cannot be searched, because the file does not say what its letters are."""
+    if font.get("/ToUnicode") is not None:
+        return _names_disagree(font)
+    if font.get("/Subtype") == Name.Type0:
+        return str(font.get("/Encoding")) in ("/Identity-H", "/Identity-V") or isinstance(font.get("/Encoding"), Stream)
+    return _odd_names(font)
 
 
 def _unsure_font(font: Any) -> bool:
@@ -326,9 +383,138 @@ def _unsure_font(font: Any) -> bool:
         return _names_disagree(font)
     if font.get("/Subtype") == Name.Type0:
         return True
+    return _odd_names(font)
+
+
+def _odd_names(font: Any) -> bool:
     encoding = font.get("/Encoding")
     names = encoding.get("/Differences") or [] if isinstance(encoding, Dictionary) else []
     return any(isinstance(n, Name) and re.fullmatch(r"/(?!uni[0-9A-Fa-f]{4})[A-Za-z_.]*\d+", str(n)) for n in names)
+
+
+def leftovers(candidate: bytes) -> bool:
+    """Whether the file holds a picture no page or mark draws, or a mask that may show words."""
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        drawn: set[tuple[int, int]] = set()
+
+        def note(item: Any, depth: int) -> None:
+            if not isinstance(item, Stream) or item.objgen in drawn or depth > MAX_DEPTH:
+                return
+            drawn.add(item.objgen)
+            for key in ("/SMask", "/Mask"):
+                if isinstance(item.get(key), Stream):
+                    drawn.add(item.get(key).objgen)
+            for inner in _listed(item.get("/Resources")):
+                note(inner, depth + 1)
+
+        for page in pdf.pages:
+            for item in _listed(page.obj.get("/Resources") or _inherited(page.obj, "/Resources")):
+                note(item, 0)
+            for mark in page.obj.get("/Annots") or []:
+                for look in looks(mark) if isinstance(mark, Dictionary) else []:
+                    note(look, 0)
+        for item in pdf.objects:
+            if isinstance(item, Stream) and item.get("/Subtype") == Name.Image and item.objgen not in drawn:
+                return True
+            states = [item] if isinstance(item, Dictionary) else []
+            if isinstance(item, (Dictionary, Stream)) and isinstance(item.get("/Resources"), Dictionary):
+                states += [item.get("/Resources")]
+            for state in states:
+                states += list((state.get("/ExtGState") or {}).values()) if isinstance(state.get("/ExtGState"), Dictionary) else []
+            for state in states:
+                mask = state.get("/SMask") if isinstance(state, Dictionary) else None
+                if isinstance(mask, Dictionary) and isinstance(mask.get("/G"), Stream) and _shows_words(mask.get("/G"), None, 0):
+                    return True
+    return False
+
+
+def untouched(before: bytes, after: bytes, boxes_by_page: dict[int, list[Box]]) -> set[int]:
+    """Pages where every letter in the boxes is still in the text."""
+    with pdfium.PdfDocument(before) as old, pdfium.PdfDocument(after) as new:
+        return {i for i, boxes in boxes_by_page.items()
+                if [one for one in _letters(old[i]) if _overlap(_middle(one[1]), boxes)]
+                == [one for one in _letters(new[i]) if _overlap(_middle(one[1]), boxes)]}
+
+
+def disturbed(before: bytes, after: bytes, boxes_by_page: dict[int, list[Box]]) -> set[int]:
+    """Pages where taking the words out moved or removed other letters, or left some of the chosen ones."""
+    out: set[int] = set()
+    with pdfium.PdfDocument(before) as old, pdfium.PdfDocument(after) as new:
+        for index, boxes in boxes_by_page.items():
+            first, second = _letters(old[index]), _letters(new[index])
+            stay = [one for one in first if not _overlap(_middle(one[1]), boxes)]
+            if len(stay) != len(second) or any(
+                    a[0] != b[0] or abs(a[1][0] - b[1][0]) > 1 or abs(a[1][1] - b[1][1]) > 1
+                    for a, b in zip(sorted(stay, key=_place), sorted(second, key=_place))):
+                out.add(index)
+    return out
+
+
+def _letters(page: Any) -> list[tuple[str, Box]]:
+    text = page.get_textpage()
+    out = []
+    for i in range(text.count_chars()):
+        code = pdfium_c.FPDFText_GetUnicode(text, i)
+        l, b, r, t = text.get_charbox(i)
+        if code > 32 and code not in (0xA0, 0xAD) and (r > l or t > b):
+            out.append((chr(code), [l, b, r, t]))
+    text.close()
+    return out
+
+
+def _middle(box: Box) -> Box:
+    x, y = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+    return [x - 0.01, y - 0.01, x + 0.01, y + 0.01]
+
+
+def _place(letter: tuple[str, Box]) -> tuple:
+    return round(letter[1][1] / 2), round(letter[1][0]), letter[0]
+
+
+def lines_seen(page: Any, marks: list[tuple[str, Box]]) -> list[list[tuple[str, Box]]]:
+    """Words of a page and of its marks, in the lines a person sees, whatever order the file draws them in.
+    A wide gap, such as between columns, starts a new line."""
+    text = page.get_textpage()
+    words: list[tuple[str, Box, Box]] = []
+    fresh = True
+    for i in range(text.count_chars()):
+        code = pdfium_c.FPDFText_GetUnicode(text, i)
+        tight = list(text.get_charbox(i))
+        full = list(text.get_charbox(i, loose=True))
+        if code <= 32 or code == 0xA0 or tight[2] <= tight[0]:
+            fresh = True
+            continue
+        high = max(1.0, full[3] - full[1])
+        if not fresh and abs(full[1] - words[-1][2][1]) < 0.3 * high and -0.5 * high < full[0] - words[-1][2][2] < 0.25 * high:
+            word, box, whole = words[-1]
+            words[-1] = (word + chr(code), _union(box, tight), _union(whole, full))
+        else:
+            words.append((chr(code), tight, full))
+        fresh = False
+    text.close()
+    words += [(word, box, box) for word, box in marks]
+    rows: list[list[tuple[str, Box, Box]]] = []
+    for one in sorted(words, key=lambda w: -(w[2][1] + w[2][3])):
+        middle = (one[2][1] + one[2][3]) / 2
+        row = next((r for r in rows[-3:] if abs(middle - (r[0][2][1] + r[0][2][3]) / 2) < 0.45 * min(one[2][3] - one[2][1], r[0][2][3] - r[0][2][1])), None)
+        if row is None:
+            rows.append([one])
+        else:
+            row.append(one)
+    out: list[list[tuple[str, Box]]] = []
+    for row in rows:
+        row.sort(key=lambda w: w[2][0])
+        end = None
+        for word, box, whole in row:
+            if end is None or whole[0] - end > MAX_GAP:
+                out.append([])
+            out[-1].append((word, box))
+            end = max(end or whole[2], whole[2])
+    return out
+
+
+def _union(a: Box, b: Box) -> Box:
+    return [min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3])]
 
 
 def _listed(resources: Any) -> list[Any]:
@@ -583,12 +769,17 @@ def read_page(candidate: bytes, index: int) -> list[list[tuple[str, Box, bool]]]
     return [[(w["t"], _unturned(w["box"], turn, frame), not w.get("review") and w.get("conf", 100.0) >= SURE) for w in sorted(lines[row], key=lambda w: w["ro"])] for row in sorted(lines)]
 
 
+def _garbled(word: str) -> bool:
+    return sum(ch.isdigit() for ch in word) >= 3 and not PLAIN_NUMBER.match(word.strip(".,:;"))
+
+
 def skipped_print(candidate: bytes, index: int, lines: list[list[tuple]], black: list[Box]) -> bool:
     """Whether a page shows something the size and shape of a printed number where the scan reader read no words.
 
-    Measured on the 108 made-up scans in tools/ocr-accuracy: it pointed at three pages, each with a printed
-    amount the reader had skipped, and noticed about four in five numbers of eight digits or more when they
-    were taken out of the reading.
+    A word read with doubt that has digits and is not a plain amount or date counts as not read: it may be a
+    number read wrong. Measured on the 108 made-up scans in tools/ocr-accuracy: it pointed at nine pages, three
+    with a printed amount the reader had skipped and six with an amount it garbled, and noticed about four in
+    five numbers of eight digits or more when they were taken out of the reading.
     """
     scale = 100 / 72
     with pdfium.PdfDocument(candidate) as doc:
@@ -598,7 +789,7 @@ def skipped_print(candidate: bytes, index: int, lines: list[list[tuple]], black:
         image = _draw(page, scale).convert("L")
     ink = np.asarray(image) < 128
     ink = ink & ~(_long_runs(ink, 36) | _long_runs(ink.T, 36).T)
-    for box in [word[1] for line in lines for word in line] + black:
+    for box in [word[1] for line in lines for word in line if word[2] or not _garbled(word[0])] + black:
         l, t, r, b = _region([box[0] - 3, box[1] - 2, box[2] + 3, box[3] + 2], frame, scale, image.size)
         ink[t:b, l:r] = False
     # Close the gaps between letters, so that a number is one blob.

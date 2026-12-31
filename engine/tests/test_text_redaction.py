@@ -160,9 +160,9 @@ def test_vector_redact_refuses_attachment_overwrite_and_stale_preview(tmp_path: 
         pdf.Root[Name("/Names")] = Dictionary(EmbeddedFiles=Dictionary(Names=Array(["secret.txt", filespec])))
         pdf.save(src)
 
-    with pytest.raises(TextRedactionRefusal, match="ATTACHMENT_CONTAINS_MATCH"):
-        redact_sensitive_text({"path": str(src), "output_path": str(tmp_path / "o.pdf"), "patterns": ["ssn"]})
-    assert not (tmp_path / "o.pdf").exists()
+    result = redact_sensitive_text({"path": str(src), "output_path": str(tmp_path / "o.pdf"), "patterns": ["ssn"]})
+    assert result["attachmentsRemoved"] == 1
+    assert b"Secret attachment" not in (tmp_path / "o.pdf").read_bytes()
 
     # Overwrite refusal
     clean_src = tmp_path / "clean.pdf"
@@ -308,19 +308,22 @@ def test_partial_selection_verifies_approved_occurrence_by_location(tmp_path: Pa
     assert res["verification"]["partialLocations"]["verified"] is True
     assert res["verification"]["partialLocations"]["checkedCount"] == 1
 
-    # Simulate a failed excision where the approved occurrence remains in the output
+    # When the approved text could not be taken out, the copy is rebuilt with it blacked out, never saved as it is.
     monkeypatch.setattr(tr, "_excise_text_from_page", lambda *a, **kw: 11)
     monkeypatch.setattr(tr.picture_redaction, "still_shown", lambda *a: set())
-    out_leak = tmp_path / "dup_verify_leak.pdf"
-    with pytest.raises(TextRedactionRefusal, match="VERIFY_FAILED"):
-        redact_sensitive_text({
-            "path": str(src),
-            "output_path": str(out_leak),
-            "patterns": ["ssn"],
-            "approved_match_ids": [first_id],
-            "expected_sha256": found["source_sha256"],
-        }, mode="apply")
-    assert not out_leak.exists()
+    monkeypatch.setattr(tr.picture_redaction, "disturbed", lambda *a: set())
+    again = redact_sensitive_text({
+        "path": str(src),
+        "output_path": str(tmp_path / "again.pdf"),
+        "patterns": ["ssn"],
+        "approved_match_ids": [first_id],
+        "expected_sha256": found["source_sha256"],
+    }, mode="apply")
+    assert again["rebuilt"] is True
+    with pdfium.PdfDocument(str(tmp_path / "again.pdf")) as doc:
+        shown = np.asarray(doc[0].render(scale=1.0).to_pil().convert("L"))
+    x0, y0, x1, y1 = (round(v) for v in found["matches"][0]["boxesPdfPt"][0])
+    assert shown[792 - y1 + 1:792 - y0 - 1, x0 + 1:x1 - 1].max() < 60
 
 
 def test_partial_selection_maps_by_geometry_not_stream_ordinal(tmp_path: Path):
@@ -473,22 +476,13 @@ def test_type0_cid_font_and_tc_preserve_trailing_glyph_x_positions(tmp_path: Pat
     assert abs(x_after - x_before) < 1.0, f"Suffix x shifted: before={x_before}, after={x_after}"
 
 
-def test_refusal_explains_itself_without_repeating_the_text(tmp_path: Path, monkeypatch):
-    """A refusal is read by a person: it says what to do and never prints the terms or check results."""
-    import workpaper_engine.text_redaction as tr
+def test_a_short_term_is_removed_by_rebuilding(tmp_path: Path):
+    """Two or three letters turn up by chance inside any PDF, so only a new file can show they are gone."""
     src = tmp_path / "short.pdf"
     _make_sensitive_pdf(src)
-    monkeypatch.setattr(tr, "_verify_removed_independent", lambda *a, **kw: {"verified": False, "rawLeaks": ["x"]})
-    for terms, said in ((["12-"], "short"), (["Taxpayer"], "still be found")):
-        found = search_sensitive_text({"path": str(src), "terms": terms})
-        out = tmp_path / f"{len(terms[0])}.pdf"
-        with pytest.raises(TextRedactionRefusal, match="VERIFY_FAILED") as refused:
-            redact_sensitive_text({
-                "path": str(src), "output_path": str(out), "terms": terms,
-                "approved_match_ids": [m["matchId"] for m in found["matches"]],
-                "expected_sha256": found["source_sha256"],
-            }, mode="apply")
-        text = str(refused.value)
-        assert said in text and "no copy was saved" in text
-        assert terms[0] not in text and "{" not in text
-        assert not out.exists()
+    with pikepdf.open(src, allow_overwriting_input=True) as pdf:
+        del pdf.pages[0].obj["/Annots"]
+        pdf.pages[0].obj["/Extra"] = pdf.make_stream(b"12-")
+        pdf.save(src)
+    result = redact_sensitive_text({"path": str(src), "output_path": str(tmp_path / "o.pdf"), "terms": ["12-"]}, mode="apply")
+    assert result["rebuilt"] is True
