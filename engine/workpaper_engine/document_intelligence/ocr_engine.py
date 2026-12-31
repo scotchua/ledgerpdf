@@ -347,7 +347,11 @@ def _resolve_onnx_model(explicit_path: str | None = None) -> Path | None:
 
 def _find_tesseract_exe() -> str | None:
     """Locate local Tesseract executable across Linux, macOS (Homebrew/MacPorts), and Windows."""
-    found = bundled_tesseract.bundled_exe() or bundled_tesseract.on_path()
+    return bundled_tesseract.find(_installed_tesseract_exe)
+
+
+def _installed_tesseract_exe() -> str | None:
+    found = shutil.which("tesseract")
     if found:
         return found
     for cand in (
@@ -357,7 +361,7 @@ def _find_tesseract_exe() -> str | None:
         r"C:\Program Files\Tesseract-OCR\tesseract.exe",
         r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
     ):
-        if Path(cand).is_file() and bundled_tesseract.another(cand):
+        if Path(cand).is_file():
             return cand
     return None
 
@@ -368,15 +372,11 @@ def available_ocr_backends(*, onnx_model_path: str | None = None) -> list[dict[s
     tess = _find_tesseract_exe()
     tess_langs: list[str] = []
     if tess:
-        own = {}
-        if bundled_tesseract.is_bundled(tess):
-            own = {
-                # The first line names the data folder in UTF-8, whatever the PC's own encoding is.
-                "encoding": "utf-8",
-                "errors": "replace",
-                "env": {**os.environ, "TESSDATA_PREFIX": bundled_tesseract.tessdata_prefix(tess)},
-            }
-        r = subprocess.run([tess, "--list-langs"], capture_output=True, text=True, timeout=10, **own)
+        # Ours names the data folder in UTF-8 on the first line, whatever the PC's own encoding is.
+        decoding = {"encoding": "utf-8", "errors": "replace"} if bundled_tesseract.ours_only() else {}
+        r = subprocess.run(
+            [tess, *bundled_tesseract.data_args(), "--list-langs"], capture_output=True, text=True, timeout=10, **decoding
+        )
         if r.returncode == 0:
             tess_langs = [ln.strip() for ln in r.stdout.splitlines()[1:] if ln.strip()]
     backends.append(
@@ -388,6 +388,7 @@ def available_ocr_backends(*, onnx_model_path: str | None = None) -> list[dict[s
             "languages": tess_langs,
             "osdSupported": "osd" in tess_langs,
             "portable": ["macOS", "Windows", "Linux"],
+            **({"note": f"{bundled_tesseract.DAMAGED}."} if not tess and bundled_tesseract.ours_only() else {}),
         }
     )
 
@@ -470,7 +471,8 @@ def candidate_ocr_backends(requested: str, *, onnx_model_path: str | None = None
         if not avail:
             raise DocumentIntelligenceError(
                 "NO_OCR_BACKEND",
-                "No local OCR backend is available on this machine (checked macos-vision, tesseract, onnxruntime, windows-ocr).",
+                "No local OCR backend is available on this machine (checked macos-vision, tesseract, onnxruntime, windows-ocr)."
+                + (f" {bundled_tesseract.DAMAGED}." if bundled_tesseract.ours_only() else ""),
             )
         return avail
 
@@ -565,11 +567,10 @@ def _run_onnx_ocr_words(
     return words
 
 
-def _tesseract_env(work_dir: str, exe: str | None = None) -> dict[str, str]:
+def _tesseract_env(work_dir: str) -> dict[str, str]:
     env = {"PATH": os.environ.get("PATH", ""), "HOME": work_dir, "OMP_THREAD_LIMIT": "1"}
-    prefix = bundled_tesseract.tessdata_prefix(exe)
-    if prefix:
-        env["TESSDATA_PREFIX"] = prefix
+    if os.environ.get("TESSDATA_PREFIX") and not bundled_tesseract.ours_only():
+        env["TESSDATA_PREFIX"] = os.environ["TESSDATA_PREFIX"]
     return env
 
 
@@ -577,13 +578,13 @@ def _tesseract_osd(exe: str, png_path: str) -> tuple[int, str, float]:
     """Run Tesseract Orientation & Script Detection (--psm 0) returning (rot_deg, script, confidence)."""
     try:
         r = subprocess.run(
-            [exe, png_path, "stdout", "--psm", "0"],
+            [exe, *bundled_tesseract.data_args(), png_path, "stdout", "--psm", "0"],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=15,
-            env=_tesseract_env(os.path.dirname(png_path), exe),
+            env=_tesseract_env(os.path.dirname(png_path)),
         )
         out = r.stdout + "\n" + r.stderr
         m_rot = re.search(r"Rotate:\s*(\d+)", out)
@@ -610,7 +611,7 @@ def _run_tesseract_tsv(
     with tempfile.TemporaryDirectory(prefix="ledgerpdf-ocr-") as tmp:
         png = os.path.join(tmp, "page.png")
         img.save(png, format="PNG")
-        cmd = [exe, png, "stdout", "-l", lang, "--psm", str(psm)]
+        cmd = [exe, *bundled_tesseract.data_args(), png, "stdout", "-l", lang, "--psm", str(psm)]
         if extra_args:
             cmd.extend(extra_args)
         cmd.append("tsv")
@@ -622,7 +623,7 @@ def _run_tesseract_tsv(
                 encoding="utf-8",
                 errors="replace",
                 timeout=timeout_s,
-                env=_tesseract_env(tmp, exe),
+                env=_tesseract_env(tmp),
             )
         except subprocess.TimeoutExpired:
             return []

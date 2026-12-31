@@ -9,7 +9,8 @@ Versioning once a stable compatibility promise is published.
 
 - **The Windows app reads scans without a separate install.** It now includes
   Tesseract, with English and page orientation data. It runs on your PC and has
-  no network code.
+  no network code. It uses only that copy, so if the files are damaged, reinstall
+  LedgerPDF.
 - **Crop pages in the open binder.** Crop page… (PDF tools, the Pages menu, or
   right-click a thumbnail) opens on the page you are viewing. Drag the frame or
   type the margins, for one page or all the selected ones. Marks, tapes, notes,

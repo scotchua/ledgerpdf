@@ -319,9 +319,9 @@ conformance runs pdfium *and* poppler.
 **The Windows app brings its own Tesseract**, so nobody has to install one.
 `scripts/build-tesseract.mjs` compiles it from pinned, hash-checked sources with
 only zlib, libpng and Leptonica, and no network code. `build:engine` puts it
-beside the packaged engine, which always uses it. `WPT_TESSERACT` and a copy
-found on the computer count only when nothing is bundled. English and page
-orientation data are included. macOS needs nothing shipped, and Linux still uses an installed copy.
+beside the packaged engine, which uses that copy and no other: `WPT_TESSERACT`
+and a copy found on the computer are ignored there. If it is damaged, the app
+says to reinstall LedgerPDF. English and page orientation data are included. macOS needs nothing shipped, and Linux still uses an installed copy.
 
 ## Tie-out
 

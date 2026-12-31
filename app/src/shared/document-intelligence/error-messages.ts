@@ -64,10 +64,12 @@ const DOC_INTEL_ERROR_MESSAGES: Readonly<Record<string, string>> = {
     'Enter one changed word of up to 256 visible characters without spaces.',
   STALE_OCR_WORD:
     'This word no longer matches its page. Run OCR again before correcting it.',
+  NO_OCR_BACKEND:
+    'The program that reads scanned pages is missing or damaged. On Windows, reinstall LedgerPDF. On other computers, install Tesseract.',
   OCR_BACKEND_UNAVAILABLE:
-    'The selected local OCR engine is not available on this computer. Choose another backend in Preferences.',
+    'The selected local OCR engine is not available on this computer. Choose another backend in Preferences, or if it is Tesseract on Windows, reinstall LedgerPDF.',
   BACKEND_UNAVAILABLE:
-    'The selected local OCR engine is not available on this computer. Choose another backend in Preferences.',
+    'The selected local OCR engine is not available on this computer. Choose another backend in Preferences, or if it is Tesseract on Windows, reinstall LedgerPDF.',
   OUTPUT_EXISTS:
     'That destination file already exists. Choose a new filename or enable Overwrite before previewing.',
   FILE_EXISTS:

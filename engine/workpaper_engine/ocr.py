@@ -58,20 +58,21 @@ MIN_CONFIDENCE = 40.0
 
 
 def _tesseract_exe() -> str | None:
-    bundled = bundled_tesseract.bundled_exe()
-    if bundled:
-        return bundled
-    forced = bundled_tesseract.another(os.environ.get("WPT_TESSERACT"))
+    return bundled_tesseract.find(_installed_tesseract)
+
+
+def _installed_tesseract() -> str | None:
+    forced = os.environ.get("WPT_TESSERACT")
     if forced:
         return forced
-    found = bundled_tesseract.on_path()
+    found = shutil.which("tesseract")
     if found:
         return found
     if os.name == "nt":
         # The UB-Mannheim installer does not always add itself to PATH.
         for base in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)")):
             candidate = os.path.join(base, "Tesseract-OCR", "tesseract.exe") if base else ""
-            if candidate and os.path.isfile(candidate) and bundled_tesseract.another(candidate):
+            if candidate and os.path.isfile(candidate):
                 return candidate
     return None
 
@@ -82,7 +83,7 @@ def _tesseract_available() -> bool:
     return exe is not None and (shutil.which(exe) is not None or os.path.isfile(exe))
 
 
-def _tesseract_env(png_path: str, exe: str | None = None) -> dict[str, str]:
+def _tesseract_env(png_path: str) -> dict[str, str]:
     """Minimal environment for the OCR child; nothing else is inherited."""
     # One thread each: several passes run side by side.
     env = {"PATH": os.environ.get("PATH", ""), "HOME": os.path.dirname(png_path), "OMP_THREAD_LIMIT": "1"}
@@ -91,9 +92,8 @@ def _tesseract_env(png_path: str, exe: str | None = None) -> dict[str, str]:
         for key in ("SystemRoot", "SYSTEMROOT", "TEMP", "TMP"):
             if os.environ.get(key):
                 env[key] = os.environ[key]
-    prefix = bundled_tesseract.tessdata_prefix(exe)
-    if prefix:
-        env["TESSDATA_PREFIX"] = prefix
+    if os.environ.get("TESSDATA_PREFIX") and not bundled_tesseract.ours_only():
+        env["TESSDATA_PREFIX"] = os.environ["TESSDATA_PREFIX"]
     return env
 
 
@@ -107,7 +107,7 @@ def _tesseract_pass(png_path: str, layout: str = "block") -> tuple[list[dict], s
         width, height = image.size
     try:
         done = subprocess.run(
-            [exe, png_path, "stdout", "--psm", str(ocr_careful.TESSERACT_LAYOUTS[layout]), "tsv"],
+            [exe, *bundled_tesseract.data_args(), png_path, "stdout", "--psm", str(ocr_careful.TESSERACT_LAYOUTS[layout]), "tsv"],
             capture_output=True,
             text=True,
             # Tesseract emits UTF-8 regardless of the Windows code page.
@@ -115,7 +115,7 @@ def _tesseract_pass(png_path: str, layout: str = "block") -> tuple[list[dict], s
             errors="replace",
             timeout=120,
             # The parser runs on client documents; give it nothing inherited.
-            env=_tesseract_env(png_path, exe),
+            env=_tesseract_env(png_path),
         )
     except subprocess.TimeoutExpired:
         return [], "OCR timed out"
@@ -233,7 +233,8 @@ def ocr_page(page) -> tuple[list[dict], str | None, str | None]:
         if (not forced or name == forced) and is_available()
     ]
     if not candidates:
-        return [], "no OCR backend: install tesseract, or set WPT_TESSERACT", None
+        remedy = bundled_tesseract.DAMAGED if bundled_tesseract.ours_only() else "install tesseract, or set WPT_TESSERACT"
+        return [], f"no OCR backend: {remedy}", None
 
     bitmap = page.render(scale=_scale_for(page))
     image = bitmap.to_pil().convert("L")

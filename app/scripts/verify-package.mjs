@@ -1,4 +1,4 @@
-import { access, copyFile, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm } from 'node:fs/promises'
+import { access, copyFile, cp, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm } from 'node:fs/promises'
 import { constants } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -193,16 +193,22 @@ if (inspectOnly) {
         if (['PATH', 'WPT_TESSERACT', 'TESSDATA_PREFIX', 'PROGRAMFILES', 'PROGRAMFILES(X86)'].includes(key.toUpperCase())) delete env[key]
       }
       Object.assign(env, { PATH: `${decoys};${system}`, WPT_TESSERACT: decoy, TESSDATA_PREFIX: decoys })
-      // First prove the trap works. Without its own copy, each way of reading must fail.
-      const away = `${own}-away`
-      await rename(own, away)
-      try {
-        for (const run of ['page-reading:tesseract', 'scan-review:tesseract']) {
-          console.log(`Without its own Tesseract, ${run} has to fail:`)
-          if (measure(env, ['--run', run]) !== 1) throw new Error(`The OCR check would not notice another Tesseract (${run})`)
+      // With its own copy missing or damaged, each way of reading must fail, even
+      // though PATH and every setting lead to a complete copy that works.
+      const working = path.join(decoys, 'working')
+      await cp(own, working, { recursive: true })
+      const tempting = { ...env, PATH: `${working};${system}`, WPT_TESSERACT: path.join(working, 'tesseract.exe'), TESSDATA_PREFIX: path.join(working, 'tessdata') }
+      for (const lost of [own, path.join(own, 'tessdata', 'osd.traineddata')]) {
+        const away = `${lost}-away`
+        await rename(lost, away)
+        try {
+          for (const run of ['page-reading:tesseract', 'scan-review:tesseract']) {
+            console.log(`Without its own ${path.basename(lost)}, ${run} has to fail:`)
+            if (measure(tempting, ['--run', run]) !== 1) throw new Error(`The packaged engine used another Tesseract (${run})`)
+          }
+        } finally {
+          await rename(away, lost)
         }
-      } finally {
-        await rename(away, own)
       }
     }
     if (measure(env) !== 0) throw new Error('The packaged engine missed an OCR accuracy limit')
