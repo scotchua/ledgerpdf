@@ -84,6 +84,11 @@ export function nativeEditorChangeErrorText(error: unknown): string {
   return message
 }
 
+/** The same, for the screen: never a file path or a raw system error. The edits stay queued. */
+function changeErrorText(error: unknown): string {
+  return plainError(nativeEditorChangeErrorText(error), 'LedgerPDF could not make that change. Your edits are still here. Try again.')
+}
+
 /** The exact refusal the main process throws when the saved PDF would differ from the reviewed preview. */
 export const NATIVE_EDITOR_PREVIEW_MISMATCH =
   'The saved PDF would not match the preview you reviewed (for example, installed fonts changed). ' +
@@ -709,7 +714,7 @@ export function NativeEditorWorkspace({ binderPage = null, onApplyToDocument, on
       return res
     } catch (err) {
       if (reqId !== previewReqIdRef.current) return
-      const msg = nativeEditorChangeErrorText(err)
+      const msg = changeErrorText(err)
       if (/overflow|overlap|collid/i.test(msg)) setOverflowWarning(msg)
       setError(msg)
     } finally {
@@ -802,7 +807,7 @@ export function NativeEditorWorkspace({ binderPage = null, onApplyToDocument, on
         }
         setError(NATIVE_EDITOR_PREVIEW_MISMATCH)
       } else {
-        setError(nativeEditorChangeErrorText(err))
+        setError(changeErrorText(err))
       }
     } finally {
       setSaveBusy(false)
@@ -857,7 +862,7 @@ export function NativeEditorWorkspace({ binderPage = null, onApplyToDocument, on
         setViewMode('edit')
         setError('The result would not match the preview (for example, installed fonts changed). Nothing was changed. Try again.')
       } else {
-        setError(nativeEditorChangeErrorText(err))
+        setError(changeErrorText(err))
       }
     } finally {
       if (mountedRef.current) setSaveBusy(false)

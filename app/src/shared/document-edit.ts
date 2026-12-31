@@ -36,7 +36,11 @@ export type SaveOverOriginalResult =
   | { ok: false; cancelled: true }
   | { ok: false; cancelled?: false; error: string }
 
-const PRIVATE = /^\.(.+?)(?:\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})?\.wpt-working\.pdf$/i
+/** The app's own folder for changed pages is full, read-only or gone. The edit itself is still in the editor. */
+export const EDITS_FOLDER_UNUSABLE =
+  'LedgerPDF could not store the changed page, so nothing was changed. Check the free space on this computer, then try again.'
+
+const PRIVATE = /^\.(.+?)(?:\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})?\.wpt-working\.pdf$/is
 
 function baseName(file: string): string {
   return file.split(/[\\/]/).pop() ?? file

@@ -402,7 +402,9 @@ async function run(win) {
   // An unrelated apply failure keeps the reviewed preview, so Save Copy stays available.
   injectedApplyFailures.push('EACCES: permission denied, open the destination')
   await clickButtonByText('Save Copy')
-  await until(`${alertText}.includes('EACCES: permission denied')`, 'ordinary apply error shown')
+  // It is explained in a sentence, without the system's own error text.
+  await until(`${alertText}.includes('Your edits are still here')`, 'ordinary apply error shown')
+  assert.equal(await evaluate(`document.body.innerText.includes('EACCES')`), false)
   assert.equal(await evaluate(`document.body.innerText.includes('Preview verified and ready to save.')`), true)
   assert.equal(await evaluate(saveCopyDisabled), false)
 

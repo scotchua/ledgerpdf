@@ -18,7 +18,20 @@ const SHA256 = /^[0-9a-f]{64}$/
 /** What a stopped write leaves in the app's folder: the engine's copy of a PDF, or an autosave's. */
 const UNFINISHED = /^(?:\.ledgerpdf-edit-[a-z0-9_]{8}|\.\.[0-9a-f]{64}\.wpt-recovery\.json\.\d+\.[0-9a-f-]{36}\.tmp)$/
 /** The names `create` makes. */
-const LISTED = /^\..+\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.wpt-working\.pdf$/
+const LISTED = /^\..+\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.wpt-working\.pdf$/s
+/** The names `scratch` makes. */
+const SCRATCH = /^scratch-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
+
+/** The part of a private file's name a person would know, in characters and a length that every drive keeps as given. */
+function privateStem(name: string): string {
+  const clean = name.replace(/[\p{Cc}\p{Zl}\p{Zp}\p{Cs}]/gu, ' ').replace(/^[.\s]+/, '')
+  let stem = ''
+  for (const character of clean) {
+    if (stem.length + character.length > 80 || Buffer.byteLength(stem + character) > 160) break
+    stem += character
+  }
+  return stem.trim() || 'document'
+}
 
 export const DESTINATION_ORIGINAL =
   'This document was made from that file, so it was not changed. Choose a different name. To replace a PDF you just opened, use Save over original.'
@@ -70,6 +83,10 @@ export async function assertNotOriginalHash(
 /** Whether this is a file itself, not a link to one somewhere else. */
 async function isPlainFile(file: string): Promise<boolean> {
   try { return (await lstat(file)).isFile() } catch { return false }
+}
+
+async function isPlainFolder(file: string): Promise<boolean> {
+  try { return (await lstat(file)).isDirectory() } catch { return false }
 }
 
 /**
@@ -165,7 +182,7 @@ export class DocumentEdits {
   async create(near: string): Promise<string> {
     if (this.quitting) throw new Error('LedgerPDF is closing.')
     const name = documentFileName(near)
-    const stem = path.basename(name, path.extname(name)).replace(/^\.+/, '').slice(0, 80) || 'document'
+    const stem = privateStem(path.basename(name, path.extname(name)))
     const target = path.join(await this.home(), `.${stem}.${randomUUID()}.wpt-working.pdf`)
     if (this.quitting) throw new Error('LedgerPDF is closing.')
     const from = path.resolve(near)
@@ -174,6 +191,24 @@ export class DocumentEdits {
     this.writing.add(target)
     await this.write()
     return target
+  }
+
+  /**
+   * A folder for what one engine run writes while it works, such as the picture
+   * of a page being read. A run that is stopped by force cannot tidy up after
+   * itself, so the app deletes the folder, now or at the next start.
+   */
+  async scratch(): Promise<string> {
+    if (this.quitting) throw new Error('LedgerPDF is closing.')
+    const dir = path.join(await this.home(), `scratch-${randomUUID()}`)
+    await mkdir(dir, { mode: 0o700 })
+    return dir
+  }
+
+  /** Delete such a folder. A program that was just stopped may hold a file in it a moment longer. */
+  async dropScratch(dir: string): Promise<void> {
+    if (!SCRATCH.test(path.basename(dir)) || !(await isPlainFolder(dir))) return
+    await rm(dir, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 }).catch(() => {})
   }
 
   /** Call once the engine has written the file. */
@@ -337,6 +372,7 @@ export class DocumentEdits {
       // The folder is the app's, so a file with one of its names is too, listed or not.
       for (const name of await readdir(home)) {
         const file = path.join(home, name)
+        if (SCRATCH.test(name)) await this.dropScratch(file)
         if (UNFINISHED.test(name) && await isPlainFile(file)) await rm(file, { force: true }).catch(() => {})
         if (!LISTED.test(name) || this.entries.has(file)) continue
         const { recovery, ...rest } = listed.files.get(file) ?? {}

@@ -63,7 +63,7 @@ def private(folder):
 def kept(profile):
     """Edited pages, and the autosave of a PDF never saved, in the app's own folder."""
     folder = profile / 'document-edits'
-    return sorted(p for p in folder.iterdir() if 'wpt' in p.name) if folder.exists() else []
+    return sorted(p for p in folder.iterdir() if 'wpt' in p.name or p.name.startswith('scratch-')) if folder.exists() else []
 
 
 def edited_versions(profile):
@@ -716,6 +716,8 @@ def edit_while_reading(root):
     assert kept(profile) == [], kept(profile)
     with hidden_electron(APP, None, profile, opened) as page:
         start_reading(page)
+        # The picture of the page being read is in the app's own folder, and goes with the rest.
+        until(page, lambda: list((profile / 'document-edits').glob('scratch-*/*/page.png')), 'no page picture was seen')
     assert kept(profile) == [], ('quitting while scans are read left', kept(profile))
     assert {file: digest(file) for file in before} == before and private(folder) == []
     print('PASS an edit while scans are read keeps the text of the other PDF, and quitting then leaves nothing', flush=True)

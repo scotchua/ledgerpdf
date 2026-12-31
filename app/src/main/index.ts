@@ -69,7 +69,7 @@ import {
   DESTINATION_UNREADABLE as DESTINATION_UNREAD,
   DocumentEdits
 } from './document-edits'
-import { documentFileName, type SaveOverOriginalResult } from '../shared/document-edit'
+import { documentFileName, EDITS_FOLDER_UNUSABLE, type SaveOverOriginalResult } from '../shared/document-edit'
 import { registerDocumentOcrIpc } from './document-ocr'
 import { registerExceptionWorkbookIpc } from './exception-register'
 import { registerFormCopyIpc } from './form-copy'
@@ -691,20 +691,22 @@ interface EngineOk {
 interface EngineErr {
   ok: false
   error: string
+  cancelled?: boolean
   trace?: string
 }
 
 /** Spawn the Python engine for one bounded JSON command. */
 async function runEngine(
   command: unknown,
-  opts?: { signal?: AbortSignal; checkpointPath?: string; outputPaths?: string[]; timeoutMs?: number }
+  opts?: { signal?: AbortSignal; checkpointPath?: string; outputPaths?: string[]; timeoutMs?: number; tempDir?: string }
 ): Promise<EngineOk | EngineErr> {
   const engine = engineCommand()
+  const temp = opts?.tempDir ? { TMPDIR: opts.tempDir, TEMP: opts.tempDir, TMP: opts.tempDir } : {}
   const result = await runJsonCommand<(EngineOk | EngineErr) & { warnings?: string }>({
     executable: engine.executable,
     args: engine.args,
     cwd: engine.cwd,
-    env: restrictedProcessEnv(isDev ? { PYTHONPATH: engine.cwd } : {}),
+    env: restrictedProcessEnv({ ...(isDev ? { PYTHONPATH: engine.cwd } : {}), ...temp }),
     command,
     signal: opts?.signal,
     checkpointPath: opts?.checkpointPath,
@@ -1548,9 +1550,22 @@ function registerIpc(): void {
     command: unknown,
     opts?: { timeoutMs?: number }
   ): Promise<EngineOk | EngineErr> => {
-    const run = runEngine(command, { ...opts, signal: quitEdits.signal })
+    const run = (async (): Promise<EngineOk | EngineErr> => {
+      let tempDir: string
+      try {
+        tempDir = await documentEdits.scratch()
+      } catch {
+        return { ok: false, error: EDITS_FOLDER_UNUSABLE, ...(quitEdits.signal.aborted ? { cancelled: true } : {}) }
+      }
+      try {
+        return await runEngine(command, { ...opts, signal: quitEdits.signal, tempDir })
+      } finally {
+        await documentEdits.dropScratch(tempDir)
+      }
+    })()
     editEngineRuns.add(run)
-    void run.finally(() => editEngineRuns.delete(run))
+    const done = (): void => { editEngineRuns.delete(run) }
+    run.then(done, done)
     return run
   }
   registerNativeEditorIpc({

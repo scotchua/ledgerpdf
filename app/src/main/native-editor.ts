@@ -21,7 +21,7 @@ import {
 } from '../shared/native-editor-handoff'
 import { getPidStartTime } from '../shared/production-handoff'
 import { resolveApprovedOutputPath, resolveApprovedReadFile, sha256File } from '../shared/production-paths'
-import { documentFileName } from '../shared/document-edit'
+import { documentFileName, EDITS_FOLDER_UNUSABLE } from '../shared/document-edit'
 import { nativeEditorFontQuestion } from '../shared/native-editor'
 import type {
   NativeEditorAccessibilityReport,
@@ -741,7 +741,11 @@ export function registerNativeEditorIpc(deps: NativeEditorDeps): void {
     let outputPath: string | undefined
     const testSave = deps.hiddenDevTest ? process.env.WPT_TEST_NATIVE_EDIT_SAVE_AS : undefined
     if (document) {
-      outputPath = await document.create(session.canonical)
+      try {
+        outputPath = await document.create(session.canonical)
+      } catch {
+        throw new Error(EDITS_FOLDER_UNUSABLE)
+      }
     } else if (testSave) {
       outputPath = testSave
     } else {
@@ -806,7 +810,11 @@ export function registerNativeEditorIpc(deps: NativeEditorDeps): void {
       if (!engineOutSha || verifiedSha !== engineOutSha) {
         throw new Error('Saved PDF digest verification failed.')
       }
-      await document?.accept(savedCanon)
+      try {
+        await document?.accept(savedCanon)
+      } catch {
+        throw new Error(EDITS_FOLDER_UNUSABLE)
+      }
 
       // Consume preview pin once apply succeeds
       session.preview = undefined

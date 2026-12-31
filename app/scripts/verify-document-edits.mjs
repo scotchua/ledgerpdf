@@ -32,7 +32,9 @@ export { registerDocumentOcrIpc } from './document-ocr'
 export { registerNativeEditorIpc } from './native-editor'
 export { originalRecoveryPathFor } from './persistence'
 export { registerQuitCleanup } from './quit-cleanup'
-export { OCR_PROGRAM_MISSING } from '../shared/document-edit'`,
+export { runJsonCommand } from '../shared/json-process'
+export { plainError } from '../shared/plain-errors'
+export { EDITS_FOLDER_UNUSABLE, OCR_PROGRAM_MISSING } from '../shared/document-edit'`,
       resolveDir: fileURLToPath(new URL('../src/main', import.meta.url)), loader: 'ts'
     },
     bundle: true, platform: 'node', format: 'cjs', outfile: path.join(root, 'main.cjs'), external: ['electron'], logLevel: 'silent'
@@ -346,6 +348,73 @@ pdf.save(${JSON.stringify(original)})`])
       assert.deepEqual(privateFiles(), [])
     }
 
+    {
+      // Every name the app makes is one it knows again after a crash, and one the drive keeps as given.
+      const odd = ['Line\u2028break', 'Two\nlines', 'Half \ud83d', '\u{1F4C4}'.repeat(60), '\u5e33'.repeat(90), 'e\u0301'.repeat(70), '...', ' ']
+      for (const stem of odd) {
+        const running = make()
+        const file = await running.create(path.join(docs, `${stem}.pdf`))
+        await copyFile(original, file)
+        await running.written(file)
+        assert.ok(privateFiles().includes(path.basename(file)), `the drive keeps this name: ${JSON.stringify(stem)}`)
+        const marker = path.join(docs, 'odd.wpt-recovery.json')
+        await writeFile(marker, '{}')
+        await running.recoveryNames(marker, [file])
+        const after = make()
+        await after.startUp()
+        assert.deepEqual(await after.available(marker, [{ path: file, fingerprint: { sha256: originalSha } }]), [file], JSON.stringify(stem))
+        await rm(marker)
+        await make().startUp()
+        assert.deepEqual(privateFiles(), [], `nothing is left of ${JSON.stringify(stem)}`)
+      }
+      // A file named by an earlier build is found too.
+      await copyFile(original, path.join(folder, name().replace('Cash', 'Line\u2028break')))
+      await make().startUp()
+      assert.deepEqual(privateFiles(), [])
+    }
+
+    {
+      // What an engine run wrote while working goes with it, or at the next start after a run or an app that was killed.
+      const scratches = () => readdirSync(folder).filter((one) => one.startsWith('scratch-'))
+      const working = make()
+      const first = await working.scratch()
+      await writeFile(path.join(first, 'page.png'), 'a page')
+      const second = await working.scratch()
+      await mkdir(path.join(second, 'tmp1'))
+      await writeFile(path.join(second, 'tmp1', 'page.png'), 'a page')
+      await working.dropScratch(first)
+      assert.deepEqual(scratches(), [path.basename(second)])
+      const outside = path.join(root, `scratch-${randomUUID()}`)
+      await mkdir(outside)
+      await writeFile(path.join(outside, 'theirs.txt'), 'not ours')
+      if (process.platform !== 'win32') await symlink(outside, path.join(folder, `scratch-${randomUUID()}`))
+      await mkdir(path.join(folder, 'scratch-notes'))
+      await make().startUp()
+      assert.equal(existsSync(second), false, 'left by a killed run, deleted at the next start')
+      assert.ok(existsSync(path.join(outside, 'theirs.txt')), 'a link is never followed')
+      assert.ok(existsSync(path.join(folder, 'scratch-notes')))
+      for (const one of scratches()) await rm(path.join(folder, one), { recursive: true })
+      await working.quitCleanup()
+      await assert.rejects(working.scratch(), /closing/)
+    }
+
+    {
+      // Quit can come between naming the private file and starting the engine. Nothing starts, and nothing is thrown.
+      const gone = new AbortController()
+      gone.abort()
+      const mark = path.join(root, 'started')
+      const never = await main.runJsonCommand({ executable: process.execPath, cwd: root, env: process.env, command: { cmd: 'x' },
+        args: ['-e', `require('fs').writeFileSync(${JSON.stringify(mark)}, '')`], signal: gone.signal })
+      assert.deepEqual([never.ok, never.cancelled], [false, true])
+      await new Promise((resolve) => setTimeout(resolve, 300))
+      assert.equal(existsSync(mark), false)
+    }
+
+    // A full drive is explained without a path or a code.
+    for (const raw of ["ENOSPC: no space left on device, open '/Users/a/Library/x.json.next'", 'ENOSPC: no space left on device, write',
+      'OSError: [Errno 28] No space left on device']) assert.equal(main.plainError(new Error(raw), 'plain'), 'plain')
+    assert.equal(main.plainError(main.EDITS_FOLDER_UNUSABLE, 'x'), main.EDITS_FOLDER_UNUSABLE)
+
     if (process.platform !== 'win32') {
       // A link in place of the folder leads somewhere the app does not own.
       const elsewhere = path.join(root, 'elsewhere')
@@ -431,6 +500,13 @@ pdf.save(${JSON.stringify(original)})`])
   // The editor goes on with the new version, and so does a window opened later.
   const second = await call('nativeEditor:continueCopy', first.sourceId, saved.continueId)
   assert.equal(second.name, 'Cash.pdf')
+  // The list of private files cannot be written: the person gets a plain sentence, and nothing is left behind.
+  const beforeFull = privateFiles()
+  await mkdir(`${ledger}.next`)
+  await assert.rejects(call('nativeEditor:apply', ...await change(second.sourceId, 'No room.'), undefined, true),
+    (error) => error.message === main.EDITS_FOLDER_UNUSABLE)
+  await rm(`${ledger}.next`, { recursive: true })
+  assert.deepEqual(privateFiles(), beforeFull)
   const more = await call('nativeEditor:apply', ...await change(second.sourceId, 'Second change.'), undefined, true)
   const later = await call('nativeEditor:openOriginal', claim(more.output), true)
   assert.equal(later.name, 'Cash.pdf')
