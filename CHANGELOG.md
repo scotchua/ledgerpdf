@@ -12,7 +12,7 @@ Versioning once a stable compatibility promise is published.
   the scanned picture underneath still showed it, and the copy was reported as
   clean. **Check any scan you redacted this way in an earlier version, and make
   the copy again before you share it.** Now a page where the match is part of a
-  picture is replaced with one new picture with the words blacked out, the old
+  picture, or cannot be taken out as text, is replaced with one new picture with the words blacked out, the old
   picture leaves the file, and the page is read again before the copy is saved.
   Those pages lose their searchable text until you run OCR again. The report
   names pages to look at yourself, including scans that were never read.

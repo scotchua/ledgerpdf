@@ -73,8 +73,13 @@ def dark(image: Image.Image, x0, y0, x1, y1) -> float:
 @pytest.fixture
 def reader(monkeypatch):
     """Stands in for the scan reader, so these run the same everywhere."""
-    said = {"text": "nothing left"}
-    monkeypatch.setattr(picture_redaction, "read_page", lambda _data, _index: said["text"])
+    said = {"lines": [(72, 700, "nothing left")]}
+
+    def read(_data, _index):
+        if said["lines"] is None:
+            return None
+        return [[(text, [x, HIGH - y - 16, x + 80, HIGH - y])] for x, y, text in said["lines"]]
+    monkeypatch.setattr(picture_redaction, "read_page", read)
     return said
 
 
@@ -137,7 +142,7 @@ def test_only_the_chosen_number_is_blacked_out(tmp_path, reader):
     found = search_sensitive_text({"path": src, "patterns": ["ssn"]})
     assert found["scannedPages"] == [1] and found["pagesNotSearched"] == []
     first = max(found["matches"], key=lambda m: m["boxesPdfPt"][0][1])
-    reader["text"] = f"{SSN} {OTHER}"
+    reader["lines"] = [(72, 300, SSN), (72, 500, OTHER)]
     result = redact(src, tmp_path / "out.pdf", approved_match_ids=[first["matchId"]])
     assert result["verification"]["verified"] is True
     [image] = pictures(tmp_path / "out.pdf")
@@ -147,7 +152,7 @@ def test_only_the_chosen_number_is_blacked_out(tmp_path, reader):
 
 def test_nothing_is_saved_when_the_number_can_still_be_read(tmp_path, reader):
     src = pdf(tmp_path / "scan.pdf", lambda c: page(c, LINES))
-    reader["text"] = "Number 900 12 3456 wages"
+    reader["lines"] = [(72, 100, "Number 900 12 3456 wages")]
     with pytest.raises(TextRedactionRefusal, match="could still be read on page 1") as caught:
         redact(src, tmp_path / "out.pdf")
     assert SSN not in str(caught.value) and not (tmp_path / "out.pdf").exists()
@@ -155,20 +160,20 @@ def test_nothing_is_saved_when_the_number_can_still_be_read(tmp_path, reader):
 
 def test_a_page_that_could_not_be_read_again_is_not_called_clean(tmp_path, reader):
     src = pdf(tmp_path / "scan.pdf", lambda c: page(c, LINES))
-    reader["text"] = None
+    reader["lines"] = None
     check = redact(src, tmp_path / "out.pdf")["verification"]
     assert check["verified"] is False and check["pictureNotRead"] == [1]
 
 
 def test_another_number_found_on_the_new_picture_is_reported(tmp_path, reader):
     src = pdf(tmp_path / "scan.pdf", lambda c: page(c, LINES))
-    reader["text"] = f"Spouse {OTHER}"
+    reader["lines"] = [(72, 600, f"Spouse {OTHER}")]
     check = redact(src, tmp_path / "out.pdf")["verification"]
     assert check["verified"] is False and check["pictureMoreFound"] == [1]
 
 
 def test_a_scan_nobody_read_is_named(tmp_path, reader):
-    src = pdf(tmp_path / "scan.pdf", lambda c: page(c, LINES), lambda c: page(c, LINES, read=False))
+    src = pdf(tmp_path / "scan.pdf", lambda c: page(c, LINES), lambda c: page(c, [(72, 400, OTHER)], read=False))
     assert search_sensitive_text({"path": src, "patterns": ["ssn"]})["pagesNotSearched"] == [2]
     check = redact(src, tmp_path / "out.pdf")["verification"]
     assert check["verified"] is False and check["pagesNotSearched"] == [2]
@@ -242,11 +247,118 @@ def test_a_stored_small_picture_of_the_page_goes_too(tmp_path, reader):
         assert "/Thumb" not in doc.pages[0].obj
 
 
+def test_a_scan_used_again_on_another_page_is_refused(tmp_path, reader):
+    image = scan(LINES)
+
+    def small(c):
+        c.drawImage(ImageReader(image), 100, 100, 122, 158)
+        c.showPage()
+    src = pdf(tmp_path / "again.pdf", lambda c: page(c, LINES, picture=image), small)
+    with pytest.raises(TextRedactionRefusal, match="also used on page 2"):
+        redact(src, tmp_path / "out.pdf")
+    assert not (tmp_path / "out.pdf").exists()
+
+
+def stamp(src: str, box: list[float], hidden: bool) -> None:
+    with pikepdf.open(src, allow_overwriting_input=True) as doc:
+        coded = BytesIO()
+        scan(LINES).save(coded, "JPEG")
+        image = pikepdf.Stream(doc, coded.getvalue(), Type=Name.XObject, Subtype=Name.Image, Width=1700, Height=2200,
+                               ColorSpace=Name.DeviceRGB, BitsPerComponent=8, Filter=Name.DCTDecode)
+        look = pikepdf.Stream(doc, b"q 100 0 0 100 0 0 cm /I Do Q", Type=Name.XObject, Subtype=Name.Form, BBox=[0, 0, 100, 100],
+                              Resources=pikepdf.Dictionary(XObject=pikepdf.Dictionary(I=image)))
+        doc.pages[0].Annots = pikepdf.Array([doc.make_indirect(pikepdf.Dictionary(
+            Type=Name.Annot, Subtype=Name.Stamp, Rect=box, F=2 if hidden else 4, AP=pikepdf.Dictionary(N=look)))])
+        doc.save(src)
+
+
+@pytest.mark.parametrize("hidden", [True, False])
+def test_a_stamp_that_holds_a_picture(tmp_path, reader, hidden):
+    src = pdf(tmp_path / "scan.pdf", lambda c: page(c, LINES))
+    stamp(src, [400, 100, 500, 200], hidden)
+    check = redact(src, tmp_path / "out.pdf")["verification"]
+    assert check["verified"] is False and check["stampsNotChecked"] == [1]
+    stamp(src, [100, 650, 300, 750], hidden)
+    with pytest.raises(TextRedactionRefusal, match="stamp or mark on page 1"):
+        redact(src, tmp_path / "over.pdf")
+
+
+def choose_first(src: str) -> str:
+    found = search_sensitive_text({"path": src, "patterns": ["ssn"]})["matches"]
+    return max(found, key=lambda m: m["boxesPdfPt"][0][1])["matchId"]
+
+
+@pytest.mark.parametrize("still", [[(72, 100, SSN), (72, 300, SSN)], [(72, 100, SSN)]])
+def test_the_wrong_one_of_two_the_same_was_covered(tmp_path, reader, still):
+    """Both readable, or only the one that should have gone."""
+    src = pdf(tmp_path / "scan.pdf", lambda c: page(c, [(72, 100, SSN), (72, 300, SSN)]))
+    reader["lines"] = still
+    with pytest.raises(TextRedactionRefusal, match="could still be read"):
+        redact(src, tmp_path / "out.pdf", approved_match_ids=[choose_first(src)])
+
+
+def test_a_new_number_is_reported_when_some_were_left_on_purpose(tmp_path, reader):
+    src = pdf(tmp_path / "scan.pdf", lambda c: page(c, [(72, 100, SSN), (72, 300, OTHER)]))
+    reader["lines"] = [(72, 300, OTHER), (72, 500, "900-55-1111")]
+    check = redact(src, tmp_path / "out.pdf", approved_match_ids=[choose_first(src)])["verification"]
+    assert check["verified"] is False and check["pictureMoreFound"] == [1]
+
+
+@pytest.mark.parametrize("typed", [True, False])
+def test_a_small_unread_picture_is_named(tmp_path, reader, typed):
+    def text(c):
+        c.drawString(72, 700, f"Number {SSN} wages")
+        c.showPage()
+
+    def receipt(c):
+        if typed:
+            c.drawString(72, 700, "Receipt")
+        c.drawImage(ImageReader(scan(LINES)), 100, 200, 300 if typed else 100, 200 if typed else 60)
+        c.showPage()
+    check = redact(pdf(tmp_path / "r.pdf", text, receipt), tmp_path / "out.pdf")["verification"]
+    assert check["verified"] is False and check["pagesNotSearched"] == [2]
+
+
+def test_a_number_just_below_that_was_left_stays_readable(tmp_path, reader):
+    """A table rule runs down through both rows."""
+    image = scan([(72, 100, SSN)])
+    pen = ImageDraw.Draw(image)
+    small = ImageFont.truetype(str(FONT), round(6 * DOT))
+    pen.text((72 * DOT, 116 * DOT), OTHER, font=small, fill="black")
+    pen.line((100 * DOT, 60 * DOT, 100 * DOT, 200 * DOT), fill="black", width=3)
+
+    def both(c):
+        c.drawImage(ImageReader(image), 0, 0, WIDE, HIGH)
+        for y, size, text in ((113, 14, SSN), (121.5, 6, OTHER)):
+            layer = c.beginText(72, HIGH - y)
+            layer.setTextRenderMode(3)
+            layer.setFont("Helvetica", size)
+            layer.textOut(text)
+            c.drawText(layer)
+        c.showPage()
+    src = pdf(tmp_path / "ruled.pdf", both)
+    reader["lines"] = [(72, 114, OTHER)]
+    redact(src, tmp_path / "out.pdf", approved_match_ids=[choose_first(src)])
+    [out] = pictures(tmp_path / "out.pdf")
+    assert dark(out, 75, 103, 140, 113) > 0.98
+    # Still small grey print, neither covered nor wiped.
+    assert 0.02 < dark(out, 72, 117, 98, 122.5) < 0.3
+
+
+@pytest.mark.parametrize("turn", [0, 90, 180, 270])
+def test_places_read_on_a_turned_page(turn):
+    """The top left corner of the page as displayed, in the page's own points."""
+    corner = picture_redaction._unturned([0, 0, 0.1, 0.1], turn, [10, 20, 610, 820])
+    assert corner == pytest.approx({0: [10, 740, 70, 820], 90: [10, 20, 70, 100],
+                                    180: [550, 20, 610, 100], 270: [550, 740, 610, 820]}[turn])
+
+
 @pytest.mark.skipif(not ocr.available(), reason="no scan reader on this computer")
 def test_with_the_real_scan_reader(tmp_path):
     lines = [*LINES, (72, 300, f"Spouse {OTHER}")]
     src = pdf(tmp_path / "scan.pdf", lambda c: page(c, lines))
     result = redact(src, tmp_path / "out.pdf")
     assert result["verification"]["verified"] is True and result["redactedMatchCount"] == 2
-    text = picture_redaction.read_page((tmp_path / "out.pdf").read_bytes(), 0)
+    lines = picture_redaction.read_page((tmp_path / "out.pdf").read_bytes(), 0)
+    text = " ".join(word for line in lines for word, _ in line)
     assert "41,250" in text and "3456" not in text and "7654" not in text

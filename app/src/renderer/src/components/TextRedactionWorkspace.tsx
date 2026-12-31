@@ -6,8 +6,14 @@ import { dialogKeyHandler } from '../dialog-focus'
 const AVAILABLE_PATTERNS = ['ssn', 'ein', 'account', 'email'] as const
 
 function pageList(pages: number[]): string {
-  const shown = pages.slice(0, 20).join(', ')
-  return `${pages.length === 1 ? 'Page' : 'Pages'} ${shown}${pages.length > 20 ? ` and ${pages.length - 20} more` : ''}`
+  const runs: [number, number][] = []
+  for (const page of pages) {
+    const last = runs[runs.length - 1]
+    if (last && page === last[1] + 1) last[1] = page
+    else runs.push([page, page])
+  }
+  const shown = runs.map(([from, to]) => (from === to ? `${from}` : `${from}${to === from + 1 ? ', ' : '-'}${to}`)).join(', ')
+  return `${pages.length === 1 ? 'Page' : 'Pages'} ${shown}`
 }
 
 function Warning({ children }: { children: ReactNode }): React.JSX.Element {
@@ -24,8 +30,8 @@ function ScanWarnings({ scanned, notSearched }: { scanned: number[]; notSearched
     <>
       {notSearched.length > 0 && (
         <Warning>
-          Not searched, because {notSearched.length === 1 ? 'it is a picture' : 'they are pictures'} with no text:{' '}
-          <strong>{pageList(notSearched)}</strong>. Run OCR first, then search again.
+          Pictures here were not searched: <strong>{pageList(notSearched)}</strong>. If they show words, run OCR
+          first, then search again.
         </Warning>
       )}
       {scanned.length > 0 && (
@@ -210,8 +216,8 @@ export function TextRedactionWorkspace({
         <div className="preflight-body">
           <div className="preflight-fact">
             Removes the text you find from a separate copy. The original is not changed. The rest of each
-            page stays real, searchable text, except on a scanned page: that page becomes a new picture with
-            the words blacked out.
+            page stays real, searchable text. If the words are part of a picture, such as a scan, or cannot be
+            taken out as text, the whole page becomes a new picture with the words blacked out.
           </div>
 
           {!result && (
@@ -315,6 +321,19 @@ export function TextRedactionWorkspace({
                 <Warning>
                   {pageList(result.verification.pictureNotRead)} could not be read again to check the result. Look at{' '}
                   {result.verification.pictureNotRead.length === 1 ? 'it' : 'them'} before you share the copy.
+                </Warning>
+              )}
+              {!!result.verification.pictureReused?.length && (
+                <Warning>
+                  A picture from behind the removed text is also used on{' '}
+                  <strong>{pageList(result.verification.pictureReused)}</strong>. If it shows the same words, they are
+                  still there.
+                </Warning>
+              )}
+              {!!result.verification.stampsNotChecked?.length && (
+                <Warning>
+                  Stamps with pictures were not searched: <strong>{pageList(result.verification.stampsNotChecked)}</strong>.
+                  Look at them before you share the copy.
                 </Warning>
               )}
               <ScanWarnings scanned={result.scannedPages ?? []} notSearched={result.verification.pagesNotSearched ?? []} />

@@ -11,7 +11,7 @@ export function registerTextRedactionMcpTools(server: McpServer, deps: Deps): vo
   server.registerTool(
     'pdf_search_sensitive_text',
     {
-      description: 'Search literal terms or sensitive patterns (ssn, ein, account) across split runs, rotated pages, cross-line matches, metadata, outlines, annotations, tags, and attachments. scannedPages were read by OCR and may hold matches it missed. pagesNotSearched are scans with no text: run OCR on them first.',
+      description: 'Search literal terms or sensitive patterns (ssn, ein, account) across split runs, rotated pages, cross-line matches, metadata, outlines, annotations, tags, and attachments. scannedPages were read by OCR and may hold matches it missed. pagesNotSearched have pictures whose words were not read: run OCR on them first.',
       inputSchema: {
         path: z.string().min(1),
         terms: z.array(z.string()).optional(),
@@ -67,7 +67,7 @@ export function registerTextRedactionMcpTools(server: McpServer, deps: Deps): vo
   server.registerTool(
     'pdf_redact_sensitive_text_apply',
     {
-      description: 'Apply approved vector text redactions to a separate copy. A page where the match is part of a picture, such as a scan, is replaced with one new picture with the match blacked out (redrawnPages). Check verification.verified: false means some pages or attachments were not proven clean. Requires explicit preview_id bound to exact source SHA and match IDs.',
+      description: 'Apply approved vector text redactions to a separate copy. A page where the match is part of a picture, such as a scan, or cannot be taken out as text, is replaced with one new picture with the match blacked out (redrawnPages). Check verification.verified: false means some pages or attachments were not proven clean. Requires explicit preview_id bound to exact source SHA and match IDs.',
       inputSchema: {
         path: z.string().min(1),
         output_path: z.string().min(1),

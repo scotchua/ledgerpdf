@@ -83,8 +83,9 @@ tapes that show their addends, and link a figure to the page that supports it.
   144 dpi image. Other occurrences of the same information stay visible.
 - **Find and redact text.** Search a saved PDF for words, SSNs, EINs or account
   numbers and remove them from a separate copy. Pages of real text stay
-  searchable. A scanned page is replaced with a new picture with the words
-  blacked out, so run OCR first or its words are not searched, and look at each
+  searchable. A page where the words are part of a picture, such as a scan, or
+  cannot be taken out as text becomes a new picture with the words blacked out.
+  Run OCR on scans first or their words are not searched, and look at each
   scanned page yourself, since OCR can miss a number.
 - **Fill a PDF form.** Enter text or check boxes across several pages of a
   saved form. Review the changes together and save one new interactive PDF.
