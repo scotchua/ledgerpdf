@@ -44,6 +44,7 @@ def packaged(pc, tmp_path, monkeypatch):
         (own / name).write_bytes(b"")
     # Empty stand-ins for the shipped files.
     monkeypatch.setattr(bundled_tesseract, "DATA", dict.fromkeys(bundled_tesseract.DATA, sha256(b"").hexdigest()))
+    monkeypatch.setattr(bundled_tesseract, "PROGRAM", sha256(b"").hexdigest())
     monkeypatch.setattr(sys, "executable", str(own.parent / "workpaper-engine.exe"))
     monkeypatch.setattr(bundled_tesseract, "ours_only", lambda: True)
     return own
@@ -64,13 +65,20 @@ def test_a_damaged_copy_is_never_replaced_by_another(packaged, find, lost):
 
 
 @pytest.mark.parametrize("find", FINDERS)
-@pytest.mark.parametrize("name", bundled_tesseract.DATA)
+@pytest.mark.parametrize("name", ["tesseract.exe", *(f"tessdata/{data}" for data in bundled_tesseract.DATA)])
 def test_a_file_that_is_not_the_one_we_shipped_counts_as_damaged(packaged, find, name):
     assert find()
-    (packaged / "tessdata" / name).write_bytes(b"another version, or half a file")
+    (packaged / name).write_bytes(b"another version, or half a file")
     assert find() is None
-    (packaged / "tessdata" / name).write_bytes(b"")
+    assert ocr._tesseract_available() is False
+    (packaged / name).write_bytes(b"")
     assert find()
+
+
+@pytest.mark.parametrize("find", FINDERS)
+def test_an_engine_that_does_not_know_its_program_reads_nothing(packaged, find, monkeypatch):
+    monkeypatch.setattr(bundled_tesseract, "PROGRAM", None)
+    assert find() is None
 
 
 def test_the_models_expected_are_the_ones_the_build_downloads():

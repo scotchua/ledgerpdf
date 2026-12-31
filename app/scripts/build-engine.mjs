@@ -3,7 +3,7 @@ import { constants } from 'node:fs'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { buildTesseract, checkBundledTesseract } from './build-tesseract.mjs'
+import { buildTesseract, checkBundledTesseract, pinModule, pinProgram } from './build-tesseract.mjs'
 
 // The standard release never ships OpenCV: its wheels bundle LGPL FFmpeg. Exclusion and the
 // post-build scan are unconditional; `--no-opencv` / WPT_NO_OPENCV=1 are still accepted from
@@ -119,6 +119,13 @@ if (
 await mkdir(buildRoot, { recursive: true })
 await mkdir(distRoot, { recursive: true })
 
+// Windows has no text reader of its own that the engine can use, so the app
+// brings one. macOS reads scans with Apple Vision. It is built before the engine,
+// which has to know exactly which program it may run.
+const tesseract = process.platform === 'win32' ? await buildTesseract() : null
+const pinDir = path.join(appDir, 'build', 'tesseract-pin')
+const tesseractDigest = tesseract ? await pinProgram(tesseract, pinDir) : null
+
 const pyInstallerArgs = [
   '-m',
   'PyInstaller',
@@ -150,6 +157,7 @@ const pyInstallerArgs = [
   '--exclude-module', 'cv2', '--exclude-module', 'opencv_python_headless',
   '--paths',
   engineDir,
+  ...(tesseract ? ['--paths', pinDir, '--hidden-import', pinModule] : []),
   '--distpath',
   distRoot,
   '--workpath',
@@ -171,12 +179,13 @@ await run(python, pyInstallerArgs, {
 
 const sidecarDir = path.join(distRoot, 'workpaper-engine')
 
-// Windows has no text reader of its own that the engine can use, so the app
-// brings one. macOS reads scans with Apple Vision.
-if (process.platform === 'win32') {
+if (tesseract) {
   const bundledTesseract = path.join(sidecarDir, 'tesseract')
-  await cp(await buildTesseract(), bundledTesseract, { recursive: true })
+  await cp(tesseract, bundledTesseract, { recursive: true })
   await checkBundledTesseract(bundledTesseract)
+  if ((await pinProgram(bundledTesseract, pinDir)) !== tesseractDigest) {
+    throw new Error('Bundled Tesseract is not the program the engine was frozen with')
+  }
 }
 
 // Everything that ships is in place from here on, so the checks below see all of it.

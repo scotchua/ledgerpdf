@@ -26,6 +26,13 @@ DATA = {
     "configs/tsv": "59d079bb75d8b3d7c839a3564580cb559e362c93a9d70f234e421c0c3e767e04",
 }
 
+try:
+    # build-engine.mjs writes this module when it freezes the Windows engine: the
+    # program is compiled for each build, so its SHA-256 is not known before that.
+    from workpaper_tesseract_pin import PROGRAM_SHA256 as PROGRAM  # type: ignore[import-not-found]
+except ImportError:
+    PROGRAM = None
+
 DAMAGED = "LedgerPDF's own Tesseract is missing or damaged. Reinstall LedgerPDF to read scans"
 
 
@@ -42,12 +49,11 @@ def _digest(file: str, _size: int, _changed: int) -> str:
     return sha256(Path(file).read_bytes()).hexdigest()
 
 
-def _as_shipped(name: str) -> bool:
-    file = _folder() / "tessdata" / name
+def _as_shipped(file: Path, digest: str | None) -> bool:
     try:
         now = file.stat()
         # Read again only when the file has changed: this runs for every page.
-        return _digest(str(file), now.st_size, now.st_mtime_ns) == DATA[name]
+        return _digest(str(file), now.st_size, now.st_mtime_ns) == digest
     except OSError:
         return False
 
@@ -57,8 +63,9 @@ def find(otherwise: Callable[[], str | None]) -> str | None:
     if not ours_only():
         return otherwise()
     exe = _folder() / "tesseract.exe"
-    complete = exe.is_file() and all(_as_shipped(name) for name in DATA)
-    return str(exe) if complete else None
+    data = _folder() / "tessdata"
+    intact = _as_shipped(exe, PROGRAM) and all(_as_shipped(data / name, digest) for name, digest in DATA.items())
+    return str(exe) if intact else None
 
 
 def data_args() -> list[str]:

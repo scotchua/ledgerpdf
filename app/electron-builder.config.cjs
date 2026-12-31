@@ -153,7 +153,10 @@ module.exports = {
     // artwork for Windows. Not a light/dark pair — one per platform. Both are
     // rendered by tools/launcher/make-icon.py.
     icon: 'resources/icon-win.png',
-    ...(azureSignOptions ? { azureSignOptions, signExts: ['.exe', '.dll'] } : {})
+    // Every .exe is signed except the bundled Tesseract. Signing would change its
+    // bytes, and the engine, itself signed, runs only the exact program it was
+    // frozen with (scripts/build-engine.mjs).
+    ...(azureSignOptions ? { azureSignOptions, signExts: ['!tesseract.exe', '.dll'] } : {})
   },
   nsis: {
     oneClick: false,

@@ -31,6 +31,7 @@ const utf8Manifest = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 `
 const windows = process.platform === 'win32'
 const exeName = windows ? 'tesseract.exe' : 'tesseract'
+export const pinModule = 'workpaper_tesseract_pin'
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex')
 
 function run(command, args, options = {}) {
@@ -125,6 +126,14 @@ export async function checkFiles(folder, pins) {
   const missing = expected.filter((name) => !actual.includes(name))
   if (extra.length) throw new Error(`Bundled Tesseract has files it should not: ${extra.join(', ')}`)
   if (missing.length) throw new Error(`Bundled Tesseract is missing files: ${missing.join(', ')}`)
+}
+
+/** The frozen engine carries this module and runs no other program than the one it names. */
+export async function pinProgram(folder, modules) {
+  const digest = sha256(await readFile(path.join(folder, exeName)))
+  await mkdir(modules, { recursive: true })
+  await writeFile(path.join(modules, `${pinModule}.py`), `PROGRAM_SHA256 = "${digest}"\n`)
+  return digest
 }
 
 export async function checkBundledTesseract(folder) {

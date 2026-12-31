@@ -6,7 +6,7 @@ import { createServer } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { checkFiles, fetchPinned } from './build-tesseract.mjs'
+import { checkFiles, fetchPinned, pinModule, pinProgram } from './build-tesseract.mjs'
 
 const good = Buffer.from('the pinned bytes')
 const asked = []
@@ -35,6 +35,15 @@ try {
     await writeFile(path.join(root, name), '')
   }
   for (const name of files) await put(name)
+  await writeFile(path.join(root, exe), good)
+  const modules = await mkdtemp(path.join(os.tmpdir(), 'wpt-tesseract-pin-'))
+  try {
+    const digest = createHash('sha256').update(good).digest('hex')
+    assert.equal(await pinProgram(root, modules), digest)
+    assert.equal(await readFile(path.join(modules, `${pinModule}.py`), 'utf8'), `PROGRAM_SHA256 = "${digest}"\n`)
+  } finally {
+    await rm(modules, { recursive: true, force: true })
+  }
   await checkFiles(root, pins)
   for (const stray of ['avcodec-61.dll', 'tessdata/fra.traineddata', 'licenses/extra/readme.txt']) {
     await put(stray)

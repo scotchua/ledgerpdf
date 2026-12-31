@@ -200,12 +200,20 @@ if (inspectOnly) {
       await cp(own, working, { recursive: true })
       await checkBundledTesseract(working)
       const tempting = { ...env, PATH: `${working};${system}`, WPT_TESSERACT: path.join(working, 'tesseract.exe'), TESSDATA_PREFIX: path.join(working, 'tessdata') }
+      const program = path.join(own, 'tesseract.exe')
+      // Still runs and still reads: only the engine's own check can tell it apart.
+      const altered = (bytes) => Buffer.concat([bytes, Buffer.from([0])])
+      const altProgram = path.join(decoys, 'altered.exe')
+      await writeFile(altProgram, altered(await readFile(program)))
+      if (spawnSync(altProgram, ['--version']).status !== 0) throw new Error('The altered Tesseract does not run, so it proves nothing')
       const model = (name) => path.join(own, 'tessdata', name)
       for (const [what, file, change] of [
         ['Tesseract folder missing', own],
         ['orientation data missing', model('osd.traineddata')],
         ['orientation data cut short', model('osd.traineddata'), (bytes) => bytes.subarray(0, bytes.length / 2)],
-        ['English data from another version', model('eng.traineddata'), (bytes) => Buffer.concat([bytes, Buffer.from([0])])]
+        ['English data from another version', model('eng.traineddata'), altered],
+        ['program from another build', program, altered],
+        ['program cut short', program, (bytes) => bytes.subarray(0, bytes.length / 2)]
       ]) {
         const away = `${file}-away`
         await rename(file, away)
