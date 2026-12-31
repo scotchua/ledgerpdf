@@ -40,7 +40,7 @@ jobs:
       group: windows-${{ github.ref }}
       cancel-in-progress: true
     runs-on: windows-latest
-    timeout-minutes: 75
+    timeout-minutes: 100
 
     env:
       # Packaging remains a real gate, but only for an explicitly dispatched
@@ -60,6 +60,13 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: '3.12'
+
+      # The Tesseract that ships in the app, compiled from pinned sources. First,
+      # so a broken pin or recipe fails in minutes; `build:engine` reuses it.
+      - name: Build the bundled Tesseract
+        if: env.PACKAGE == 'true'
+        working-directory: app
+        run: node scripts/build-tesseract.mjs
 
       # The engine tests shell out to Poppler (pdftoppm, pdftotext) and
       # Tesseract, as the Linux job does with apt. Skipping them here would

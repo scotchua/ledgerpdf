@@ -1,11 +1,13 @@
-import { access, mkdir, readdir, readFile, realpath, rm } from 'node:fs/promises'
+import { access, copyFile, cp, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { constants } from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { spawn, spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { extractFile, listPackage } from '@electron/asar'
 import { FuseState, FuseV1Options, getCurrentFuseWire } from '@electron/fuses'
+import { checkBundledTesseract } from './build-tesseract.mjs'
 import { isolatedAgentAccess } from './lib/isolated-agent-access.mjs'
 
 const require = createRequire(import.meta.url)
@@ -137,7 +139,8 @@ for (const dependency of [
   'NODE PACKAGE: react@',
   'NODE PACKAGE: pdfjs-dist@',
   'NODE PACKAGE: proper-lockfile@',
-  'PYTHON PACKAGE: pikepdf@'
+  'PYTHON PACKAGE: pikepdf@',
+  ...(process.platform === 'win32' ? ['BUNDLED PROGRAM: tesseract@', 'BUNDLED PROGRAM: leptonica@'] : [])
 ]) {
   if (!licenses.includes(dependency)) {
     throw new Error(`Packaged third-party license bundle is missing ${dependency}`)
@@ -171,8 +174,69 @@ if (inspectOnly) {
 // pages, same limits, and a missing OCR engine is a failure here too.
 {
   const engine = path.join(resources, 'engine', process.platform === 'win32' ? 'workpaper-engine.exe' : 'workpaper-engine')
-  const accuracy = spawnSync(process.execPath, [path.join(appDir, 'scripts', 'verify-ocr-accuracy.mjs'), '--engine', engine], { stdio: 'inherit' })
-  if (accuracy.status !== 0) throw new Error('The packaged engine missed an OCR accuracy limit')
+  const measured = (env, extra, stdio) => spawnSync(process.execPath,
+    [path.join(appDir, 'scripts', 'verify-ocr-accuracy.mjs'), '--engine', engine, ...extra], { stdio, env, encoding: 'utf8' })
+  const measure = (env) => measured(env, [], 'inherit').status
+  const env = { ...process.env }
+  let decoys
+  try {
+    if (process.platform === 'win32') {
+      const own = path.join(resources, 'engine', 'tesseract')
+      await checkBundledTesseract(own)
+      // A PC that had Tesseract before: the old program is on PATH and named by
+      // every setting. Here it is one that reads nothing, so an engine that
+      // starts it instead of its own cannot pass.
+      const system = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32')
+      decoys = await mkdtemp(path.join(os.tmpdir(), 'wpt-old-tesseract-'))
+      const decoy = path.join(decoys, 'tesseract.exe')
+      await copyFile(path.join(system, 'whoami.exe'), decoy)
+      for (const key of Object.keys(env)) {
+        if (['PATH', 'WPT_TESSERACT', 'TESSDATA_PREFIX', 'PROGRAMFILES', 'PROGRAMFILES(X86)'].includes(key.toUpperCase())) delete env[key]
+      }
+      Object.assign(env, { PATH: `${decoys};${system}`, WPT_TESSERACT: decoy, TESSDATA_PREFIX: decoys })
+      // With its own copy missing, damaged or changed, each way of reading must fail, even
+      // though PATH and every setting lead to a complete copy that works.
+      const working = path.join(decoys, 'working')
+      await cp(own, working, { recursive: true })
+      await checkBundledTesseract(working)
+      const tempting = { ...env, PATH: `${working};${system}`, WPT_TESSERACT: path.join(working, 'tesseract.exe'), TESSDATA_PREFIX: path.join(working, 'tessdata') }
+      const program = path.join(own, 'tesseract.exe')
+      // Still runs and still reads: only the engine's own check can tell it apart.
+      const altered = (bytes) => Buffer.concat([bytes, Buffer.from([0])])
+      const altProgram = path.join(decoys, 'altered.exe')
+      await writeFile(altProgram, altered(await readFile(program)))
+      if (spawnSync(altProgram, ['--version']).status !== 0) throw new Error('The altered Tesseract does not run, so it proves nothing')
+      const model = (name) => path.join(own, 'tessdata', name)
+      for (const [what, file, change] of [
+        ['Tesseract folder missing', own],
+        ['orientation data missing', model('osd.traineddata')],
+        ['orientation data cut short', model('osd.traineddata'), (bytes) => bytes.subarray(0, bytes.length / 2)],
+        ['English data from another version', model('eng.traineddata'), altered],
+        ['program from another build', program, altered],
+        ['program cut short', program, (bytes) => bytes.subarray(0, bytes.length / 2)]
+      ]) {
+        const away = `${file}-away`
+        await rename(file, away)
+        try {
+          if (change) await writeFile(file, change(await readFile(away)))
+          for (const run of ['page-reading:tesseract', 'scan-review:tesseract']) {
+            const { status, stdout, stderr } = measured(tempting, ['--run', run], 'pipe')
+            // Not just any failure: the engine has to say that it has no program to read with.
+            if (status !== 1 || !/no OCR backend|NO_OCR_BACKEND/.test(`${stdout}${stderr}`)) {
+              throw new Error(`The packaged engine did not refuse (${what}, ${run}):\n${stdout}\n${stderr}`)
+            }
+            console.log(`${what}: ${run} refused to read`)
+          }
+        } finally {
+          if (change) await rm(file, { force: true })
+          await rename(away, file)
+        }
+      }
+    }
+    if (measure(env) !== 0) throw new Error('The packaged engine missed an OCR accuracy limit')
+  } finally {
+    if (decoys) await rm(decoys, { recursive: true, force: true })
+  }
 }
 
 const PACKAGE_ACCESS = isolatedAgentAccess(

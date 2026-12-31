@@ -40,7 +40,7 @@ import shutil
 import subprocess
 import tempfile
 
-from . import ocr_careful, ocr_vision
+from . import bundled_tesseract, ocr_careful, ocr_vision
 from .probe import sanitize_text
 
 # 300 dpi is the usual floor for reliable OCR of body text; below it, digits in
@@ -58,6 +58,10 @@ MIN_CONFIDENCE = 40.0
 
 
 def _tesseract_exe() -> str | None:
+    return bundled_tesseract.find(_installed_tesseract)
+
+
+def _installed_tesseract() -> str | None:
     forced = os.environ.get("WPT_TESSERACT")
     if forced:
         return forced
@@ -88,7 +92,7 @@ def _tesseract_env(png_path: str) -> dict[str, str]:
         for key in ("SystemRoot", "SYSTEMROOT", "TEMP", "TMP"):
             if os.environ.get(key):
                 env[key] = os.environ[key]
-    if os.environ.get("TESSDATA_PREFIX"):
+    if os.environ.get("TESSDATA_PREFIX") and not bundled_tesseract.ours_only():
         env["TESSDATA_PREFIX"] = os.environ["TESSDATA_PREFIX"]
     return env
 
@@ -103,7 +107,7 @@ def _tesseract_pass(png_path: str, layout: str = "block") -> tuple[list[dict], s
         width, height = image.size
     try:
         done = subprocess.run(
-            [exe, png_path, "stdout", "--psm", str(ocr_careful.TESSERACT_LAYOUTS[layout]), "tsv"],
+            [exe, *bundled_tesseract.data_args(), png_path, "stdout", "--psm", str(ocr_careful.TESSERACT_LAYOUTS[layout]), "tsv"],
             capture_output=True,
             text=True,
             # Tesseract emits UTF-8 regardless of the Windows code page.
@@ -229,7 +233,8 @@ def ocr_page(page) -> tuple[list[dict], str | None, str | None]:
         if (not forced or name == forced) and is_available()
     ]
     if not candidates:
-        return [], "no OCR backend: install tesseract, or set WPT_TESSERACT", None
+        remedy = bundled_tesseract.DAMAGED if bundled_tesseract.ours_only() else "install tesseract, or set WPT_TESSERACT"
+        return [], f"no OCR backend: {remedy}", None
 
     bitmap = page.render(scale=_scale_for(page))
     image = bitmap.to_pil().convert("L")

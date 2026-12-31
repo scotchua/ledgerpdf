@@ -18,7 +18,9 @@ publish there only through the separate export checkout in step 3.
 3. Install from the lockfiles and run `npm ci`.
 4. Run `npm audit --omit=dev`, a Python dependency audit, and secret scanning.
 5. Run `npm run verify`, `npm run verify:viewers`, `npm run package:dir`, and
-   `npm run verify:package` from `app/`. Tesseract must be installed. `verify`
+   `npm run verify:package` from `app/`. Tesseract must be installed. On Windows,
+   CMake and Visual Studio's C++ tools are needed too, because `build:engine`
+   compiles the Tesseract that ships in the app. `verify`
    measures OCR accuracy on the source engine and `verify:package` repeats it on
    the packaged one. Both fail if any run misses the OCR release criterion: at
    least 1,115 of 1,170 amounts exact, sign included, matching the saved Acrobat

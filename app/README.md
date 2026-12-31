@@ -297,7 +297,7 @@ so a reviewer knows which engine read a figure):
 | Backend | Notes |
 |---|---|
 | `macos-vision` | On-device Apple Vision. **Nothing to bundle, sign or notarize.** On the same fixture: every figure at confidence 1.000 in 0.49s, against tesseract's 92.9% average in ~2–3s. |
-| `tesseract` | The portable fallback (Apache-2.0 — well clear of the MuPDF/AGPL line the licence guard protects), found on `PATH` or via `WPT_TESSERACT`. Shelled out to, so the engine gains no Python dependency. |
+| `tesseract` | The portable fallback (Apache-2.0 — well clear of the MuPDF/AGPL line the licence guard protects), included in the Windows app, otherwise found on `PATH` or via `WPT_TESSERACT`. Shelled out to, so the engine gains no Python dependency. |
 | none | Pages report `source: "none"` and say why — the same honest answer as before, not a failure. |
 
 `WPT_OCR_ENGINE` pins one, which is how the cross-engine checks run both.
@@ -311,16 +311,17 @@ plausible and be wrong. Two independent engines are asserted to place the same
 figure within 0.02, which is what catches it — the same reason the viewer
 conformance runs pdfium *and* poppler.
 
-> **Windows is not wired up yet.** `Windows.Media.Ocr` is the equivalent and is
+> **`Windows.Media.Ocr` is not used.** It is Windows' equivalent of Vision and is
 > also on-device, but it reports **no per-word confidence**, so it cannot
 > honour the confidence rule the way these two do. That difference has to be
 > surfaced rather than papered over — decide it deliberately.
 
-> **Bundling is now a Windows-only question.** macOS needs nothing shipped. If
-> Windows ends up on tesseract rather than `Windows.Media.Ocr`, that build has
-> to bundle it (~15–40 MB plus signing a second native binary) or require an
-> install. This remains an explicit release decision; the current Windows build
-> does not advertise OCR support.
+**The Windows app brings its own Tesseract**, so nobody has to install one.
+`scripts/build-tesseract.mjs` compiles it from pinned, hash-checked sources with
+only zlib, libpng and Leptonica, and no network code. `build:engine` puts it
+beside the packaged engine, which uses that copy and no other: `WPT_TESSERACT`
+and a copy found on the computer are ignored there. If it is damaged, the app
+says to reinstall LedgerPDF. English and page orientation data are included. macOS needs nothing shipped, and Linux still uses an installed copy.
 
 ## Tie-out
 
@@ -1947,8 +1948,9 @@ Findings from dogfooding actual tax-software output, each pinned by a test:
   engine, and packaged import/export are verified in CI. Signed and
   notarized release artifacts still require the platform credentials described
   in `../RELEASING.md` and final clean-machine installation checks.
-- Windows OCR is not implemented; scanned pages need OCR from a supported macOS
-  build or another approved workflow.
+- The packaged Windows app reads scans with its own Tesseract only. It checks
+  those files again when their size or modified time changes, and a damaged copy
+  means reinstalling. A Windows build run from source needs Tesseract installed.
 - Paired connectors support exact cross-references. The amount-comparison
   tool `binder_tie` creates page-level links. There is no
   general-purpose link inspector or arbitrary link-rectangle authoring yet.

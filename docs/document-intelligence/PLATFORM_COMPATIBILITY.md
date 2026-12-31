@@ -9,7 +9,7 @@
   - All filesystem paths use `pathlib.Path` and `os.path.realpath` (avoiding hardcoded POSIX separators).
   - Atomic saves use `tempfile.mkstemp(..., dir=str(out.parent))` followed by `os.replace`, which guarantees same-volume atomic replacement on NTFS.
   - SQLite batch checkpoints use WAL mode with explicit 30-second lock timeout for Windows file-locking reliability.
-  - OCR: Bundle `tesseract.exe` + `tessdata/` under application resources and prepend to subprocess `PATH`.
+  - OCR: The packaged app includes `tesseract.exe` and `tessdata/` in `resources/engine/tesseract/`, built by `app/scripts/build-tesseract.mjs`. `engine/workpaper_engine/bundled_tesseract.py` finds it.
 - **Linux (Debian 12 — Verified Directly in CI/Sandbox):**
   - All 22 milestones tested directly on Debian 12, Python 3.12.16, Node v24.24.0, Tesseract 5.3.0, LibreOffice 7.4.7.2.
 

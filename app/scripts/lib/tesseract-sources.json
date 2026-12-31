@@ -1,0 +1,55 @@
+{
+  "sources": [
+    {
+      "name": "zlib",
+      "version": "1.4",
+      "license": "Zlib",
+      "licenseFile": "LICENSE",
+      "sha256": "02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584",
+      "urls": ["https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz"]
+    },
+    {
+      "name": "libpng",
+      "version": "1.6.59",
+      "license": "libpng-2.0",
+      "licenseFile": "LICENSE",
+      "sha256": "d80dd2a38a37f803cb9b6ac7b14bd6e74ddc3b654780a8380bdf93523fdb4389",
+      "urls": [
+        "https://downloads.sourceforge.net/project/libpng/libpng16/1.6.59/libpng-1.6.59.tar.xz",
+        "https://downloads.sourceforge.net/project/libpng/libpng16/older-releases/1.6.59/libpng-1.6.59.tar.xz"
+      ]
+    },
+    {
+      "name": "leptonica",
+      "version": "1.87.0",
+      "license": "BSD-2-Clause",
+      "licenseFile": "leptonica-license.txt",
+      "sha256": "c73363397f96eb1295602bf44d708a994ad42046c791bf03ea0505d829bdb6a7",
+      "urls": ["https://github.com/DanBloomberg/leptonica/releases/download/1.87.0/leptonica-1.87.0.tar.gz"]
+    },
+    {
+      "name": "tesseract",
+      "version": "5.5.6",
+      "license": "Apache-2.0",
+      "licenseFile": "LICENSE",
+      "sha256": "0344a7f4dee60cb59aa3898537db71e704657e7ed5d1ab3d4abf21f15c8a6cdd",
+      "urls": ["https://github.com/tesseract-ocr/tesseract/archive/refs/tags/5.5.6.tar.gz"]
+    }
+  ],
+  "data": [
+    {
+      "name": "eng.traineddata",
+      "version": "tessdata_fast 4.1.0",
+      "license": "Apache-2.0",
+      "sha256": "7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2",
+      "urls": ["https://github.com/tesseract-ocr/tessdata_fast/raw/4.1.0/eng.traineddata"]
+    },
+    {
+      "name": "osd.traineddata",
+      "version": "tessdata_fast 4.1.0",
+      "license": "Apache-2.0",
+      "sha256": "9cf5d576fcc47564f11265841e5ca839001e7e6f38ff7f7aacf46d15a96b00ff",
+      "urls": ["https://github.com/tesseract-ocr/tessdata_fast/raw/4.1.0/osd.traineddata"]
+    }
+  ]
+}

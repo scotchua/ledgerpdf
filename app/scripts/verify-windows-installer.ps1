@@ -14,6 +14,7 @@ $installer = (Resolve-Path -LiteralPath $InstallerPath).Path
 $installDir = Join-Path $env:LOCALAPPDATA 'Programs\LedgerPDF'
 $appExe = Join-Path $installDir 'LedgerPDF.exe'
 $uninstaller = Join-Path $installDir 'Uninstall LedgerPDF.exe'
+$bundledTesseract = Join-Path $installDir 'resources\engine\tesseract\tesseract.exe'
 $uninstallRoot = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
 
 function Get-PropertyValue {
@@ -145,6 +146,10 @@ try {
   }
 
   Write-Host 'Installed Apps registration metadata verified.'
+
+  if (-not (Test-Path -LiteralPath $bundledTesseract -PathType Leaf)) {
+    throw "The installed app has no Tesseract: $bundledTesseract"
+  }
 }
 finally {
   if ($installed -and (Test-Path -LiteralPath $uninstaller)) {
@@ -156,7 +161,7 @@ finally {
 }
 
 Wait-For 'the application and Installed Apps entry to be removed' {
-  -not (Test-Path -LiteralPath $appExe) -and @(Get-LedgerPdfUninstallEntries).Count -eq 0
+  -not (Test-Path -LiteralPath $appExe) -and -not (Test-Path -LiteralPath $bundledTesseract) -and @(Get-LedgerPdfUninstallEntries).Count -eq 0
 }
 
 Write-Host 'Windows installer registration and uninstall lifecycle: OK'
