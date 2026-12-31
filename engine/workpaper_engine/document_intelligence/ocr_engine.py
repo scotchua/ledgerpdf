@@ -372,10 +372,17 @@ def available_ocr_backends(*, onnx_model_path: str | None = None) -> list[dict[s
     tess = _find_tesseract_exe()
     tess_langs: list[str] = []
     if tess:
-        # Ours names the data folder in UTF-8 on the first line, whatever the PC's own encoding is.
-        decoding = {"encoding": "utf-8", "errors": "replace"} if bundled_tesseract.ours_only() else {}
+        ours = {}
+        if bundled_tesseract.ours_only():
+            ours = {
+                # The first line names the data folder in UTF-8, whatever the PC's own encoding is.
+                "encoding": "utf-8",
+                "errors": "replace",
+                # Tesseract looks at this folder even when told another one, and it can be on a drive that no longer answers.
+                "env": {key: value for key, value in os.environ.items() if key.upper() != "TESSDATA_PREFIX"},
+            }
         r = subprocess.run(
-            [tess, *bundled_tesseract.data_args(), "--list-langs"], capture_output=True, text=True, timeout=10, **decoding
+            [tess, *bundled_tesseract.data_args(), "--list-langs"], capture_output=True, text=True, timeout=10, **ours
         )
         if r.returncode == 0:
             tess_langs = [ln.strip() for ln in r.stdout.splitlines()[1:] if ln.strip()]

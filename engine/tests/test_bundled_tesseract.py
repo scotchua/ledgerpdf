@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
 import sys
+from hashlib import sha256
+from pathlib import Path
 
 import pytest
 from PIL import Image
@@ -39,6 +42,8 @@ def packaged(pc, tmp_path, monkeypatch):
     (own / "tessdata" / "configs").mkdir(parents=True)
     for name in ("tesseract.exe", *(f"tessdata/{data}" for data in bundled_tesseract.DATA)):
         (own / name).write_bytes(b"")
+    # Empty stand-ins for the shipped files.
+    monkeypatch.setattr(bundled_tesseract, "DATA", dict.fromkeys(bundled_tesseract.DATA, sha256(b"").hexdigest()))
     monkeypatch.setattr(sys, "executable", str(own.parent / "workpaper-engine.exe"))
     monkeypatch.setattr(bundled_tesseract, "ours_only", lambda: True)
     return own
@@ -56,6 +61,22 @@ def test_a_damaged_copy_is_never_replaced_by_another(packaged, find, lost):
     shutil.rmtree(gone) if gone.is_dir() else gone.unlink()
     assert find() is None
     assert ocr._tesseract_available() is False
+
+
+@pytest.mark.parametrize("find", FINDERS)
+@pytest.mark.parametrize("name", bundled_tesseract.DATA)
+def test_a_file_that_is_not_the_one_we_shipped_counts_as_damaged(packaged, find, name):
+    assert find()
+    (packaged / "tessdata" / name).write_bytes(b"another version, or half a file")
+    assert find() is None
+    (packaged / "tessdata" / name).write_bytes(b"")
+    assert find()
+
+
+def test_the_models_expected_are_the_ones_the_build_downloads():
+    pins = json.loads((Path(__file__).parents[2] / "app/scripts/lib/tesseract-sources.json").read_text())
+    models = {name: digest for name, digest in bundled_tesseract.DATA.items() if name.endswith(".traineddata")}
+    assert models == {pin["name"]: pin["sha256"] for pin in pins["data"]}
 
 
 def test_a_damaged_copy_says_to_reinstall(packaged, monkeypatch):
@@ -102,8 +123,7 @@ def test_every_command_names_our_data_even_if_it_has_just_gone(packaged, monkeyp
     for command, env in commands(monkeypatch, tmp_path):
         assert os.path.dirname(command[0]) == str(packaged.resolve()) or os.path.dirname(command[0]) == str(packaged)
         assert command[1:3] == ["--tessdata-dir", str(packaged.resolve() / "tessdata")]
-        # The list of languages keeps the whole environment; --tessdata-dir goes first there too.
-        assert env is None or "TESSDATA_PREFIX" not in env
+        assert "TESSDATA_PREFIX" not in env
 
 
 def test_elsewhere_commands_and_data_are_as_they_were(pc, monkeypatch, tmp_path):

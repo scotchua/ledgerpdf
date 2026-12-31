@@ -13,10 +13,18 @@ from __future__ import annotations
 
 import sys
 from collections.abc import Callable
+from functools import lru_cache
+from hashlib import sha256
 from pathlib import Path
 
-# Everything the program reads. build-tesseract.mjs refuses a build without them.
-DATA = ("eng.traineddata", "osd.traineddata", "configs/tsv")
+# Everything the program reads, with the SHA-256 it shipped with. The models are
+# the ones pinned in app/scripts/lib/tesseract-sources.json. A repair or a copied
+# folder can leave another version under the same name.
+DATA = {
+    "eng.traineddata": "7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2",
+    "osd.traineddata": "9cf5d576fcc47564f11265841e5ca839001e7e6f38ff7f7aacf46d15a96b00ff",
+    "configs/tsv": "59d079bb75d8b3d7c839a3564580cb559e362c93a9d70f234e421c0c3e767e04",
+}
 
 DAMAGED = "LedgerPDF's own Tesseract is missing or damaged. Reinstall LedgerPDF to read scans"
 
@@ -29,12 +37,27 @@ def _folder() -> Path:
     return Path(sys.executable).resolve().parent / "tesseract"
 
 
+@lru_cache(maxsize=16)
+def _digest(file: str, _size: int, _changed: int) -> str:
+    return sha256(Path(file).read_bytes()).hexdigest()
+
+
+def _as_shipped(name: str) -> bool:
+    file = _folder() / "tessdata" / name
+    try:
+        now = file.stat()
+        # Read again only when the file has changed: this runs for every page.
+        return _digest(str(file), now.st_size, now.st_mtime_ns) == DATA[name]
+    except OSError:
+        return False
+
+
 def find(otherwise: Callable[[], str | None]) -> str | None:
     """The Tesseract to run. ``otherwise`` finds one where none is bundled."""
     if not ours_only():
         return otherwise()
     exe = _folder() / "tesseract.exe"
-    complete = exe.is_file() and all((_folder() / "tessdata" / name).is_file() for name in DATA)
+    complete = exe.is_file() and all(_as_shipped(name) for name in DATA)
     return str(exe) if complete else None
 
 

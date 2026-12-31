@@ -109,7 +109,7 @@ function safeSearchableEngineError(reason: unknown): ExtractUserError {
   switch (code) {
     case 'SEARCHABLE_SOURCE_CHANGED': return refuse('The selected PDF changed. Choose it again before making a searchable copy.')
     case 'SEARCHABLE_OUTPUT_EXISTS': return refuse('That destination already exists. Choose a new PDF filename.')
-    case 'SEARCHABLE_NO_BACKEND': return refuse('The program that reads scanned pages is missing or damaged. On Windows, reinstall LedgerPDF. On other computers, install Tesseract.')
+    case 'SEARCHABLE_NO_BACKEND': return refuse('The chosen program for reading scanned pages is not available on this computer. Choose another one. If it is Tesseract, reinstall LedgerPDF on Windows, or install Tesseract on other computers.')
     case 'SEARCHABLE_NO_TEXT': return refuse('No readable words were found on this page. Try another scanned page.')
     case 'SEARCHABLE_ALREADY_SEARCHABLE': return refuse('This page already has native searchable text. Choose a scanned page.')
     case 'SEARCHABLE_UNSUPPORTED_PDF': return refuse('This PDF cannot safely receive a searchable copy. Choose an ordinary saved PDF.')

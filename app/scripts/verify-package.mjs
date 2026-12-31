@@ -1,4 +1,4 @@
-import { access, copyFile, cp, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm } from 'node:fs/promises'
+import { access, copyFile, cp, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { constants } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -174,8 +174,9 @@ if (inspectOnly) {
 // pages, same limits, and a missing OCR engine is a failure here too.
 {
   const engine = path.join(resources, 'engine', process.platform === 'win32' ? 'workpaper-engine.exe' : 'workpaper-engine')
-  const measure = (env, extra = []) => spawnSync(process.execPath,
-    [path.join(appDir, 'scripts', 'verify-ocr-accuracy.mjs'), '--engine', engine, ...extra], { stdio: 'inherit', env }).status
+  const measured = (env, extra, stdio) => spawnSync(process.execPath,
+    [path.join(appDir, 'scripts', 'verify-ocr-accuracy.mjs'), '--engine', engine, ...extra], { stdio, env, encoding: 'utf8' })
+  const measure = (env) => measured(env, [], 'inherit').status
   const env = { ...process.env }
   let decoys
   try {
@@ -193,21 +194,34 @@ if (inspectOnly) {
         if (['PATH', 'WPT_TESSERACT', 'TESSDATA_PREFIX', 'PROGRAMFILES', 'PROGRAMFILES(X86)'].includes(key.toUpperCase())) delete env[key]
       }
       Object.assign(env, { PATH: `${decoys};${system}`, WPT_TESSERACT: decoy, TESSDATA_PREFIX: decoys })
-      // With its own copy missing or damaged, each way of reading must fail, even
+      // With its own copy missing, damaged or changed, each way of reading must fail, even
       // though PATH and every setting lead to a complete copy that works.
       const working = path.join(decoys, 'working')
       await cp(own, working, { recursive: true })
+      await checkBundledTesseract(working)
       const tempting = { ...env, PATH: `${working};${system}`, WPT_TESSERACT: path.join(working, 'tesseract.exe'), TESSDATA_PREFIX: path.join(working, 'tessdata') }
-      for (const lost of [own, path.join(own, 'tessdata', 'osd.traineddata')]) {
-        const away = `${lost}-away`
-        await rename(lost, away)
+      const model = (name) => path.join(own, 'tessdata', name)
+      for (const [what, file, change] of [
+        ['Tesseract folder missing', own],
+        ['orientation data missing', model('osd.traineddata')],
+        ['orientation data cut short', model('osd.traineddata'), (bytes) => bytes.subarray(0, bytes.length / 2)],
+        ['English data from another version', model('eng.traineddata'), (bytes) => Buffer.concat([bytes, Buffer.from([0])])]
+      ]) {
+        const away = `${file}-away`
+        await rename(file, away)
         try {
+          if (change) await writeFile(file, change(await readFile(away)))
           for (const run of ['page-reading:tesseract', 'scan-review:tesseract']) {
-            console.log(`Without its own ${path.basename(lost)}, ${run} has to fail:`)
-            if (measure(tempting, ['--run', run]) !== 1) throw new Error(`The packaged engine used another Tesseract (${run})`)
+            const { status, stdout, stderr } = measured(tempting, ['--run', run], 'pipe')
+            // Not just any failure: the engine has to say that it has no program to read with.
+            if (status !== 1 || !/no OCR backend|NO_OCR_BACKEND/.test(`${stdout}${stderr}`)) {
+              throw new Error(`The packaged engine did not refuse (${what}, ${run}):\n${stdout}\n${stderr}`)
+            }
+            console.log(`${what}: ${run} refused to read`)
           }
         } finally {
-          await rename(away, lost)
+          if (change) await rm(file, { force: true })
+          await rename(away, file)
         }
       }
     }
