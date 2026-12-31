@@ -7,19 +7,35 @@
  * file LedgerPDF writes. That keeps the shipped access boundary honest while
  * preventing a test from reading or changing the developer's real approvals.
  */
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { lstatSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import os from 'node:os'
 import path from 'node:path'
 
-export function isolatedAgentAccess(base, roots = []) {
+function temporaryProfile(base) {
+  const root = process.env.WPT_TEST_PROFILE_ROOT
+  if (root !== undefined) {
+    if (!path.isAbsolute(root)) throw new Error('Use an absolute test profile root')
+    const info = lstatSync(path.resolve(root))
+    if (!info.isDirectory() || (process.platform !== 'win32' &&
+        (info.uid !== process.getuid() || (info.mode & 0o077) !== 0))) {
+      throw new Error('Use a private, owned test profile directory')
+    }
+    return mkdtempSync(path.resolve(root) + path.sep)
+  }
+
   // Unix-domain sockets have a short platform limit (about 104 bytes on
   // macOS), so nesting the fake home under the repository makes live tests
   // fail before the product is reached. Hash the descriptive caller path into
   // a short temp profile; separate call sites still remain isolated.
   const key = createHash('sha256').update(path.resolve(base)).digest('hex').slice(0, 10)
   const tempRoot = process.platform === 'win32' ? os.tmpdir() : '/tmp'
-  const profile = path.join(tempRoot, `wpt-a-${key}`)
+  return path.join(tempRoot, `wpt-a-${key}`)
+}
+
+export function isolatedAgentAccess(base, roots = []) {
+  // Callers dispose of HOME's parent. Keep it private to this invocation.
+  const profile = temporaryProfile(base)
   const home = path.join(profile, 'home')
   const appData = path.join(profile, 'appdata')
   const xdg = path.join(profile, 'xdg')
