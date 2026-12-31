@@ -74,6 +74,9 @@ struct ReaderView: View {
     private let noteTestDestination: URL?
     @State private var pdf: LocalPDF?
     @State private var tape = CalculatorTape()
+    @State private var binder: ReviewBinder?
+    @State private var showingBinder = false
+    @AccessibilityFocusState private var binderButtonFocused: Bool
     @StateObject private var drafts = ReaderDrafts()
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var textSize
@@ -257,7 +260,34 @@ struct ReaderView: View {
             .navigationTitle("PDF reader")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        guard !presentationBusy, pdf != nil else { return }
+                        pageEntryFocused = false
+                        showingBinder = true
+                    } label: {
+                        Label("Binder", systemImage: "books.vertical")
+                            .labelStyle(.titleAndIcon)
+                            .frame(minHeight: 44)
+                    }
+                    .disabled(pdf == nil || presentationBusy)
+                    .keyboardShortcut("b", modifiers: [.command, .shift])
+                    .accessibilityIdentifier("reader.binder")
+                    .accessibilityFocused($binderButtonFocused)
+                }
                 #if DEBUG
+                if ProcessInfo.processInfo.arguments.contains("--reader-binder-gates"),
+                   ProcessInfo.processInfo.arguments.contains("--reader-tape-fixture"),
+                   let folder = initialDocument?.deletingLastPathComponent() {
+                    ToolbarItem(placement: .principal) {
+                        HStack {
+                            Button("Swap") { open(folder.appendingPathComponent("Second/Statement.pdf")) }
+                                .accessibilityIdentifier("gate.replace")
+                            Button("Fail") { open(folder.appendingPathComponent("Missing.pdf")) }
+                                .accessibilityIdentifier("gate.failed")
+                        }
+                    }
+                }
                 // Reuse the title area so the width selector does not take
                 // a row of working height away from the production layout.
                 if matrix && !testingTape {
@@ -303,7 +333,7 @@ struct ReaderView: View {
                     .accessibilityIdentifier("reader.open")
                 }
             }
-            .alert("Discard this session’s tape?", isPresented: $confirmReplacement, presenting: pendingReplacement) { candidate in
+            .alert(binder == nil ? "Discard this session’s tape?" : "Discard binder and live tape?", isPresented: $confirmReplacement, presenting: pendingReplacement) { candidate in
                 Button("Keep current PDF", role: .cancel) {
                     if candidate.request == openSequence { pendingReplacement = nil }
                 }
@@ -313,7 +343,11 @@ struct ReaderView: View {
                     }
                 }
             } message: { candidate in
-                Text("Open \(candidate.name)? This will remove all tape entries and unsaved input. The original PDF stays unchanged.")
+                if binder != nil {
+                    Text("Opening \(candidate.name) will permanently discard this window’s binder, history and live tape. Saved tape drafts do not contain binder work.")
+                } else {
+                    Text("Open \(candidate.name)? This will remove all tape entries and unsaved input. The original PDF stays unchanged.")
+                }
             }
             .fileImporter(isPresented: $showingImporter, allowedContentTypes: [.pdf]) { result in
                 switch result {
@@ -494,6 +528,17 @@ struct ReaderView: View {
                                 ? "Highlighted copy saved as \(result.url.lastPathComponent). A temporary file may remain in the chosen folder."
                                 : "Highlighted copy saved as \(result.url.lastPathComponent)."
                         })
+                }
+            }
+            .sheet(isPresented: $showingBinder, onDismiss: { binderButtonFocused = true }) {
+                if let pdf {
+                    BinderPanel(binder: $binder, pdf: pdf, tape: tape, initialIndex: currentPageIndex) { index in
+                        guard self.pdf === pdf, showingBinder else { return }
+                        showingBinder = false
+                        showingFind = false
+                        closeOutline(restoreFocus: false)
+                        navigate(pdf.go(toPage: index, from: visibleViewport(in: pdf)), in: pdf)
+                    }
                 }
             }
             .sheet(isPresented: Binding(get: { drafts.presented }, set: { open in
@@ -1199,6 +1244,8 @@ struct ReaderView: View {
     }
 
     private func install(_ opened: LocalPDF, name: String) {
+        binder = nil
+        showingBinder = false
         showingFooting = false
         footingFocusDocument = nil
         footingFocusTarget = nil
@@ -1246,7 +1293,7 @@ struct ReaderView: View {
         opening || showingImporter || confirmReplacement || pendingReplacement != nil ||
             showingLabels || showingFooting || showingInk || showingComments ||
             pageLinksRequest != nil || outlineSheet || showingNoteDraft ||
-            highlightRequest != nil || noteBusy || noteChecking || drafts.presented || drafts.busy
+            highlightRequest != nil || noteBusy || noteChecking || drafts.presented || drafts.busy || showingBinder
     }
 
     private var tapeCanBeSaved: Bool { tape.hasWork || tape.editing || tape.problem != nil }
@@ -1311,7 +1358,7 @@ struct ReaderView: View {
                         message = "This PDF has no pages to read."
                         return
                     }
-                    if tape.hasWork {
+                    if tapeCanBeSaved || binder != nil {
                         pendingReplacement = Replacement(document: opened, name: url.lastPathComponent, request: request)
                         confirmReplacement = true
                     } else {

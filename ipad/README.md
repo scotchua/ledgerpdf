@@ -231,3 +231,19 @@ text line, original page labels, keyboard navigation and visible highlights.
 `NoteUITests` checks a Unicode sticky note on a rotated, zoomed page, the
 accessible placement action, cancellation, and refusal of protected or
 changed sources. Recopy the three note fixtures before repeating these tests.
+
+### Review Binder simulation
+
+Open a synthetic PDF and choose **Binder** (Shift–Command–B). Create a review
+from the open pages. In **Preparer**, mark pages, add comments and attach
+named snapshots of committed calculator entries. Changing the live tape leaves
+existing snapshots alone. Switch to **Reviewer** with the role button to raise
+findings. In **Queue**, the preparer submits a correction and the reviewer
+returns or resolves it. Reviewers sign each page explicitly. Reopening a
+finding or changing page evidence removes the affected sign-off.
+
+This is a single-window role simulation. Closing the panel preserves the
+review in memory. Replacing the PDF or ending the session loses it. Protected
+calculator drafts exclude all binder work. The simulation provides no identity
+verification, durable approvals, collaboration or PDF export. See the
+[synthetic review checks](Tests/Binder/README.md) for scope and limitations.

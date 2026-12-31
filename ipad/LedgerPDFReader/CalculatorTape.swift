@@ -28,7 +28,7 @@ struct TapeSource: Equatable, Sendable {
 }
 
 /// A single window's scratch work. The reader decides when to save a snapshot.
-struct CalculatorTape {
+struct CalculatorTape: Equatable {
     struct Line: Identifiable, Equatable {
         let id: UUID
         var cents: Int64
@@ -99,6 +99,19 @@ struct CalculatorTape {
     // The binding outlives edits and undo, so this also covers links found only in history.
     func matchesSourceBinding(sessionID: UUID, digest: String) -> Bool {
         sourceBinding == nil || sourceBinding == SourceBinding(sessionID: sessionID, digest: digest)
+    }
+
+    /// Review snapshots capture committed evidence only. A draft continues to
+    /// carry the original input, editing target and Undo history.
+    func committedForReview() -> Self? {
+        guard !editing, issue == nil, calculated != nil,
+              case let .success(checked) = Self.recalculate(ledger) else { return nil }
+        var snapshot = Self()
+        snapshot.ledger = checked
+        if checked.statedSource != nil || checked.lines.contains(where: { $0.source != nil }) {
+            snapshot.sourceBinding = sourceBinding
+        }
+        return snapshot
     }
 
     // ASCII only. Validate before converting, including the asymmetric Int64 minimum.
