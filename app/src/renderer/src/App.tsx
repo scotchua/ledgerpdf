@@ -12,7 +12,9 @@ import { BinderFindPanel } from './components/BinderFindPanel'
 import { EditCopyWorkspace } from './components/EditCopyWorkspace'
 import { NativeEditorWorkspace, type DocumentEdit } from './components/NativeEditor/NativeEditorWorkspace'
 import { binderPageOriginal, openDocumentPage, reboundPageChoice } from './edit-copy-original'
-import { appliedRecognitionCounts, documentFileName, firstSaveName, OCR_PROGRAM_MISSING } from '../../shared/document-edit'
+import {
+  appliedRecognitionCounts, documentFileName, firstSaveName, OCR_PROGRAM_MISSING, type SaveOverOriginalResult
+} from '../../shared/document-edit'
 import type { EditCopyOriginalRequest } from '../../shared/edit-copy'
 import { NativeNoteWorkspace } from './components/NativeNoteWorkspace'
 import { CommentReplyWorkspace } from './components/CommentReplyWorkspace'
@@ -3028,13 +3030,13 @@ export default function App(): React.JSX.Element {
           revision !== liveRevision.current || documentId !== liveDocumentId.current ||
           session !== liveRefs.current.session || binderPath !== liveRefs.current.binderPath ||
           pageCounts !== pageCountsRef.current || includeTapeVariance !== includeTapeVarianceRef.current
+        const ticket = crypto.randomUUID()
         if (out && !over) {
-          const answer = await window.wpt.askReplace(out)
+          const answer = await window.wpt.askReplace(out, ticket)
           if (answer === 'cancel') return setStatus(`Nothing was saved. ${baseName(out)} was not changed.`)
           if (changedMeanwhile()) return setStatus('The binder changed while you were answering. Review it and save again.')
           if (answer === 'copy') out = null
         }
-        const ticket = out && !over ? undefined : crypto.randomUUID()
         if (!out) {
           const name = binderPath ? `${baseName(binderPath).replace(/\.pdf$/i, '')} (editable copy).pdf`
             : firstSaveName(binderStem, [...(openedOriginal ? [openedOriginal.path] : []),
@@ -3053,9 +3055,11 @@ export default function App(): React.JSX.Element {
         }
         // Picking the original in a Save window is not asking for this. Main refuses that name.
         const replaced = over ? openedOriginal : null
-        if (replaced && ticket) {
+        if (replaced) {
           const { sha256 } = replaced
           const answer = await window.wpt.saveOverOriginal(out, sha256, ticket, originalPagesKept(session, sha256))
+            .catch((): SaveOverOriginalResult => ({ ok: false,
+              error: 'LedgerPDF could not prepare the save. Check the free space on this computer. Your work is still open.' }))
           if (!answer.ok) {
             return setStatus(answer.cancelled ? 'Nothing was saved. The original was not changed.' : `Nothing was saved. ${answer.error}`)
           }

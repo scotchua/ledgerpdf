@@ -699,9 +699,20 @@ def save_asks(root):
         status(page, 'Nothing was saved. Rent.pdf was not changed.')
         page.wait_for_timeout(1000)
         assert digest(source) == saved, 'a plain Save replaced the original without a yes'
+    # The app cannot write its list of private files. Save over original says so, and changes nothing.
     source.unlink()
     make_source(source)
     before = digest(source)
+    with hidden_electron(APP, None, profile, {
+        'WPT_DEV_OPEN': str(source), 'WPT_DEV_SAVE_OVER_RESPONSE': 'replace',
+    }) as page:
+        wait_open(page)
+        block = profile / 'document-edits.json.next'
+        block.mkdir()
+        save_over(page)
+        status(page, 'Nothing was saved. LedgerPDF could not prepare the save.')
+        assert digest(source) == before
+        block.rmdir()
     with hidden_electron(APP, None, profile, {
         'WPT_DEV_OPEN': str(source), 'WPT_DEV_REPLACE_RESPONSE': 'copy',
         'WPT_DEV_BINDER_SAVE_SEQUENCE': json.dumps([str(copy), str(other)]),

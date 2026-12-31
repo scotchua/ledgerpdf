@@ -183,10 +183,14 @@ def _recognize(page, name, read):
             bitmap.close()
     except Exception as exc:
         _refuse('PAGE_FAILED', f'This page could not be drawn for reading: {type(exc).__name__}.')
-    with tempfile.TemporaryDirectory() as tmp:
-        png = Path(tmp) / 'page.png'
-        image.save(png)
-        raw, problem = read(str(png))
+    try:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            png = Path(tmp) / 'page.png'
+            image.save(png)
+            raw, problem = read(str(png))
+    except OSError as exc:
+        # A full drive costs this page, not the ones already read.
+        _refuse('WRITE_FAILED', f'The picture of this page could not be stored for reading: {type(exc).__name__}.')
     if problem:
         _refuse('NO_BACKEND' if problem == ocr.NOT_INSTALLED else 'READ_FAILED',
                 f'{name} could not read this page: {problem[:160]}')
@@ -223,7 +227,7 @@ def _why_unread(problems):
     codes = {problem.split(':')[0].replace('SEARCHABLE_', '', 1) for problem in problems}
     if codes <= {'NO_BACKEND'}:
         return 'NO_BACKEND'
-    return next((code for code in ('READ_FAILED', 'PAGE_FAILED') if code in codes), 'NO_TEXT')
+    return next((code for code in ('READ_FAILED', 'WRITE_FAILED', 'PAGE_FAILED') if code in codes), 'NO_TEXT')
 
 
 def _preview_id(digest, index, backend, words):
@@ -628,6 +632,8 @@ def searchable_copy_batch(command):
                 return nothing_yet()
             if 'READ_FAILED' in codes:
                 _refuse('READ_FAILED', 'The local OCR program failed or took too long on the scanned pages.')
+            if 'WRITE_FAILED' in codes:
+                _refuse('WRITE_FAILED', 'The pictures of the scanned pages could not be stored for reading.')
             if codes == {'ALREADY_SEARCHABLE'}:
                 _refuse('ALREADY_SEARCHABLE', 'Every page already has searchable text.')
             _refuse('NO_TEXT', 'No text could be read on the scanned pages.')

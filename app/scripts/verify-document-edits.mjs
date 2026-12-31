@@ -382,6 +382,7 @@ pdf.save(${JSON.stringify(original)})`])
       const second = await working.scratch()
       await mkdir(path.join(second, 'tmp1'))
       await writeFile(path.join(second, 'tmp1', 'page.png'), 'a page')
+      assert.equal(working.pending(), true, 'quitting waits for a run that is only a preview')
       await working.dropScratch(first)
       assert.deepEqual(scratches(), [path.basename(second)])
       const outside = path.join(root, `scratch-${randomUUID()}`)
@@ -394,8 +395,17 @@ pdf.save(${JSON.stringify(original)})`])
       assert.ok(existsSync(path.join(outside, 'theirs.txt')), 'a link is never followed')
       assert.ok(existsSync(path.join(folder, 'scratch-notes')))
       for (const one of scratches()) await rm(path.join(folder, one), { recursive: true })
+      const last = await working.scratch()
       await working.quitCleanup()
+      assert.deepEqual([existsSync(last), working.pending()], [false, false], 'quitting deletes what a stopped run left')
       await assert.rejects(working.scratch(), /closing/)
+      // A name that could not be listed leaves nothing to clean up.
+      const full = make()
+      await mkdir(`${ledger}.next`)
+      await assert.rejects(full.create(original))
+      await assert.rejects(full.snapshot(original, originalSha))
+      await rm(`${ledger}.next`, { recursive: true })
+      assert.equal(full.pending(), false)
     }
 
     {
@@ -412,7 +422,8 @@ pdf.save(${JSON.stringify(original)})`])
 
     // A full drive is explained without a path or a code.
     for (const raw of ["ENOSPC: no space left on device, open '/Users/a/Library/x.json.next'", 'ENOSPC: no space left on device, write',
-      'OSError: [Errno 28] No space left on device']) assert.equal(main.plainError(new Error(raw), 'plain'), 'plain')
+      'OSError: [Errno 28] No space left on device', 'EIO: i/o error, write', 'E2BIG: argument list too long, spawn']) assert.equal(main.plainError(new Error(raw), 'plain'), 'plain')
+    assert.equal(main.plainError('EIN: the number on this form is missing.', 'x'), 'EIN: the number on this form is missing.')
     assert.equal(main.plainError(main.EDITS_FOLDER_UNUSABLE, 'x'), main.EDITS_FOLDER_UNUSABLE)
 
     if (process.platform !== 'win32') {

@@ -386,6 +386,8 @@ const knownBinderBytes = new Map<string, string>()
 interface SaveAsAsk { ticket: string; windowId: number }
 let latestAsk: SaveAsAsk | undefined
 /** The version on disk the person agreed to replace in that Save As. */
+let saveYes: (SaveAsAsk & { output: string }) | undefined
+const SAVE_UNANSWERED = 'LedgerPDF did not get a yes to replacing this file, so nothing was saved. Save again.'
 let agreedReplacement: (SaveAsAsk & { output: string; sha256: string }) | undefined
 /**
  * What was at the name picked for a copy to send: the bytes the person agreed
@@ -1789,9 +1791,17 @@ function registerIpc(): void {
    * holds the bytes that were opened.
    */
   // A plain Save never replaces a file by itself, however often the person has saved it. The default is a separate copy.
-  ipcMain.handle('binder:askReplace', async (_e, binder: unknown): Promise<ReplaceAnswer> => {
+  ipcMain.handle('binder:askReplace', async (_e, binder: unknown, ticket: unknown): Promise<ReplaceAnswer> => {
     assertTrustedIpc(_e)
     const target = assertAllowed(allowedOutputs, binder, 'output path')
+    if (typeof ticket !== 'string' || !ticket) throw new Error('refused: invalid save request')
+    saveYes = undefined
+    const answer = await askReplace(_e, target)
+    // The yes is for this one save. The export refuses to replace an open binder without it.
+    if (answer === 'replace') saveYes = { ticket, windowId: _e.sender.id, output: target }
+    return answer
+  })
+  const askReplace = async (_e: IpcMainInvokeEvent, target: string): Promise<ReplaceAnswer> => {
     if (!existsSync(target)) return 'replace'
     // A hidden test has nobody to answer. One that is about this question sets the answer.
     if (isDev && backgroundTest) {
@@ -1808,7 +1818,7 @@ function registerIpc(): void {
     }
     const { response } = await (window ? dialog.showMessageBox(window, question) : dialog.showMessageBox(question))
     return response === 0 ? 'copy' : response === 1 ? 'replace' : 'cancel'
-  })
+  }
 
   ipcMain.handle('document:saveOverOriginal', async (_e, original: unknown, sha256: unknown, ticket: unknown, kept: unknown):
   Promise<SaveOverOriginalResult> => {
@@ -1850,7 +1860,7 @@ function registerIpc(): void {
     const response = scripted ? (scripted === 'replace' ? 1 : 0)
       : (await (window ? dialog.showMessageBox(window, question) : dialog.showMessageBox(question))).response
     if (response !== 1) return { ok: false, cancelled: true }
-    const snapshot = await documentEdits.snapshot(target, sha256)
+    const snapshot = await documentEdits.snapshot(target, sha256).catch(() => undefined)
     if (!snapshot) {
       return await sha256OfFile(target) !== sha256 ? changed
         : { ok: false, error: 'LedgerPDF could not prepare the save. Check the free space on that drive.' }
@@ -1868,6 +1878,8 @@ function registerIpc(): void {
     // The yes ends with this attempt, whether or not it gets as far as writing.
     const agreed = agreedReplacement
     agreedReplacement = undefined
+    const yes = saveYes
+    saveYes = undefined
     if (typeof spec !== 'object' || spec === null) {
       return { ok: false, error: 'bad spec' }
     }
@@ -1881,6 +1893,11 @@ function registerIpc(): void {
       return { ok: false, error: 'Invalid flatten setting.' }
     }
     const retain = s.session != null && !s.flatten
+    const answered = (one: SaveAsAsk & { output: string } | undefined): boolean =>
+      one !== undefined && one.ticket === ticket && one.windowId === _e.sender.id && one.output === output
+    if (retain && knownBinderBytes.has(output) && existsSync(output) && !answered(agreed) && !answered(yes)) {
+      return { ok: false, error: SAVE_UNANSWERED }
+    }
     const picked = retain ? undefined : copyDestinations.get(output)
     if (!retain && picked === undefined) return { ok: false, error: DESTINATION_UNREAD }
     // Nothing above waits, so the window cannot close or reopen this binder unseen.

@@ -650,7 +650,7 @@ const api = {
    * the same `ticket`, and read the old bytes from `snapshot` from now on.
    * `kept` are the original's pages (0-based) still in the document.
    */
-  askReplace: (binder: string): Promise<ReplaceAnswer> => ipcRenderer.invoke('binder:askReplace', binder),
+  askReplace: (binder: string, ticket: string): Promise<ReplaceAnswer> => ipcRenderer.invoke('binder:askReplace', binder, ticket),
   saveOverOriginal: (original: string, sha256: string, ticket: string, kept: number[]): Promise<SaveOverOriginalResult> =>
     ipcRenderer.invoke('document:saveOverOriginal', original, sha256, ticket, kept),
   setDirty: (dirty: boolean, workspaceDirty: boolean): void => ipcRenderer.send('session:setDirty', dirty, workspaceDirty),

@@ -589,6 +589,31 @@ def test_in_place_a_page_that_cannot_take_text_does_not_end_the_run(tmp_path, mo
         assert str(pdf.pages[bad].obj.Resources.Font[target.FONT_NAME].BaseFont) == '/Courier'
 
 
+def test_in_place_a_full_drive_costs_only_the_pages_it_stopped(tmp_path, monkeypatch):
+    source, output = tmp_path/'source.pdf', tmp_path/'out.pdf'
+    _multi_fixture(source, 3)
+    recognize, save, calls = target._recognize, Image.Image.save, []
+
+    def full(self, fp, *args, **kwargs):
+        if Path(str(fp)).name != 'page.png':
+            return save(self, fp, *args, **kwargs)
+        calls.append(fp)
+        if len(calls) > 1:
+            raise OSError(28, 'No space left on device')
+        return save(self, fp, *args, **kwargs)
+    monkeypatch.setattr(Image.Image, 'save', full)
+
+    def read(*args):
+        recognize(args[0], 'test', lambda png: ([{'t': 'Total', 'conf': 90, 'box': (.1, .1, .2, .2)}], None))
+        return _words(*args)
+    result = _in_place(monkeypatch, source, output, read)
+    assert len(result['pages']) == 1 and output.exists()
+    assert {entry['code'] for entry in result['skipped']} == {'WRITE_FAILED'}
+    calls[:] = ['already full']
+    with pytest.raises(target.SearchableRefusal, match='SEARCHABLE_WRITE_FAILED'):
+        _in_place(monkeypatch, source, tmp_path/'none.pdf', read)
+
+
 def test_in_place_keeps_what_it_read_when_time_runs_out(tmp_path, monkeypatch):
     source, output = tmp_path/'open.pdf', tmp_path/'out.pdf'
     _multi_fixture(source, 4)

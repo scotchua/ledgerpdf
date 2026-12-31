@@ -111,6 +111,8 @@ export class DocumentEdits {
   private shown = new Set<string>()
   /** Files the engine has not finished. Deleting one now would only let it come back. */
   private readonly writing = new Set<string>()
+  /** Working folders of engine runs that are still there. */
+  private readonly scratches = new Set<string>()
   /** True once a committed quit has started cleaning up private files. */
   private quitting = false
   /** The open document has work that no save or autosave holds. */
@@ -136,7 +138,7 @@ export class DocumentEdits {
 
   /** Whether anything is left that has to be cleaned up before the app may quit. */
   pending(): boolean {
-    return this.unsaved !== undefined || [...this.entries.keys()].some((file) => !this.replaced.has(file))
+    return this.unsaved !== undefined || this.scratches.size > 0 || [...this.entries.keys()].some((file) => !this.replaced.has(file))
   }
 
   /** The folder, made if it is missing. A link in its place would lead somewhere the app does not own. */
@@ -189,7 +191,15 @@ export class DocumentEdits {
     this.entries.set(target, { origin: this.entries.get(from)?.origin ?? from })
     this.inUse.add(target)
     this.writing.add(target)
-    await this.write()
+    try {
+      await this.write()
+    } catch (error) {
+      // Nothing was made, so there is nothing to clean up later.
+      this.entries.delete(target)
+      this.inUse.delete(target)
+      this.writing.delete(target)
+      throw error
+    }
     return target
   }
 
@@ -202,13 +212,19 @@ export class DocumentEdits {
     if (this.quitting) throw new Error('LedgerPDF is closing.')
     const dir = path.join(await this.home(), `scratch-${randomUUID()}`)
     await mkdir(dir, { mode: 0o700 })
+    this.scratches.add(dir)
     return dir
   }
 
   /** Delete such a folder. A program that was just stopped may hold a file in it a moment longer. */
   async dropScratch(dir: string): Promise<void> {
-    if (!SCRATCH.test(path.basename(dir)) || !(await isPlainFolder(dir))) return
-    await rm(dir, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 }).catch(() => {})
+    if (!SCRATCH.test(path.basename(dir))) return
+    if (!(await isPlainFolder(dir))) {
+      this.scratches.delete(dir)
+      return
+    }
+    await rm(dir, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 })
+      .then(() => this.scratches.delete(dir), () => {})
   }
 
   /** Call once the engine has written the file. */
@@ -304,6 +320,7 @@ export class DocumentEdits {
   async quitCleanup(): Promise<void> {
     this.quitting = true
     await Promise.resolve(this.options.stopWriters?.()).catch(() => {})
+    await Promise.all([...this.scratches].map((dir) => this.dropScratch(dir)))
     this.writing.clear()
     await this.keepOnly([])
   }
