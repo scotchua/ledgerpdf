@@ -14,11 +14,20 @@ Versioning once a stable compatibility promise is published.
   the copy again before you share it.** Now, when a match is part of a
   picture or cannot be shown to be gone, the whole copy is rebuilt as new page
   pictures with the words blacked out. Nothing from the old file is carried over,
-  so that copy has no searchable text, links, bookmarks or attached files until
-  you run OCR on it. Pages with a match are read again before the copy is saved,
-  and the report names pages to look at yourself, including pictures that were
-  never searched. Other files keep their real text.
+  so that copy has no links, bookmarks or attached files, and no searchable text
+  until you run OCR on it. When OCR is available, pages with a match are read
+  before and after, and a number that can still be read stops the save. The report
+  names pages to look at yourself, including pictures that were never searched
+  and scans where some print could not be read. Other files keep their real text.
   **Redact a PDF copy**, where you draw the areas, was not affected.
+- **Redacting text now searches form boxes, stamps and notes.** Before, a number
+  that was only typed in a form box was not found, stayed in the copy, and the
+  copy was reported as clean. **Check any filled form you redacted this way.** A
+  form box with a match is blacked out whole, and the copy is rebuilt as pictures.
+- Searching for text to redact also finds capitals and small letters alike,
+  numbers with the special dashes Word uses, numbers printed one digit to a box or
+  split over several form boxes, and numbers a scan was read slightly wrong. It no
+  longer stops after 500 matches.
 
 ### Added
 

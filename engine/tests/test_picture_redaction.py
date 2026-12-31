@@ -17,6 +17,7 @@ from workpaper_engine import ocr, picture_redaction
 from workpaper_engine.text_redaction import TextRedactionRefusal, redact_sensitive_text, search_sensitive_text
 
 FONT = Path(__file__).resolve().parents[2] / "tools/document-intelligence/assets/fonts/LiberationSans-Regular.ttf"
+SKIPPED_PRINT = picture_redaction.skipped_print
 SSN, OTHER = "900-12-3456", "900-98-7654"
 WIDE, HIGH, DOT = 612, 792, 200 / 72
 
@@ -104,6 +105,8 @@ def reader(monkeypatch):
             return None
         return [[(text, [x, HIGH - y - 16, x + 80, HIGH - y])] for x, y, text in said["lines"]]
     monkeypatch.setattr(picture_redaction, "read_page", read)
+    # The stand-in does not read the whole page, so most of it would count as skipped.
+    monkeypatch.setattr(picture_redaction, "skipped_print", lambda *_: False)
     return said
 
 
@@ -139,7 +142,7 @@ def typed(*lines, logo=False):
         for x, y, text in lines:
             c.drawString(x, HIGH - y, text)
         if logo:
-            c.drawImage(ImageReader(Image.new("RGB", (40, 40), "red")), 72, 60, 40, 40)
+            c.drawImage(ImageReader(Image.radial_gradient("L").resize((40, 40))), 72, 60, 40, 40)
         c.showPage()
     return make
 
@@ -370,20 +373,51 @@ def text_stamp(src: str, look: bytes, flag: int, box=(100, 670, 300, 700), index
 @pytest.mark.parametrize("look", [SPLIT, NESTED, b"BT /F 12 Tf [(900-12-) 0 (3456)] TJ ET"])
 def test_a_stamp_that_spells_the_number(tmp_path, reader, make, look):
     src = pdf(tmp_path / "shown.pdf", make)
-    text_stamp(src, look, 4)
-    with pytest.raises(TextRedactionRefusal, match="also holds the text"):
-        redact(src, tmp_path / "out.pdf")
-    assert not (tmp_path / "out.pdf").exists()
-    text_stamp(src, look, 2)
-    result = redact(src, tmp_path / "out.pdf")
+    for flag, count in ((4, 2), (2, 1)):
+        text_stamp(src, look, flag, box=(100, 370, 300, 400))
+        result = redact(src, tmp_path / f"out{flag}.pdf")
+        assert result["rebuilt"] is True and result["verification"]["verified"] is True and result["redactedMatchCount"] == count
+        [image] = pictures(tmp_path / f"out{flag}.pdf")
+        assert dark(image, 101, 393, 299, 421) == pytest.approx(1 if flag == 4 else 0, abs=0.01)
+
+
+def test_a_number_only_in_a_form_box_is_found(tmp_path, reader):
+    src = pdf(tmp_path / "form.pdf", typed((72, 92, "Your social security number")))
+    with_fields(src, lambda doc: [field(doc, SSN, (72, 600, 272, 620), V=SSN)])
+    [match] = search_sensitive_text({"path": src, "patterns": ["ssn"]})["matches"]
+    assert match["boxesPdfPt"] == [[72, 600, 272, 620]]
+    result = redact(src, tmp_path / "out.pdf", approved_match_ids=[match["matchId"]])
     assert result["rebuilt"] is True and result["verification"]["verified"] is True
+    [image] = pictures(tmp_path / "out.pdf")
+    assert dark(image, 73, 173, 271, 191) > 0.99 and dark(image, 72, 80, 250, 95) > 0.02
+
+
+def test_a_form_box_that_was_left_keeps_its_number(tmp_path, reader):
+    src = pdf(tmp_path / "form.pdf", typed((72, 92, SSN)))
+    with_fields(src, lambda doc: [field(doc, OTHER, (72, 600, 272, 620), V=OTHER)])
+    chosen = [m["matchId"] for m in search_sensitive_text({"path": src, "patterns": ["ssn"]})["matches"] if m["text"] == SSN]
+    result = redact(src, tmp_path / "out.pdf", approved_match_ids=chosen)
+    assert result["rebuilt"] is False
+    with pikepdf.open(tmp_path / "out.pdf") as doc:
+        assert str(doc.pages[0].Annots[0].V) == OTHER
+
+
+def test_a_stored_number_nobody_was_shown(tmp_path, reader):
+    """In a link's address. It is not on a page, so it cannot be chosen, but it does not stay either."""
+    src = pdf(tmp_path / "link.pdf", typed((72, 92, SSN)))
+    with pikepdf.open(src, allow_overwriting_input=True) as doc:
+        doc.pages[0].Annots = pikepdf.Array([pikepdf.Dictionary(
+            Type=Name.Annot, Subtype=Name.Link, Rect=[72, 300, 172, 320],
+            A=pikepdf.Dictionary(S=Name.URI, URI="https://example.com/?id=900987654"))])
+        doc.save(src)
+    assert redact(src, tmp_path / "out.pdf")["rebuilt"] is True
 
 
 def test_a_stamp_over_the_chosen_number_when_the_same_number_stays_elsewhere(tmp_path, reader):
     src = pdf(tmp_path / "two.pdf", typed((72, 113, SSN)), typed((72, 113, SSN)))
     text_stamp(src, SPLIT, 4, box=(72, 670, 272, 700))
     first = next(m for m in search_sensitive_text({"path": src, "patterns": ["ssn"]})["matches"] if m["pageIndex"] == 0)
-    with pytest.raises(TextRedactionRefusal, match="also holds the text"):
+    with pytest.raises(TextRedactionRefusal, match="lies over text you left"):
         redact(src, tmp_path / "out.pdf", approved_match_ids=[first["matchId"]])
 
 
@@ -561,7 +595,7 @@ def test_with_the_real_scan_reader(tmp_path):
     result = redact(src, tmp_path / "out.pdf")
     assert result["verification"]["verified"] is True and result["redactedMatchCount"] == 2
     lines = picture_redaction.read_page((tmp_path / "out.pdf").read_bytes(), 0)
-    text = " ".join(word for line in lines for word, _ in line)
+    text = " ".join(word for line in lines for word, *_ in line)
     assert "41,250" in text and "3456" not in text and "7654" not in text
 
 
@@ -615,14 +649,15 @@ def test_a_stored_small_picture_is_known_however_it_is_packed(tmp_path, reader):
         doc.pages[0].Thumb = thumb
         doc.pages[0].Resources.XObject = pikepdf.Dictionary(Unused=thumb)
         doc.save(src, compress_streams=False)
-    assert redact(src, tmp_path / "out.pdf")["rebuilt"] is True
+    result = redact(src, tmp_path / "out.pdf")
+    assert result["rebuilt"] is True or not pictures(tmp_path / "out.pdf")
 
 
-@pytest.mark.parametrize("names, message", [
-    ("nine zero zero hyphen one two hyphen three four five six", "also holds the text"),
-    ("g1 g2 g3 g4 g5 g6 g7 g8 g9", None),
+@pytest.mark.parametrize("names, found", [
+    ("nine zero zero hyphen one two hyphen three four five six", True),
+    ("g1 g2 g3 g4 g5 g6 g7 g8 g9", False),
 ])
-def test_a_stamp_whose_letters_are_renamed(tmp_path, reader, names, message):
+def test_a_stamp_whose_letters_are_renamed(tmp_path, reader, names, found):
     """The first spells the number through its font. The second cannot be told, so it is named."""
     src = pdf(tmp_path / "stamp.pdf", typed((72, 113, SSN)))
     named = names.split()
@@ -631,12 +666,9 @@ def test_a_stamp_whose_letters_are_renamed(tmp_path, reader, names, message):
         doc.pages[0].Annots[0].AP.N.Resources.Font.F.Encoding = pikepdf.Dictionary(
             Type=Name.Encoding, Differences=pikepdf.Array([65, *(Name("/" + n) for n in named)]))
         doc.save(src)
-    if message:
-        with pytest.raises(TextRedactionRefusal, match=message):
-            redact(src, tmp_path / "out.pdf")
-    else:
-        check = redact(src, tmp_path / "out.pdf")["verification"]
-        assert check["verified"] is False and check["stampsNotChecked"] == [1]
+    result = redact(src, tmp_path / "out.pdf")
+    assert result["redactedMatchCount"] == 1 + found and result["verification"]["verified"] is found
+    assert result["verification"]["stampsNotChecked"] == ([] if found else [1])
 
 
 def test_a_choice_inside_one_found_only_in_the_drawing_order_is_refused():
@@ -677,9 +709,232 @@ def test_hidden_text_elsewhere_does_not_turn_a_typed_page_into_a_picture(tmp_pat
 def test_an_attached_file_named_after_the_number_is_not_repeated(tmp_path, reader):
     src = pdf(tmp_path / "a.pdf", typed((72, 92, SSN)))
     with pikepdf.open(src, allow_overwriting_input=True) as doc:
-        doc.attachments[f"{SSN}.txt"] = SSN.encode()
+        doc.attachments[f"return_{SSN}.txt"] = SSN.encode()
         doc.attachments["notes.txt"] = SSN.encode()
         doc.save(src)
     with pytest.raises(TextRedactionRefusal) as caught:
         redact(src, tmp_path / "out.pdf")
     assert SSN not in str(caught.value) and "2 attached files (notes.txt and others) contain" in str(caught.value)
+
+
+def test_two_of_the_same_on_close_lines(tmp_path, reader):
+    """Every reading is nearer to the wrong line of the text layer. The spacing says which is which."""
+    lines = [(72, 100, SSN), (72, 120, SSN)]
+    src = pdf(tmp_path / "two.pdf", lambda c: page(c, lines, shift=12))
+    reader["before"] = [(SSN, [72, HIGH - y - 14, 155, HIGH - y - 2]) for y in (100, 120)]
+    reader["lines"] = [(72, 120, SSN)]
+    result = redact(src, tmp_path / "out.pdf", approved_match_ids=[choose_first(src)])
+    [image] = pictures(tmp_path / "out.pdf")
+    assert dark(image, 74, 103, 150, 113) > 0.98 and dark(image, 74, 123, 150, 133) < 0.5
+    assert result["verification"]["pictureNotRead"] == []
+
+
+def test_one_of_two_the_same_was_not_seen(tmp_path, reader):
+    lines = [(72, 100, SSN), (72, 120, SSN)]
+    src = pdf(tmp_path / "two.pdf", lambda c: page(c, lines))
+    reader["before"] = [(SSN, [72, HIGH - 134, 155, HIGH - 122])]
+    assert redact(src, tmp_path / "out.pdf")["verification"]["verified"] is False
+
+
+def test_pieces_far_apart_are_not_one_number(tmp_path, reader):
+    src = pdf(tmp_path / "far.pdf", lambda c: page(c, [(72, 100, SSN), (400, 700, "3456")]))
+    reader["before"] = [("900-12-", [72, HIGH - 114, 125, HIGH - 102]), ("3456", [400, HIGH - 714, 430, HIGH - 702])]
+    result = redact(src, tmp_path / "out.pdf")
+    [image] = pictures(tmp_path / "out.pdf")
+    assert dark(image, 400, 702, 430, 714) < 0.5 and result["verification"]["pictureNotRead"] == [1]
+
+
+def test_a_doubtful_reading_is_never_called_clean(tmp_path, reader, monkeypatch):
+    src = pdf(tmp_path / "doubt.pdf", lambda c: page(c, LINES))
+    sure = picture_redaction.read_page
+    monkeypatch.setattr(picture_redaction, "read_page", lambda d, i: [
+        [(w, box, SSN not in w) for w, box in line] for line in sure(d, i)])
+    assert redact(src, tmp_path / "out.pdf")["verification"]["pictureNotRead"] == [1]
+
+
+def field(doc, value, box, **more):
+    font = pikepdf.Dictionary(F=pikepdf.Dictionary(Type=Name.Font, Subtype=Name.Type1, BaseFont=Name.Helvetica))
+    look = pikepdf.Stream(doc, b"BT /F 12 Tf (" + str(value).encode() + b") Tj ET", Type=Name.XObject, Subtype=Name.Form,
+                          BBox=[0, 0, box[2] - box[0], box[3] - box[1]], Resources=pikepdf.Dictionary(Font=font))
+    return doc.make_indirect(pikepdf.Dictionary(
+        Type=Name.Annot, Subtype=Name.Widget, FT=Name.Tx, T=f"f{box[0]}", Rect=list(box), F=4, AP=pikepdf.Dictionary(N=look), **more))
+
+
+def with_fields(src, make):
+    with pikepdf.open(src, allow_overwriting_input=True) as doc:
+        fields = make(doc)
+        doc.pages[0].Annots = pikepdf.Array(fields)
+        doc.Root.AcroForm = pikepdf.Dictionary(Fields=pikepdf.Array(fields))
+        doc.save(src)
+
+
+@pytest.mark.parametrize("value", [SSN, SSN.replace("-", ""), pikepdf.String(b"\xfe\xff" + SSN.encode("utf-16-be"))])
+def test_a_form_box_does_not_keep_the_number(tmp_path, reader, value):
+    src = pdf(tmp_path / "form.pdf", typed((72, 113, SSN)))
+    with_fields(src, lambda doc: [field(doc, "x", (300, 300, 400, 320), V=value, DV=value)])
+    result = redact(src, tmp_path / "out.pdf")
+    with pikepdf.open(tmp_path / "out.pdf") as doc:
+        kept = [str(o.get(k)) for o in doc.objects if isinstance(o, pikepdf.Dictionary) for k in ("/V", "/DV") if o.get(k) is not None]
+    assert not any("3456" in k for k in kept) and result["verification"]["verified"] is True
+
+
+@pytest.mark.parametrize("over", [True, False])
+def test_a_number_split_over_three_form_boxes(tmp_path, reader, over):
+    src = pdf(tmp_path / "three.pdf", typed((72, 113, SSN)))
+    low = 670 if over else 300
+    with_fields(src, lambda doc: [field(doc, v, (x, low, x + 30, low + 20), V=v) for v, x in (("900", 72), ("12", 104), ("3456", 136))])
+    result = redact(src, tmp_path / "out.pdf")
+    assert result["rebuilt"] is True and result["redactedMatchCount"] == 2 and result["verification"]["verified"] is True
+
+
+def test_a_stamp_whose_letter_table_lies(tmp_path, reader):
+    src = pdf(tmp_path / "stamp.pdf", typed((72, 113, "Name " + SSN)))
+    text_stamp(src, b"BT /F 12 Tf (ABC) Tj ET", 4, box=(300, 300, 400, 330))
+    with pikepdf.open(src, allow_overwriting_input=True) as doc:
+        font = doc.pages[0].Annots[0].AP.N.Resources.Font.F
+        font.Encoding = pikepdf.Dictionary(Type=Name.Encoding, Differences=pikepdf.Array([65, Name.nine, Name.zero, Name.one]))
+        font.ToUnicode = doc.make_stream(b"1 beginbfrange <41> <43> <0041> endbfrange")
+        doc.save(src)
+    assert redact(src, tmp_path / "out.pdf")["verification"]["stampsNotChecked"] == [1]
+
+
+@pytest.mark.parametrize("own, content", [(False, b"612 0 0 792 0 0 cm /I Do"), (True, b"BT /F 14 Tf 72 680 Td (900) Tj (-12-) Tj (3456) Tj ET")])
+def test_a_mask_that_shows_words_any_way(tmp_path, reader, own, content):
+    src = pdf(tmp_path / "mask.pdf", typed((72, 113, SSN)))
+    with pikepdf.open(src, allow_overwriting_input=True) as doc:
+        group = doc.make_indirect(pikepdf.Stream(
+            doc, content, Type=Name.XObject, Subtype=Name.Form, BBox=[0, 0, 612, 792],
+            Group=pikepdf.Dictionary(S=Name.Transparency, CS=Name.DeviceGray)))
+        if own:
+            group.Resources = pikepdf.Dictionary(Font=pikepdf.Dictionary(F=pikepdf.Dictionary(Type=Name.Font, Subtype=Name.Type1, BaseFont=Name.Helvetica)))
+        else:
+            doc.pages[0].Resources.XObject = pikepdf.Dictionary(I=image_stream(doc, scan(LINES).convert("L")))
+        doc.pages[0].Resources.ExtGState = pikepdf.Dictionary(G=pikepdf.Dictionary(SMask=pikepdf.Dictionary(S=Name.Luminosity, G=group)))
+        doc.pages[0].contents_add(b"q /G gs 0.5 g 0 0 612 792 re f Q", prepend=True)
+        doc.save(src)
+    assert redact(src, tmp_path / "out.pdf")["rebuilt"] is True
+
+
+@pytest.mark.parametrize("again", [False, True])
+def test_the_black_box_lands_on_the_words_when_the_page_moves_its_origin(tmp_path, reader, again):
+    def moved(c):
+        c.setFont("Helvetica", 14)
+        c.translate(0, 250)
+        c.drawString(72, 100, SSN)
+        c.drawString(72, 350, OTHER)
+        c.showPage()
+    src = pdf(tmp_path / "moved.pdf", moved, *([lambda c: page(c, LINES)] if again else []))
+    with pikepdf.open(src, allow_overwriting_input=True) as doc:
+        body = doc.pages[0].Contents.read_bytes()
+        doc.pages[0].Contents = doc.make_stream(body.strip().removeprefix(b"q").removesuffix(b"Q"))
+        doc.save(src)
+    found = search_sensitive_text({"path": src, "patterns": ["ssn"]})["matches"]
+    ids = [m["matchId"] for m in found if m["text"] == SSN]
+    reader["lines"] = [(72, HIGH - 600 - 14, OTHER)]
+    redact(src, tmp_path / "out.pdf", approved_match_ids=ids)
+    with pdfium.PdfDocument(str(tmp_path / "out.pdf")) as doc:
+        shown = doc[0].render(scale=2).to_pil().convert("RGB")
+    assert dark(shown, 74, HIGH - 359, 150, HIGH - 352) > 0.95 and dark(shown, 74, HIGH - 609, 150, HIGH - 602) < 0.5
+
+
+def test_two_receipts_side_by_side_and_one_was_read(tmp_path, reader):
+    def both(c):
+        half = scan(LINES).crop((0, 0, 850, 1100))
+        c.drawImage(ImageReader(half), 50, 300, 200, 280)
+        c.drawImage(ImageReader(half), 250, 300, 250, 280)
+        hide(c, 60, 400, "left receipt")
+        c.showPage()
+    result = redact(pdf(tmp_path / "r.pdf", typed((72, 92, SSN)), both), tmp_path / "out.pdf")
+    assert result["scannedPages"] == [2] and result["verification"]["pagesNotSearched"] == [2]
+
+
+def test_hidden_letter_on_the_same_line(tmp_path, reader):
+    def make(c):
+        hide(c, 50, 92, "i")
+        typed((200, 92, f"Number {SSN} wages"))(c)
+    assert redact(pdf(tmp_path / "t.pdf", make), tmp_path / "out.pdf")["rebuilt"] is False
+
+
+@pytest.mark.parametrize("text", ["900\u201312\u20133456", "900 12 3456", "900.12.3456", "900123456", "id_900-12-3456", "9 0 0 1 2 3 4 5 6", "9 0 0 - 1 2 - 3 4 5 6"])
+def test_ways_a_number_is_printed(text):
+    from workpaper_engine.text_redaction import BUILTIN_PATTERNS, LOOKALIKES
+    assert BUILTIN_PATTERNS["ssn"].search(text.translate(LOOKALIKES))
+
+
+@pytest.mark.parametrize("text", ["41,250.00", "1900123456", "900-12-34567", "Form 1040 2026"])
+def test_things_that_are_not_a_number(text):
+    from workpaper_engine.text_redaction import BUILTIN_PATTERNS
+    assert not BUILTIN_PATTERNS["ssn"].search(text)
+
+
+def test_a_name_in_capitals_is_found_and_removed(tmp_path, reader):
+    src = pdf(tmp_path / "name.pdf", typed((72, 92, "PAT  EXAMPLE and Pat Example")))
+    result = redact(src, tmp_path / "out.pdf", patterns=[], terms=["pat example"])
+    assert result["redactedMatchCount"] == 2
+    with pdfium.PdfDocument(str(tmp_path / "out.pdf")) as doc:
+        assert "example" not in doc[0].get_textpage().get_text_range().lower()
+
+
+def test_digits_spread_over_boxes_are_removed(tmp_path, reader):
+    def comb(c):
+        c.setFont("Courier", 12)
+        for i, digit in enumerate(SSN.replace("-", "")):
+            c.drawString(300 + 14.4 * i, 700, digit)
+        c.drawString(72, 600, "Wages 41,250.00")
+        c.showPage()
+    src = pdf(tmp_path / "comb.pdf", comb)
+    result = redact(src, tmp_path / "out.pdf")
+    assert result["redactedMatchCount"] == 1
+    with pdfium.PdfDocument(str(tmp_path / "out.pdf")) as doc:
+        left = doc[0].get_textpage().get_text_range()
+    assert "41,250.00" in left and not any(d in left.replace("41,250.00", "") for d in "3469")
+
+
+def test_more_matches_than_can_be_kept_are_refused(tmp_path, reader, monkeypatch):
+    from workpaper_engine import text_redaction
+    monkeypatch.setattr(text_redaction, "MAX_MATCHES", 2)
+    src = pdf(tmp_path / "many.pdf", typed(*((72, 92 + 20 * i, SSN) for i in range(3))))
+    with pytest.raises(TextRedactionRefusal, match="more than 2 matches"):
+        redact(src, tmp_path / "out.pdf")
+
+
+@pytest.mark.parametrize("seen", ["900-98-/654", "9OO-98-7654", "900-98-76S4", "900 98-7G54", "900~98~7654"])
+def test_a_number_the_scan_reader_got_slightly_wrong_is_still_found(tmp_path, reader, seen):
+    src = pdf(tmp_path / "scan.pdf", lambda c: page(c, [(72, 100, seen), (72, 200, "Box 12-31 41,250.00")]))
+    [match] = search_sensitive_text({"path": src, "patterns": ["ssn"]})["matches"]
+    assert match["text"] == seen
+    redact(src, tmp_path / "out.pdf")
+    [image] = pictures(tmp_path / "out.pdf")
+    assert dark(image, 74, 104, 138, 112) > 0.94 and dark(image, 72, 200, 180, 216) < 0.5
+    assert not search_sensitive_text({"path": pdf(tmp_path / "typed.pdf", typed((72, 92, "Part 9OO-98-7GSA"))), "patterns": ["ssn"]})["matches"]
+
+
+def test_print_the_reader_skipped_is_reported(tmp_path, reader, monkeypatch):
+    """The scan's text layer never had the second number, and the reader does not see it either."""
+    def make(c):
+        c.drawImage(ImageReader(scan([(72, 100, "Wages 41,250.00"), (72, 300, OTHER)])), 0, 0, WIDE, HIGH)
+        hide(c, 72, 113, "Wages 41,250.00")
+        c.showPage()
+    monkeypatch.setattr(picture_redaction, "skipped_print", SKIPPED_PRINT)
+    src = pdf(tmp_path / "part.pdf", typed((72, 92, SSN)), make)
+    check = redact(src, tmp_path / "out.pdf")["verification"]
+    assert check["verified"] is False and check["pictureNotRead"] == [2]
+
+
+def test_a_number_the_old_text_layer_missed_is_reported(tmp_path, reader):
+    lines = [(72, 100, "Wages 41,250.00")]
+    src = pdf(tmp_path / "old.pdf", typed((72, 92, SSN)), lambda c: page(c, lines))
+    real = picture_redaction.read_page
+    picture_redaction.read_page = lambda d, i: [*real(d, i), [(OTHER, [72, 480, 155, 492], True)]] if i else real(d, i)
+    try:
+        check = redact(src, tmp_path / "out.pdf")["verification"]
+    finally:
+        picture_redaction.read_page = real
+    assert check["verified"] is False and check["pictureMoreFound"] == [2]
+
+
+def test_letters_made_out_of_solid_black_are_not_scraps():
+    black = [[100, 100, 180, 112]]
+    assert not picture_redaction.scraps([[("SEE", [110, 101, 140, 111], False)]], black, [picture_redaction.squeezed(SSN)])
+    assert picture_redaction.scraps([[("6", [178, 101, 186, 111], True)]], black, [picture_redaction.squeezed(SSN)])
+    assert picture_redaction.scraps([[("b", [181, 101, 187, 111], False)]], black, [picture_redaction.squeezed(SSN)])

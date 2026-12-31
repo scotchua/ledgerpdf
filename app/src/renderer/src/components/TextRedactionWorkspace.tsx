@@ -330,8 +330,8 @@ export function TextRedactionWorkspace({
               )}
               {!!result.verification.pictureNotRead?.length && (
                 <Warning>
-                  {pageList(result.verification.pictureNotRead)} could not be fully checked. Look closely around the black
-                  areas before you share the copy.
+                  {pageList(result.verification.pictureNotRead)} could not be fully read. Look over the whole page for
+                  anything left before you share the copy.
                 </Warning>
               )}
               {!!result.verification.stampsNotChecked?.length && (

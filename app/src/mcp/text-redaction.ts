@@ -11,11 +11,11 @@ export function registerTextRedactionMcpTools(server: McpServer, deps: Deps): vo
   server.registerTool(
     'pdf_search_sensitive_text',
     {
-      description: 'Search literal terms or sensitive patterns (ssn, ein, account) across split runs, rotated pages, cross-line matches, metadata, outlines, annotations, tags, and attachments. scannedPages were read by OCR and may hold matches it missed. pagesNotSearched have pictures whose words were not read: run OCR on them first.',
+      description: 'Search literal terms or sensitive patterns (ssn, ein, account, email) across split runs, rotated pages, cross-line matches, metadata, outlines, annotations, tags, and attachments. scannedPages were read by OCR and may hold matches it missed. pagesNotSearched have pictures whose words were not read: run OCR on them first.',
       inputSchema: {
         path: z.string().min(1),
         terms: z.array(z.string()).optional(),
-        patterns: z.array(z.enum(['ssn', 'ein', 'account'])).optional(),
+        patterns: z.array(z.enum(['ssn', 'ein', 'account', 'email'])).optional(),
         regexes: z.array(z.string()).optional(),
         expected_sha256: z.string().regex(/^[0-9a-fA-F]{64}$/).optional()
       }
@@ -42,7 +42,7 @@ export function registerTextRedactionMcpTools(server: McpServer, deps: Deps): vo
       inputSchema: {
         path: z.string().min(1),
         terms: z.array(z.string()).optional(),
-        patterns: z.array(z.enum(['ssn', 'ein', 'account'])).optional(),
+        patterns: z.array(z.enum(['ssn', 'ein', 'account', 'email'])).optional(),
         regexes: z.array(z.string()).optional(),
         approved_match_ids: z.array(z.string()).min(1).optional(),
         expected_sha256: z.string().regex(/^[0-9a-fA-F]{64}$/).optional()
@@ -72,7 +72,7 @@ export function registerTextRedactionMcpTools(server: McpServer, deps: Deps): vo
         path: z.string().min(1),
         output_path: z.string().min(1),
         terms: z.array(z.string()).optional(),
-        patterns: z.array(z.enum(['ssn', 'ein', 'account'])).optional(),
+        patterns: z.array(z.enum(['ssn', 'ein', 'account', 'email'])).optional(),
         regexes: z.array(z.string()).optional(),
         approved_match_ids: z.array(z.string()).min(1),
         preview_id: z.string().min(16),
