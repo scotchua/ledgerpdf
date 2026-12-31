@@ -226,8 +226,8 @@ export function TextRedactionWorkspace({
         <div className="preflight-body">
           <div className="preflight-fact">
             Removes the text you find from a separate copy. The original is not changed. The rest of each
-            page stays real, searchable text, unless some of the words are part of a picture, such as a scan. Then every
-            page of the copy becomes a new picture with the words blacked out.
+            page stays real, searchable text, unless some of the words are part of a picture, such as a scan, or cannot
+            be shown to be gone. Then every page of the copy becomes a new picture with the words blacked out.
           </div>
 
           {!result && (
@@ -317,8 +317,9 @@ export function TextRedactionWorkspace({
               </ul>
               {result.rebuilt && (
                 <p>
-                  Some of the text was part of a picture, so every page of this copy is a new picture. Searchable text,
-                  links, bookmarks, form boxes and attached files are not in it. Run OCR on the copy to search it.
+                  Some of the text was part of a picture, or could not be shown to be gone any other way, so every page of
+                  this copy is a new picture. Searchable text, links, bookmarks, form boxes and attached files are not in
+                  it. Run OCR on the copy to search it.
                 </p>
               )}
               {!!result.verification.pictureMoreFound?.length && (

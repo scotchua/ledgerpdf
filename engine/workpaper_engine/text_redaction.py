@@ -1373,6 +1373,25 @@ def _unplaced(index: int) -> TextRedactionRefusal:
     )
 
 
+def _attached(names: list[str], matchers: list[tuple[str, re.Pattern[str]]]) -> str:
+    """Name the attached files, except any whose own name holds a match."""
+    safe = [n for n in names if not any(rx.search(n) for _, rx in matchers)]
+    listed = f" ({', '.join(safe)}{'' if len(safe) == len(names) else ' and others'})" if safe else ""
+    return f"{len(names)} attached file{' contains' if len(names) == 1 else 's contain'}".replace(" contain", f"{listed} contain", 1)
+
+
+def _same_spot(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """Whether two matches overlap, or may."""
+    if a["pageIndex"] != b["pageIndex"]:
+        return False
+    if bool(a["boxesPdfPt"]) == bool(b["boxesPdfPt"]):
+        return a["charRange"][0] < b["charRange"][1] and b["charRange"][0] < a["charRange"][1]
+    # One was found in the page text and one only in the drawing order, so their places cannot be compared.
+    one, two = picture_redaction.squeezed(a["text"]), picture_redaction.squeezed(b["text"])
+    return one in two or two in one or any(
+        one.endswith(two[:n]) or two.endswith(one[:n]) for n in range(3, min(len(one), len(two))))
+
+
 def _too_close() -> TextRedactionRefusal:
     return TextRedactionRefusal(
         "TOO_CLOSE",
@@ -1393,7 +1412,7 @@ def _pages_to_redraw(
             boxes = match["boxesPdfPt"]
             if not boxes and (art.hidden_text or art.large_picture() or art.unreadable):
                 raise _unplaced(index)
-            if boxes and (art.hidden_text or art.under(boxes)):
+            if boxes and (art.hidden_at(boxes) or art.under(boxes)):
                 out.add(index)
     return out
 
@@ -1430,8 +1449,8 @@ def _look_text(look: Any, depth: int = 0) -> str:
 
 def _marks(data: bytes) -> list[dict[str, Any]]:
     """Every stamp, note and form box with its page, place, letters, and whether it holds a picture or is hidden."""
-    out = []
-    with pikepdf.open(BytesIO(data)) as pdf:
+    out, every = [], []
+    with pikepdf.open(BytesIO(data)) as pdf, pikepdf.Pdf.new() as sheet:
         for index, page in enumerate(pdf.pages):
             for note in page.obj.get("/Annots") or []:
                 looks = picture_redaction.looks(note) if isinstance(note, Dictionary) else []
@@ -1445,6 +1464,23 @@ def _marks(data: bytes) -> list[dict[str, Any]]:
                     # Hidden, or not shown on screen.
                     "hidden": bool(int(note.get("/F") or 0) & (2 | 32)),
                 })
+                for look in looks:
+                    if (look.get("/Resources") or {}).get("/Font") is None and not picture_redaction._listed(look.get("/Resources")):
+                        continue
+                    # Put each look on a sheet of its own, so the PDF reader says which letters it shows.
+                    one = sheet.add_blank_page(page_size=(2000, 2000))
+                    copy = sheet.copy_foreign(look if look.is_indirect else pdf.make_indirect(look))
+                    copy.BBox, copy.Matrix = Array([-9000, -9000, 9000, 9000]), Array([1, 0, 0, 1, 500, 500])
+                    copy.Type, copy.Subtype = Name.XObject, Name.Form
+                    one.obj.Resources = Dictionary(XObject=Dictionary(L=copy))
+                    one.obj.Contents = sheet.make_stream(b"/L Do")
+                    every.append(out[-1])
+        if every:
+            stream = BytesIO()
+            sheet.save(stream)
+            with pdfium.PdfDocument(stream.getvalue()) as doc:
+                for mark, one in zip(every, doc):
+                    mark["text"] += " \n " + one.get_textpage().get_text_range()
     return out
 
 
@@ -1529,7 +1565,7 @@ def redact_sensitive_text(command: dict[str, Any], mode: str = "apply") -> dict[
         if extra["attachments"]:
             raise TextRedactionRefusal(
                 "ATTACHMENT_CONTAINS_MATCH",
-                f"Files attached to this PDF contain the same text ({', '.join(extra['attachments'])}), so it cannot be redacted yet. Remove the attached files first, then try again.",
+                f"{_attached(extra['attachments'], matchers)} the same text, so this PDF cannot be redacted yet. Remove the attached files first, then try again.",
             )
 
     all_matches = _page_matches_pdfium(data, digest, matchers)
@@ -1545,9 +1581,7 @@ def redact_sensitive_text(command: dict[str, Any], mode: str = "apply") -> dict[
     selected_ids = {m["matchId"] for m in selected}
     unselected = [m for m in all_matches if m["matchId"] not in selected_ids]
     for m in selected:
-        # Places from the page text and from the drawing order are counted differently.
-        if any(m["pageIndex"] == u["pageIndex"] and bool(m["boxesPdfPt"]) == bool(u["boxesPdfPt"])
-               and m["charRange"][0] < u["charRange"][1] and u["charRange"][0] < m["charRange"][1] for u in unselected):
+        if any(_same_spot(m, u) for u in unselected):
             raise _too_close()
 
     plan_payload = json.dumps(
@@ -1621,7 +1655,7 @@ def redact_sensitive_text(command: dict[str, Any], mode: str = "apply") -> dict[
             # A small stored picture of the page would still show the words.
             small = pdf.pages[i].obj.get("/Thumb")
             if isinstance(small, Stream):
-                thumbs.add(sha256(small.read_raw_bytes()).hexdigest())
+                thumbs.add(picture_redaction.content_digest(small))
             if small is not None:
                 del pdf.pages[i].obj["/Thumb"]
         scrubbed_count = _scrub_metadata_and_tags(pdf, scrub_targets, matchers if approved_ids is None else [])
@@ -1652,11 +1686,22 @@ def redact_sensitive_text(command: dict[str, Any], mode: str = "apply") -> dict[
                 f"A stamp or mark on page {shown['page'] + 1} also holds the text you chose, so no copy was saved. Remove that mark first, then try again.",
             )
         staying_boxes: dict[int, list[list[float]]] = {}
-        for m in unselected:
-            staying_boxes.setdefault(m["pageIndex"], []).extend(m["boxesPdfPt"])
+        paint, unseen = dict(boxes_by_page), []
+        for index in {m["pageIndex"] for m in unselected}:
+            staying_boxes[index] = [b for m in unselected if m["pageIndex"] == index for b in m["boxesPdfPt"]]
+        for index in sorted(redraw):
+            # The text layer of a scan can sit beside the words. Read the page to see where they really are.
+            here = selected_by_page[index]
+            stay = [m for m in unselected if m["pageIndex"] == index]
+            lines = picture_redaction.read_page(candidate, index) if time.monotonic() < started + REBUILD_SECONDS / 2 else None
+            seen = picture_redaction.place(lines or [], here + stay)
+            paint[index] = [b for m in here for b in seen.get(m["matchId"], m["boxesPdfPt"])]
+            staying_boxes[index] = [b for m in stay for b in seen.get(m["matchId"], m["boxesPdfPt"])]
+            if any(m["matchId"] not in seen for m in here):
+                unseen.append(index + 1)
         try:
             candidate, black, unclear = picture_redaction.rebuild(
-                candidate, boxes_by_page, staying_boxes, set(selected_pages) - redraw, started + REBUILD_SECONDS)
+                candidate, paint, staying_boxes, set(selected_pages) - redraw, started + REBUILD_SECONDS)
         except picture_redaction.TooClose:
             raise _too_close() from None
         except picture_redaction.CannotRebuild:
@@ -1668,7 +1713,7 @@ def redact_sensitive_text(command: dict[str, Any], mode: str = "apply") -> dict[
         verify: dict[str, Any] = {"extractors": {"pypdfium2": {"leaks": [], "clean": True}},
                                   "rawBytesClean": True, "rawLeaks": [], "verified": True, "attachmentsNotChecked": []}
         verify.update(_check_pictures(candidate, selected_by_page, unselected, matchers, black, started + CHECK_SECONDS))
-        verify["pictureNotRead"] = sorted({*verify["pictureNotRead"], *(i + 1 for i in unclear)})
+        verify["pictureNotRead"] = sorted({*verify["pictureNotRead"], *(i + 1 for i in unclear), *unseen})
         marks = [m for m in marks if not m["hidden"]]
     else:
         verify_targets = scrub_targets if partial_selection else target_strings

@@ -54,6 +54,8 @@ class PageArt:
         self.pictures: list[Box] = []
         self.hidden_text = False
         self.shows_text = False
+        #: Where each run of hidden text starts, and whether it runs up or down the page.
+        self.hidden: list[tuple[float, float, bool]] = []
         self.unreadable = False
         self.box = [float(v) for v in page.cropbox]
         self.box = [min(self.box[0], self.box[2]), min(self.box[1], self.box[3]),
@@ -77,7 +79,8 @@ class PageArt:
             return
         xobjects = resources.get("/XObject") if isinstance(resources, Dictionary) else None
         stack: list[tuple[tuple[float, ...], int]] = []
-        mode = 0
+        mode, leading = 0, 0.0
+        line = place = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
         for operands, operator in instructions:
             op = str(operator)
             if op == "q":
@@ -88,9 +91,33 @@ class PageArt:
                 ctm = _multiply(tuple(float(v) for v in operands[:6]), ctm)
             elif op == "Tr" and operands:
                 mode = int(operands[0])
-            elif op in ("Tj", "TJ", "'", '"') and _has_letters(operands):
+            elif op == "BT":
+                line = place = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+            elif op == "Tm" and len(operands) >= 6:
+                line = place = tuple(float(v) for v in operands[:6])
+            elif op == "TL" and operands:
+                leading = float(operands[0])
+            elif op in ("Td", "TD") and len(operands) >= 2:
+                if op == "TD":
+                    leading = -float(operands[1])
+                line = place = _multiply((1.0, 0.0, 0.0, 1.0, float(operands[0]), float(operands[1])), line)
+            elif op == "T*":
+                line = place = _multiply((1.0, 0.0, 0.0, 1.0, 0.0, -leading), line)
+            elif op == "gs" and operands and isinstance(resources, Dictionary):
+                state = (resources.get("/ExtGState") or {}).get(str(operands[0]))
+                mask = state.get("/SMask") if isinstance(state, Dictionary) else None
+                if isinstance(mask, Dictionary) and isinstance(mask.get("/G"), Stream) and _holds_picture(mask.get("/G"), depth + 1):
+                    # A picture used as a mask can show words anywhere it is painted through.
+                    self.pictures.append(list(self.box))
+            elif op in ("Tj", "TJ", "'", '"'):
+                if op in ("'", '"'):
+                    line = place = _multiply((1.0, 0.0, 0.0, 1.0, 0.0, -leading), line)
+                if not _has_letters(operands):
+                    continue
                 if mode in (3, 7):
                     self.hidden_text = True
+                    at = _multiply(place, ctm)
+                    self.hidden.append((at[4], at[5], abs(at[1]) > abs(at[0])))
                 else:
                     self.shows_text = True
             elif op in ("scn", "SCN") and operands and isinstance(operands[-1], Name):
@@ -116,6 +143,32 @@ class PageArt:
         return self.unreadable or any(
             box[0] < pic[2] and pic[0] < box[2] and box[1] < pic[3] and pic[1] < box[3]
             for box in boxes for pic in self.pictures)
+
+    def hidden_at(self, boxes: list[Box]) -> bool:
+        """Whether one of these boxes may be part of a run of hidden text."""
+        return any(
+            (box[0] - 3 <= x <= box[2] + 3) if upright else (box[1] - 3 <= y <= box[3] + 3 and x <= box[2] + 3)
+            for box in boxes for x, y, upright in self.hidden)
+
+    def _share(self, areas: list[Box]) -> float:
+        area = max(1.0, (self.box[2] - self.box[0]) * (self.box[3] - self.box[1]))
+        return sum(max(0.0, min(a[2], self.box[2]) - max(a[0], self.box[0])) *
+                   max(0.0, min(a[3], self.box[3]) - max(a[1], self.box[1])) for a in areas) / area
+
+    def regions(self) -> tuple[list[Box], list[Box]]:
+        """Pictures with hidden text over them, and pictures without. Pieces that touch are one picture."""
+        whole: list[Box] = []
+        for pic in self.pictures:
+            pic = list(pic)
+            while True:
+                near = next((w for w in whole if w[0] - 1 <= pic[2] and pic[0] <= w[2] + 1 and w[1] - 1 <= pic[3] and pic[1] <= w[3] + 1), None)
+                if near is None:
+                    break
+                whole.remove(near)
+                pic = [min(pic[0], near[0]), min(pic[1], near[1]), max(pic[2], near[2]), max(pic[3], near[3])]
+            whole.append(pic)
+        read = [w for w in whole if any(w[0] - 2 <= x <= w[2] + 2 and w[1] - 2 <= y <= w[3] + 2 for x, y, _ in self.hidden)]
+        return read, [w for w in whole if w not in read]
 
     def large_picture(self) -> bool:
         area = max(1.0, (self.box[2] - self.box[0]) * (self.box[3] - self.box[1]))
@@ -148,9 +201,12 @@ def picture_pages(pdf: pikepdf.Pdf) -> tuple[list[int], list[int], list[int]]:
     read, unread, small = [], [], []
     for index, page in enumerate(pdf.pages):
         art = PageArt(page)
-        if art.large_picture() or art.unreadable or (art.pictures and not art.shows_text):
-            (read if art.hidden_text else unread).append(index)
-        elif art.pictures:
+        over, bare = art.regions()
+        if over:
+            read.append(index)
+        if art.unreadable or (bare and (art._share(bare) >= PICTURE_SHARE or not (art.shows_text or over))):
+            unread.append(index)
+        elif bare:
             small.append(index)
     return read, unread, small
 
@@ -178,10 +234,22 @@ def _holds_picture(content: Any, depth: int) -> bool:
         return True
     resources = content.get("/Resources")
     if isinstance(resources, Dictionary):
-        for font in (resources.get("/Font") or {}).values():
-            if font.get("/Subtype") == Name.Type3:
-                return True
+        if any(_unsure_font(font) for font in (resources.get("/Font") or {}).values()):
+            return True
     return any(_holds_picture(item, depth + 1) for item in _listed(resources))
+
+
+def _unsure_font(font: Any) -> bool:
+    """Whether the letters a font shows cannot be told from the file, so its words are no better than a picture."""
+    if font.get("/Subtype") == Name.Type3:
+        return True
+    if font.get("/ToUnicode") is not None:
+        return False
+    if font.get("/Subtype") == Name.Type0:
+        return True
+    encoding = font.get("/Encoding")
+    names = encoding.get("/Differences") or [] if isinstance(encoding, Dictionary) else []
+    return any(isinstance(n, Name) and re.fullmatch(r"/(?!uni[0-9A-Fa-f]{4})[A-Za-z_.]*\d+", str(n)) for n in names)
 
 
 def _listed(resources: Any) -> list[Any]:
@@ -256,6 +324,14 @@ def _grown(gray: Any, area: tuple[int, int, int, int], keep: list[tuple[int, int
     ink[:, ink.mean(axis=0) > 0.9] = False
     ink[ink.mean(axis=1) > 0.9, :] = False
     l, t, r, b = left - x0, top - y0, right - x0, bottom - y0
+    # A reader's box is looser than the letters. Start from the ink, so that a gap to the next word looks like one.
+    within = ink[t:b, l:r]
+    if within.any():
+        across, down = np.flatnonzero(within.any(axis=0)), np.flatnonzero(within.any(axis=1))
+        l, r = l + int(across[0]), l + int(across[-1]) + 1
+        t, b = t + int(down[0]), t + int(down[-1]) + 1
+    height = max(4, b - t)
+    core = slice(t, b)
     while t > 0 and ink[t - 1, l:r].any():
         t -= 1
     while b < zone.shape[0] and ink[b, l:r].any():
@@ -263,7 +339,7 @@ def _grown(gray: Any, area: tuple[int, int, int, int], keep: list[tuple[int, int
     gap = max(3, math.ceil(height * 0.3))
     wide = zone.shape[1]
     # The core rows only: a line above or below must not pull the area sideways.
-    rows = slice(max(t, top - y0), min(b, bottom - y0))
+    rows = core
     while l > 0 and (near := np.flatnonzero(ink[rows, max(0, l - gap):l].any(axis=0))).size:
         l = max(0, l - gap) + int(near[0])
     while r < wide and (near := np.flatnonzero(ink[rows, r:r + gap].any(axis=0))).size:
@@ -271,7 +347,7 @@ def _grown(gray: Any, area: tuple[int, int, int, int], keep: list[tuple[int, int
     clear = (t > 0 or y0 == 0) and (b < zone.shape[0] or y0 + b >= gray.height) and \
         (l > 0 or x0 == 0) and (r < wide or x0 + r >= gray.width)
     margin = max(2, round(height * 0.12))
-    grown = [x0 + l - margin, y0 + t - margin, x0 + r + margin, y0 + b + margin]
+    grown = [min(left, x0 + l - margin), min(top, y0 + t - margin), max(right, x0 + r + margin), max(bottom, y0 + b + margin)]
     for k in keep:
         across, down = min(right, k[2]) - max(left, k[0]), min(bottom, k[3]) - max(top, k[1])
         slack = max(1, round(0.12 * min(k[3] - k[1], k[2] - k[0], bottom - top)))
@@ -393,11 +469,19 @@ def _confirm(candidate: bytes, digests: list[str], black: dict[int, list[tuple[i
                 raise CannotRebuild
 
 
+def content_digest(item: Any) -> str:
+    """The same for a stream however it is packed: saving a file may pack it again."""
+    try:
+        return sha256(item.read_bytes()).hexdigest()
+    except (pikepdf.PdfError, ValueError, RuntimeError, NotImplementedError):
+        return sha256(item.read_raw_bytes()).hexdigest()
+
+
 def holds(candidate: bytes, digests: set[str]) -> bool:
     """Whether the file still holds one of these streams."""
     with pikepdf.open(BytesIO(candidate)) as pdf:
         return bool(digests) and any(
-            isinstance(item, Stream) and sha256(item.read_raw_bytes()).hexdigest() in digests for item in pdf.objects)
+            isinstance(item, Stream) and content_digest(item) in digests for item in pdf.objects)
 
 
 def read_page(candidate: bytes, index: int) -> list[list[tuple[str, Box]]] | None:
@@ -434,7 +518,7 @@ def find_in_lines(lines: list[list[tuple[str, Box]]], patterns: list[re.Pattern[
     next line. Where two overlap, the longer one is what the page says."""
     text, spans = "", []
     for word, box in (item for line in lines for item in line):
-        text += " " if text and not text.endswith("-") else ""
+        text += " " if text and not text.endswith("-") and not word.startswith("-") else ""
         spans.append((len(text), len(text) + len(word), box))
         text += word
     out: list[tuple[str, list[Box]]] = []
@@ -444,7 +528,42 @@ def find_in_lines(lines: list[list[tuple[str, Box]]], patterns: list[re.Pattern[
         if any(start < b and a < end for a, b in seen):
             continue
         seen.append((start, end))
-        out.append((text[start:end], [box for a, b, box in spans if a < end and start < b]))
+        out.append((text[start:end], [_piece(box, a, b, start, end) for a, b, box in spans if a < end and start < b]))
+    return out
+
+
+def _piece(box: Box, a: int, b: int, start: int, end: int) -> Box:
+    """The part of a word's box that a match takes up, a little generously."""
+    if start <= a and b <= end:
+        return box
+    # Read sideways, a word is taller than it is wide: leave its box whole.
+    if box[3] - box[1] > box[2] - box[0]:
+        return box
+    step = (box[2] - box[0]) / (b - a)
+    return [max(box[0], box[0] + (max(start, a) - a - 0.5) * step), box[1],
+            min(box[2], box[0] + (min(end, b) - a + 0.5) * step), box[3]]
+
+
+def place(lines: list[list[tuple[str, Box]]], matches: list[dict[str, Any]]) -> dict[str, list[Box]]:
+    """Where each match is really seen on the page, by its id. A match that is not seen near its place is left out."""
+    seen = find_in_lines(lines, [loose(text) for text in {m["text"] for m in matches}])
+    pairs = []
+    for m in matches:
+        if not m["boxesPdfPt"]:
+            continue
+        a = m["boxesPdfPt"][0]
+        reach = 3 * max(4.0, min(a[3] - a[1], a[2] - a[0]))
+        for number, (text, boxes) in enumerate(seen):
+            b = boxes[0]
+            across, down = abs(a[0] - b[0]), abs((a[1] + a[3]) - (b[1] + b[3])) / 2
+            if squeezed(text) == squeezed(m["text"]) and across <= reach and down <= reach:
+                pairs.append((across + down, m["matchId"], number))
+    out: dict[str, list[Box]] = {}
+    used = set()
+    for _, match_id, number in sorted(pairs):
+        if match_id not in out and number not in used:
+            out[match_id] = seen[number][1]
+            used.add(number)
     return out
 
 

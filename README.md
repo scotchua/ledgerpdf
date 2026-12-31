@@ -83,8 +83,8 @@ tapes that show their addends, and link a figure to the page that supports it.
   144 dpi image. Other occurrences of the same information stay visible.
 - **Find and redact text.** Search a saved PDF for words, SSNs, EINs or account
   numbers and remove them from a separate copy. Text stays searchable
-  unless a match is part of a picture, such as a scan. Then the whole copy is
-  rebuilt as page pictures with the words blacked out, without searchable text,
+  unless a match is part of a picture, such as a scan, or cannot be shown to be
+  gone. Then the whole copy is rebuilt as page pictures with the words blacked out, without searchable text,
   links, bookmarks or attached files. Run OCR on scans first or their words are
   not searched, and look at each scanned page yourself, since OCR can miss a
   number.
