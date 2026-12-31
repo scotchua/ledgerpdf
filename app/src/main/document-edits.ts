@@ -147,6 +147,12 @@ export class DocumentEdits {
     if (!this.inUse.has(target)) await this.prune()
   }
 
+  /** The file a person opened that this one was made from. It stays the same however often the pages are changed. */
+  originOf(file: string): string {
+    const target = path.resolve(file)
+    return this.entries.get(target)?.origin ?? target
+  }
+
   /** Each private file of the open document and its undo history, with the file a person opened that it was made from. */
   openEdits(): Array<{ path: string; origin: string }> {
     return [...this.entries].flatMap(([file, { origin }]) => origin && this.inUse.has(file) ? [{ path: file, origin }] : [])
@@ -180,6 +186,12 @@ export class DocumentEdits {
       this.writing.delete(path.resolve(file))
     }
     await this.prune()
+  }
+
+  /** Versions the window was given and did not put into the document. One the document reads is never touched. */
+  async notUsed(files: readonly string[]): Promise<void> {
+    const unused = files.map((file) => path.resolve(file)).filter((file) => this.entries.has(file) && !this.shown.has(file))
+    if (unused.length) await this.discard(unused)
   }
 
   /** An undo step was given up, so the document may no longer read a file it did. `files` are all it still reads. */

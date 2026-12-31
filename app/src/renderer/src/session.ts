@@ -1565,7 +1565,8 @@ function rebaseRecovery(candidate: Session, embedded: Session, rebound: Session,
     const at = same >= 0 ? same : baseline.pages.findIndex((other) => samePlace(other, page))
     if (at >= 0) positions.set(page.id, at)
   }
-  if (!positions.size) return unsafe
+  // Every page can be in an edited version, which was already tied to the saved binder by its history.
+  if (!positions.size && !candidate.pages.some((page) => own.has(page.source))) return unsafe
 
   const added = candidate.pages.filter((page) => !positions.has(page.id) && !own.has(page.source)).map((page) => page.id)
   const kept = added.length ? deletePages(candidate, added) : candidate
@@ -1669,7 +1670,8 @@ function recoverFileEdits(candidate: Session, embedded: Session, rebound: Sessio
     if (!from) return { error: 'its pages cannot be matched to the saved binder' }
     restored.set(source.id, from)
   }
-  const lost = [...edited].filter((source) => !own.has(source.id))
+  // The pages of an added file are reported as added pages, by the page matching.
+  const lost = [...edited].filter((source) => restored.has(source.id))
   return {
     whole: false,
     ...(own.size ? { own } : {}),

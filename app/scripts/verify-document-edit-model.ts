@@ -199,6 +199,43 @@ const branchedLost = recoverBoth(onOther(branched), [])
 assert.ok('session' in branchedLost && /text edits/.test(branchedLost.notRestored ?? ''), JSON.stringify(branchedLost))
 assert.equal(branchedLost.session.marks?.length, 2, 'the mark on the other file comes back either way')
 
+// ---- a PDF added since the save, edited, and lost in the crash does not take the binder's own edit with it
+{
+  const oneFile = toSaved(edited)
+  const oneProbe = probe(WORKING, 'd', 3)
+  const oneBack = rebindToBinder(oneFile, oneProbe, WORKING, 'Cash (edited).pdf').session
+  // The binder was reopened and one of its pages edited, then the other file was added and edited.
+  const E4 = '/synthetic/.Other.44444444-4444-4444-8444-444444444444.wpt-working.pdf'
+  const reopenedEdit = replaceSourceFile(oneBack, oneBack.sources[0].id, probe(E2, 'c'), [1])
+  const withAdded = addSource(reopenedEdit, probe(OTHER, '7', 2))
+  const addedEdit = replaceSourceFile(withAdded, withAdded.sources[1].id, probe(E4, '8', 2), [0])
+  const marksToo = addMark(addMark(addedEdit, { page: addedEdit.pages[0].id, kind: 'cross', nx: 0.3, ny: 0.3, size: 24 }).session,
+    { page: addedEdit.pages[3].id, kind: 'cross', nx: 0.3, ny: 0.3, size: 24 }).session
+  const recovered = recoverBinderAutosave(
+    { session: JSON.parse(JSON.stringify(toSaved(marksToo))), binderMatches: true, availableEdits: [E2] },
+    oneFile, oneBack, oneProbe, WORKING, 'Cash (edited).pdf')
+  assert.ok('session' in recovered, JSON.stringify(recovered))
+  assert.equal(recovered.notRestored, '2 added pages')
+  assert.equal(ids(recovered.session), ids(oneBack))
+  assert.ok(recovered.session.pages.every((entry) =>
+    recovered.session.sources.find((one) => one.id === entry.source)?.path === E2), 'the edited binder pages are back')
+  assert.equal(recovered.session.marks?.length, (addedEdit.marks?.length ?? 0) + 1, 'with the marks on them')
+  assert.ok('session' in parseSession(JSON.parse(JSON.stringify(toSaved(recovered.session)))))
+  // Nothing of the binder's own is left either: its pages are as they were saved, and both losses are named.
+  const neither = recoverBinderAutosave(
+    { session: JSON.parse(JSON.stringify(toSaved(marksToo))), binderMatches: true, availableEdits: [] },
+    oneFile, oneBack, oneProbe, WORKING, 'Cash (edited).pdf')
+  assert.ok('session' in neither && /text edits/.test(neither.notRestored ?? '') && /2 added pages/.test(neither.notRestored ?? ''),
+    JSON.stringify(neither))
+  // An edited file nobody can tie to the saved binder still does not bring anything back.
+  const elsewhere = addSource(addSource(newSession(), probe('/synthetic/Else.pdf', '9')), probe(OTHER, '7', 2))
+  const stranger = replaceSourceFile(replaceSourceFile(elsewhere, elsewhere.sources[0].id, probe(E2, 'c'), [1]),
+    elsewhere.sources[1].id, probe(E4, '8', 2), [0])
+  assert.ok('error' in recoverBinderAutosave(
+    { session: JSON.parse(JSON.stringify(toSaved(stranger))), binderMatches: true, availableEdits: [E2] },
+    oneFile, oneBack, oneProbe, WORKING, 'Cash (edited).pdf'))
+}
+
 // ---- where the originals were is remembered too, and never a private file
 const madeOf = [ORIGINAL, OTHER]
 const recalled = { ...savedBoth, ...lineage(savedBoth, fresh0(), both) }

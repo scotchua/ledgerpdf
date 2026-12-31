@@ -1542,7 +1542,7 @@ export default function App(): React.JSX.Element {
    * that can be undone. Refuses when the document is no longer the one the
    * versions were made from.
    */
-  const commitDocumentFiles = useCallback(async (
+  const putInDocument = useCallback(async (
     documentId: string, files: Array<{ from: { path: string; sha256: string }; to: string; changed: number[] }>
   ): Promise<{ error: string } | { session: Session; unlinked: number }> => {
     const stale = 'The document changed while this was being prepared, so nothing was changed. Try again.'
@@ -1571,6 +1571,19 @@ export default function App(): React.JSX.Element {
     if (!footingStore.commit(base, next)) return { error: stale }
     return { session: next, unlinked: linked(base) - linked(next) }
   }, [footingStore])
+
+  const commitDocumentFiles = useCallback(async (
+    documentId: string, files: Array<{ from: { path: string; sha256: string }; to: string; changed: number[] }>
+  ): ReturnType<typeof putInDocument> => {
+    try {
+      return await putInDocument(documentId, files)
+    } finally {
+      // Nothing will read a version the document did not take, so it does not wait for the document to close.
+      const read = new Set(liveRefs.current.session.sources.map((source) => source.path))
+      const unused = files.map((file) => file.to).filter((file) => !read.has(file))
+      if (unused.length) window.wpt.editsNotUsed(unused)
+    }
+  }, [putInDocument])
 
   /** Edit PDF: put one changed page into the open document. */
   const applyDocumentEdit = useCallback(async (edit: DocumentEdit): Promise<{ error: string } | { notice: string }> => {
@@ -2929,7 +2942,12 @@ export default function App(): React.JSX.Element {
       setBusy(true)
       setStatus(flatten ? 'Preparing copy…' : 'Saving…')
       try {
-        const kept = remembering(target)
+        // Saved under another name, the binder that was open is one more file this document was made from.
+        const from = flatten ? null : liveRefs.current.binderPath
+        const documentId = liveDocumentId.current
+        const sha256 = from && from !== out ? await window.wpt.binderSha256(from).catch(() => undefined) : undefined
+        const before: Lineage = from && from !== out ? { originalPaths: [from], ...(sha256 ? { originals: [sha256] } : {}) } : {}
+        const kept = { ...remembering(target), ...lineage(remembering(target), { ...newSession(), ...before }) }
         const res = await window.wpt.exportBinder(
           toExportSpec(kept, out, { pageCounts, flatten, embedSession: !flatten,
             includeVariance: includeTapeVariance,
@@ -2942,6 +2960,7 @@ export default function App(): React.JSX.Element {
           }
         )
         if (res.ok) {
+          if (documentId === liveDocumentId.current) madeFrom.current = lineage({ ...newSession(), ...madeFrom.current }, { ...newSession(), ...before })
           const r = res.result as {
             pages: number
             marks: number

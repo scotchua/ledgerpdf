@@ -610,8 +610,31 @@ def test_in_place_keeps_what_it_read_when_time_runs_out(tmp_path, monkeypatch):
     def nothing(*_):
         clock[0] += 40
         target._refuse('READ_FAILED', 'synthetic')
+    none = _in_place(monkeypatch, source, tmp_path/'none.pdf', nothing, time_limit_seconds=0)
+    assert none['output_path'] is None and none['pages'] == [] and not (tmp_path/'none.pdf').exists()
+    assert [entry['code'] for entry in none['skipped']] == ['READ_FAILED'] + ['OUT_OF_TIME'] * 3
     with pytest.raises(target.SearchableRefusal, match='SEARCHABLE_READ_FAILED'):
-        _in_place(monkeypatch, source, tmp_path/'none.pdf', nothing, time_limit_seconds=0)
+        _in_place(monkeypatch, source, tmp_path/'none.pdf', nothing)
+
+
+def test_in_place_pages_that_failed_before_wait_for_the_others(tmp_path, monkeypatch):
+    source = tmp_path/'open.pdf'
+    _multi_fixture(source, 5)
+    clock, turn = [0.0], []
+    monkeypatch.setattr(target.time, 'monotonic', lambda: clock[0])
+
+    def one_page_each(*_):
+        clock[0] += 40
+        return _words()
+    preflight = target._page_preflight
+    monkeypatch.setattr(target, '_page_preflight', lambda pdf, data, idx, count: turn.append(idx) or preflight(pdf, data, idx, count))
+    result = _in_place(monkeypatch, source, tmp_path/'out.pdf', one_page_each,
+                       time_limit_seconds=130, last_page_indices=[2, 0, 2, 9, 'x'])
+    assert turn == [1, 3, 4, 2], 'the untried pages first, then the one tried longest ago'
+    assert [page['page_index'] for page in result['pages']] == [1, 2, 3, 4]
+    assert [(entry['page_index'], entry['code']) for entry in result['skipped']] == [(0, 'OUT_OF_TIME')]
+    with pikepdf.open(tmp_path/'out.pdf') as pdf:
+        assert [target.MARKER in page.obj for page in pdf.pages] == [False, True, True, True, True]
 
 
 def test_in_place_keeps_the_page_limit(tmp_path, monkeypatch):

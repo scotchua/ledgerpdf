@@ -472,9 +472,9 @@ def removed_pages(root):
         page.keyboard.press('Delete')
         expect(thumbs).to_have_count(2, timeout=15000)
         send_out(page)
-        status(page, 'That is the original PDF')
+        status(page, 'This document was made from that file')
         page.keyboard.press(f'{MOD}+s')
-        status(page, 'That is the original PDF')
+        status(page, 'This document was made from that file')
         page.wait_for_timeout(1000)
         assert {file: digest(file) for file in before} == before
     assert private(folder) == [] and kept(root / 'profile-removed') == []
@@ -504,7 +504,7 @@ def long_ago(root):
         for _ in range(55):
             page.keyboard.press(']')
         send_out(page)
-        status(page, 'That is the original PDF')
+        status(page, 'This document was made from that file')
         page.keyboard.press(f'{MOD}+s')
         status(page, 'use Save over original')
         page.keyboard.press(f'{MOD}+s')
@@ -515,7 +515,7 @@ def long_ago(root):
     }) as page:
         wait_open(page)
         send_out(page)
-        status(page, 'That is the original PDF')
+        status(page, 'This document was made from that file')
     assert {file: digest(file) for file in before} == before
     print('PASS an original is still protected after 50 more changes', flush=True)
 
@@ -586,7 +586,7 @@ def reopened_copy(root):
         }) as page:
             wait_open(page)
             send_out(page)
-            status(page, 'That is the original PDF')
+            status(page, 'This document was made from that file')
             page.keyboard.press('Escape')
             if len(picks) > 1:
                 page.keyboard.press(f'{MOD}+Shift+s')
@@ -603,7 +603,7 @@ def reopened_copy(root):
     }) as page:
         wait_open(page)
         send_out(page)
-        status(page, 'That is the original PDF')
+        status(page, 'This document was made from that file')
         page.keyboard.press('Escape')
         page.keyboard.press(f'{MOD}+Shift+s')
         status(page, 'use Save over original')
@@ -612,13 +612,63 @@ def reopened_copy(root):
     print('PASS a reopened copy still protects its original, even one changed since', flush=True)
 
 
+def saved_as_another(root):
+    """A LedgerPDF file saved under another name is an original of the new one, and stays one after a reopen."""
+    folder, profile = root / 'another', root / 'profile-another'
+    folder.mkdir()
+    source, first, second, third = (folder / name for name in ('Rent.pdf', 'A.pdf', 'B.pdf', 'C.pdf'))
+    make_source(source)
+    with hidden_electron(APP, None, profile, {
+        'WPT_DEV_OPEN': str(source), 'WPT_DEV_BINDER_SAVE_SEQUENCE': json.dumps([str(first)]),
+    }) as page:
+        wait_open(page)
+        close_editor(change(page, 'Rent for March is due.', 'Rent for April is paid.'))
+        page.keyboard.press(f'{MOD}+s')
+        until(page, lambda: first.exists() and first.stat().st_size, 'not saved')
+        status(page, 'Saved')
+    before = digest(first)
+    with hidden_electron(APP, first, profile, {
+        'WPT_DEV_BINDER_SAVE_SEQUENCE': json.dumps([str(second)]),
+    }) as page:
+        wait_open(page)
+        close_editor(change(page, 'Rent for April is paid.', 'Rent for May is paid.'))
+        page.keyboard.press(f'{MOD}+Shift+s')
+        until(page, lambda: second.exists() and second.stat().st_size, 'not saved as another')
+        status(page, 'Saved B.pdf')
+        # A plain Save afterwards must not forget it.
+        page.locator('.thumb-num').nth(0).click()
+        page.keyboard.press(']')
+        size = digest(second)
+        page.keyboard.press(f'{MOD}+s')
+        until(page, lambda: digest(second) != size, 'not saved again')
+        status(page, 'Saved B.pdf')
+        page.wait_for_timeout(1500)
+    # Moved and renamed since, it is still known by what it holds.
+    first.rename(third)
+    for target in (third, first):
+        if target is first:
+            third.rename(first)
+        with hidden_electron(APP, second, profile, {
+            'WPT_DEV_BINDER_SAVE_SEQUENCE': json.dumps([str(target), str(target)]),
+        }) as page:
+            wait_open(page)
+            page.keyboard.press(f'{MOD}+Shift+s')
+            status(page, 'This document was made from that file')
+            send_out(page)
+            status(page, 'This document was made from that file')
+            page.keyboard.press('Escape')
+        assert digest(target) == before, 'the file B was made from was replaced'
+    assert private(folder) == [] and kept(profile) == [], (private(folder), kept(profile))
+    print('PASS a LedgerPDF file saved under another name is protected from the new one', flush=True)
+
+
 def main():
     SHOTS.mkdir(parents=True, exist_ok=True)
     with hidden_test_directory('ledgerpdf-edit-in-place-') as root:
         root = root.resolve()
         chosen = sys.argv[1:]
         for part in (edit_and_save, replace_original, recover, recover_unsaved, say_what_was_lost, keep_original, removed_pages,
-                     long_ago, given_up, reopened_copy):
+                     long_ago, given_up, reopened_copy, saved_as_another):
             if not chosen or part.__name__ in chosen:
                 part(root)
 

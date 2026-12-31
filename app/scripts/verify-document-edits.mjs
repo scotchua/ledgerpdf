@@ -262,7 +262,8 @@ pdf.save(${JSON.stringify(original)})`])
     isCurrent: (file) => edits.owns(file),
     create: (near) => edits.create(near),
     accept: async (file) => { await edits.written(file); opened.add(file) },
-    discard: (files) => edits.discard(files)
+    discard: (files) => edits.discard(files),
+    origin: (file) => edits.originOf(file)
   }
   let engine = (command) => {
     const run = python(['-m', 'workpaper_engine.cli'], JSON.stringify(command))
@@ -349,7 +350,31 @@ pdf.save(${JSON.stringify(original)})`])
   engine = batch({ pages: [{}], skipped: [{ code: 'OUT_OF_TIME' }] })
   const [partly] = await call('document:recognizeText', [page(more.output)])
   assert.deepEqual([partly.recognized, partly.unread, partly.outOfTime], [1, 0, 1])
-  await edits.discard([partly.path])
+  // The window did not take that version, so it is deleted at once. One the document reads never is.
+  await edits.stillUsed([more.output])
+  await edits.notUsed([partly.path, more.output, original])
+  assert.ok(!existsSync(partly.path) && !edits.owns(partly.path) && existsSync(more.output) && existsSync(original))
+
+  // A page that was tried and not read waits for the others next time, in whichever version of the file.
+  engine = batch({ pages: [{}], skipped: [{ page_index: 0, code: 'READ_FAILED' }] })
+  const [tried] = await call('document:recognizeText', [page(more.output)])
+  assert.deepEqual(commands.at(-1).last_page_indices, [])
+  engine = batch({ pages: [{}], skipped: [{ page_index: 1, code: 'NO_TEXT' }, { page_index: 0, code: 'OUT_OF_TIME' }] })
+  const [next] = await call('document:recognizeText', [page(tried.path)])
+  assert.deepEqual(commands.at(-1).last_page_indices, [0])
+  // Time can run out before anything is read. That still counts as a try.
+  engine = (command) => command.cmd !== 'searchable_copy_batch' ? real(command) : { ok: true, result: {
+    output_path: null, pages: [], skipped: [{ page_index: 0, code: 'READ_FAILED' }, { page_index: 1, code: 'OUT_OF_TIME' }] } }
+  const [none] = await call('document:recognizeText', [page(next.path)])
+  assert.deepEqual(commands.at(-1).last_page_indices, [0, 1])
+  assert.deepEqual([none.path, none.recognized, none.unread, none.outOfTime], [undefined, 0, 1, 1])
+  assert.match(none.error, /Run it again/)
+  engine = batch({ pages: [{}, {}], skipped: [] })
+  const [rest] = await call('document:recognizeText', [page(next.path, [1])])
+  assert.deepEqual(commands.at(-1).last_page_indices, [1], 'only pages asked for')
+  const [all] = await call('document:recognizeText', [page(next.path)])
+  assert.deepEqual(commands.at(-1).last_page_indices, [1, 0], 'the one tried longest ago comes first')
+  await edits.notUsed([tried, next, rest, all].map((one) => one.path))
 
   const kept = privateFiles()
   engine = batch('WorkpaperError: SEARCHABLE_NO_BACKEND: No local OCR backend is available.')

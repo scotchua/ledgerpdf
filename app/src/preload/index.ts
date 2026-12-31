@@ -635,6 +635,10 @@ const api = {
   noteUnsavedWork: (name: string | null): void => ipcRenderer.send('document:unsavedWork', name),
   /** The private files the open document and its undo history still read. */
   editsInUse: (files: string[]): void => ipcRenderer.send('document:editsInUse', files),
+  /** Versions made for the open document that it did not take. */
+  editsNotUsed: (files: string[]): void => ipcRenderer.send('document:editsNotUsed', files),
+  /** The SHA-256 of the open binder's file as last read or written. */
+  binderSha256: (binder: string): Promise<string | undefined> => ipcRenderer.invoke('session:binderSha256', binder),
   /** Another document took over the window. `files` are the ones it reads. */
   documentReplaced: (binder: string | null = null, files: string[] = []): void =>
     ipcRenderer.send('session:documentReplaced', binder, files),

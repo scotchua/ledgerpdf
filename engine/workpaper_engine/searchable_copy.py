@@ -520,6 +520,8 @@ def searchable_copy_batch(command):
     any document the editor accepts, up to the usual page limit, and one page that
     cannot be read is reported instead of ending the run. After
     `time_limit_seconds` it starts no further page and keeps what it has read.
+    `last_page_indices` are pages an earlier run tried and could not read. They
+    wait, in that order, until every other page has had its turn.
     """
     in_place = command.get('in_place') is True
     limit = command.get('time_limit_seconds') if in_place else None
@@ -545,6 +547,10 @@ def searchable_copy_batch(command):
                     _refuse('UNSUPPORTED_PDF', 'Choose existing physical pages.')
                 seen.add(i)
             indices = sorted(raw_indices)
+        later = command.get('last_page_indices') if in_place else None
+        if isinstance(later, list):
+            later = [i for i in dict.fromkeys(i for i in later if type(i) is int) if i in set(indices)]
+            indices = [i for i in indices if i not in set(later)] + later
         recognized = []
         skipped = []
         pinned_backend = None
@@ -607,11 +613,20 @@ def searchable_copy_batch(command):
             finally:
                 rendered_page.close()
                 doc.close()
+        recognized.sort(key=lambda entry: entry[0])
+        skipped.sort(key=lambda entry: entry['page_index'])
+
+        def nothing_yet():
+            # Not a refusal: the caller has to learn which pages were tried, so the next run can start with the others.
+            return {'source_sha256': digest, 'page_count': page_count, 'backend': pinned_backend,
+                    'pages': [], 'skipped': skipped, 'output_path': None}
         if not recognized:
             codes = {entry['code'] for entry in skipped}
             if 'NO_BACKEND' in codes:
                 _refuse('NO_BACKEND', 'No local OCR backend is available.')
-            if codes & {'READ_FAILED', 'OUT_OF_TIME'}:
+            if 'OUT_OF_TIME' in codes:
+                return nothing_yet()
+            if 'READ_FAILED' in codes:
                 _refuse('READ_FAILED', 'The local OCR program failed or took too long on the scanned pages.')
             if codes == {'ALREADY_SEARCHABLE'}:
                 _refuse('ALREADY_SEARCHABLE', 'Every page already has searchable text.')
@@ -635,6 +650,8 @@ def searchable_copy_batch(command):
         skipped.sort(key=lambda entry: entry['page_index'])
         recognized = [entry for entry in recognized if entry[0] not in failed]
         if not recognized:
+            if any(entry['code'] == 'OUT_OF_TIME' for entry in skipped):
+                return nothing_yet()
             _refuse('NO_TEXT', 'No text could be placed on the scanned pages.')
         with _open_pdf(data) as pdf:
             for idx, words, geom in recognized:

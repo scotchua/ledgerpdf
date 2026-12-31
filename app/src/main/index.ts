@@ -485,7 +485,7 @@ const pageList = (raw: unknown): number[] =>
 const textList = (raw: unknown): string[] => Array.isArray(raw) ? raw.filter((item): item is string => typeof item === 'string') : []
 
 /** The PDF an edited document was made from is replaced only through Save over original. */
-const IS_ORIGINAL = 'That is the original PDF, and it was not changed. Choose a different name, or use Save over original.'
+const IS_ORIGINAL = 'This document was made from that file, so it was not changed. Choose a different name. To replace a PDF you just opened, use Save over original.'
 /**
  * `originals` can be places a saved file only remembers. One that is gone, or on
  * a drive that is not connected, must not stop a save, so it is compared by name.
@@ -1526,7 +1526,8 @@ function registerIpc(): void {
       await documentEdits.written(file)
       authorizeOpenedInput(file)
     },
-    discard: (files) => documentEdits.discard(files)
+    discard: (files) => documentEdits.discard(files),
+    origin: (canonical) => documentEdits.originOf(canonical)
   }
   registerNativeEditorIpc({
     assertTrusted: assertTrustedIpc,
@@ -2416,6 +2417,18 @@ function registerIpc(): void {
   ipcMain.on('document:editsInUse', (event, files: unknown) => {
     assertTrustedIpc(event)
     void documentEdits.stillUsed(textList(files))
+  })
+
+  /** Versions made for the document that it did not take, because it changed in the meantime. */
+  ipcMain.on('document:editsNotUsed', (event, files: unknown) => {
+    assertTrustedIpc(event)
+    void documentEdits.notUsed(textList(files))
+  })
+
+  /** The bytes of the open binder as this window last read or wrote them. A document saved from it remembers them. */
+  ipcMain.handle('session:binderSha256', (event, binder: unknown): string | undefined => {
+    assertTrustedIpc(event)
+    return knownBinderBytes.get(openedBinderPath(binder))
   })
 
   ipcMain.on('session:setDirty', (_e, dirty: unknown, workspaceDirty: unknown) => {

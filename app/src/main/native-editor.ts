@@ -272,6 +272,8 @@ export interface DocumentFiles {
   /** The version is complete: let the window read it. */
   accept: (file: string) => Promise<void>
   discard: (files: readonly string[]) => Promise<void>
+  /** The file a person opened that this version was made from, or the path itself. */
+  origin: (canonical: string) => string
 }
 
 export interface NativeEditorDeps {

@@ -25,7 +25,7 @@ const request = z.array(z.strictObject({
 interface BatchResult {
   output_path?: unknown
   pages?: unknown[]
-  skipped?: Array<{ code?: unknown }>
+  skipped?: Array<{ page_index?: unknown; code?: unknown }>
 }
 
 /** Long enough for a slow computer to read this many pages. What was read by then is kept. */
@@ -54,6 +54,8 @@ function reason(raw: string | undefined): string | undefined {
  */
 export function registerDocumentOcrIpc(deps: Dependencies): void {
   let running = false
+  /** Pages tried and not read, the longest ago first, by the file they came from. A slow page must not use up every run. */
+  const unread = new Map<string, Set<number>>()
   ipcMain.handle('document:recognizeText', async (event, raw: unknown): Promise<RecognizedFile[]> => {
     deps.assertTrusted(event)
     const files = request.parse(raw)
@@ -73,10 +75,13 @@ export function registerDocumentOcrIpc(deps: Dependencies): void {
           const verified = await verifyOpenDocumentOriginal(
             { path: file.path, sha256: file.sha256, pageCount: file.pageCount, sourceIndex: 0 }, boundary)
           target = await deps.document.create(verified.canonical)
+          const origin = deps.document.origin(verified.canonical)
+          const before = unread.get(origin) ?? new Set<number>()
           const seconds = readingSeconds(file.pages.length)
           const res = await deps.runEngine({
             cmd: 'searchable_copy_batch', path: verified.canonical, output_path: target,
             expected_sha256: verified.sha256, page_indices: [...new Set(file.pages)], in_place: true,
+            last_page_indices: [...before].filter((page) => file.pages.includes(page)),
             time_limit_seconds: seconds
             // The rest is for the last page, for checking every page it read and for writing the file.
           }, { timeoutMs: (2 * seconds + 5 * 60) * 1000 })
@@ -89,15 +94,27 @@ export function registerDocumentOcrIpc(deps: Dependencies): void {
             continue
           }
           const result = (res.result ?? {}) as BatchResult
+          const skipped = result.skipped ?? []
+          for (const { page_index: page, code } of skipped) {
+            if (typeof page !== 'number' || code === 'OUT_OF_TIME' || code === 'ALREADY_SEARCHABLE') continue
+            before.delete(page)
+            before.add(page)
+          }
+          unread.set(origin, before)
+          const already = skipped.filter((page) => page.code === 'ALREADY_SEARCHABLE').length
+          const outOfTime = skipped.filter((page) => page.code === 'OUT_OF_TIME').length
+          if (result.output_path === null) {
+            await deps.document.discard([target])
+            out.push({ ...nothing, alreadySearchable: already, unread: skipped.length - already - outOfTime, outOfTime,
+              error: 'Time ran out before any page could be read. Run it again: it starts with the pages it has not tried yet.' })
+            continue
+          }
           if (typeof result.output_path !== 'string' || await realpath(result.output_path) !== target) {
             throw new Error('The searchable version was not written where it was asked for.')
           }
           await reverifyOpenDocumentOriginal(verified, boundary)
           deps.assertTrusted(event)
           await deps.document.accept(target)
-          const skipped = result.skipped ?? []
-          const already = skipped.filter((page) => page.code === 'ALREADY_SEARCHABLE').length
-          const outOfTime = skipped.filter((page) => page.code === 'OUT_OF_TIME').length
           out.push({ from: file.path, path: target, recognized: result.pages?.length ?? 0,
             alreadySearchable: already, unread: skipped.length - already - outOfTime, outOfTime })
         } catch (error) {

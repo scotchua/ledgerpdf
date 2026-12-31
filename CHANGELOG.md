@@ -14,7 +14,8 @@ Versioning once a stable compatibility promise is published.
   searchable text to every scanned page without making a separate file. Pages
   look the same, and a page or file that cannot be read no longer stops the rest. It
   reads PDFs of up to 500 pages. If a long scan runs out of time, the pages read
-  so far are kept, and running it again reads the rest.
+  so far are kept, and running it again reads the rest, starting with pages it
+  has not tried yet.
 - **Save keeps your original.** The first Save of a PDF you opened suggests a
   separate "(edited)" file in the same folder. **Save over original…** is a new
   choice beside Save. It asks first, and refuses if another program changed the
@@ -24,7 +25,8 @@ Versioning once a stable compatibility promise is published.
   of such a file says what the copy does not have. No other command can replace
   an original, including **Save**, **Save As** and **Save a copy to send out**. A
   saved file remembers its originals, so this holds after you reopen it too, and
-  even if another program changed the original in the meantime.
+  even if another program changed the original in the meantime. A LedgerPDF file
+  you save under another name counts as an original of the new file.
 - **Unsaved edits survive a crash.** If LedgerPDF stops before the first Save of
   a PDF you opened, opening that PDF again offers your work back, even from a
   folder you can only read. LedgerPDF says so if your last changes could not be
