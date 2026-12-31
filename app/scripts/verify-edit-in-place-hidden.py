@@ -685,7 +685,13 @@ def save_asks(root):
     def turn_and_save(page):
         page.locator('.thumb-num').nth(0).click()
         page.keyboard.press(']')
-        page.keyboard.press(f'{MOD}+s')
+        # "Saved" shows a moment before the save has quite ended. A Save in that moment is told to wait.
+        for _ in range(20):
+            page.keyboard.press(f'{MOD}+s')
+            page.wait_for_timeout(500)
+            if 'Wait for the current open or save' not in page.locator('footer.statusbar').inner_text():
+                return
+        raise AssertionError('the earlier save never ended')
 
     make_source(source)
     with hidden_electron(APP, None, profile, {
