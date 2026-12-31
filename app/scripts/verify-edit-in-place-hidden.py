@@ -676,6 +676,47 @@ def saved_as_another(root):
     print('PASS a LedgerPDF file saved under another name is protected from the new one', flush=True)
 
 
+def save_asks(root):
+    """After one Save over original, and after one separate copy, the next Save still asks before it replaces anything."""
+    folder, profile = root / 'asks', root / 'profile-asks'
+    folder.mkdir()
+    source, copy, other = folder / 'Rent.pdf', folder / 'Rent (edited).pdf', folder / 'Rent again.pdf'
+
+    def turn_and_save(page):
+        page.locator('.thumb-num').nth(0).click()
+        page.keyboard.press(']')
+        page.keyboard.press(f'{MOD}+s')
+
+    make_source(source)
+    with hidden_electron(APP, None, profile, {
+        'WPT_DEV_OPEN': str(source), 'WPT_DEV_SAVE_OVER_RESPONSE': 'replace', 'WPT_DEV_REPLACE_RESPONSE': 'cancel',
+    }) as page:
+        wait_open(page)
+        save_over(page)
+        status(page, 'Saved Rent.pdf')
+        saved = digest(source)
+        turn_and_save(page)
+        status(page, 'Nothing was saved. Rent.pdf was not changed.')
+        page.wait_for_timeout(1000)
+        assert digest(source) == saved, 'a plain Save replaced the original without a yes'
+    source.unlink()
+    make_source(source)
+    before = digest(source)
+    with hidden_electron(APP, None, profile, {
+        'WPT_DEV_OPEN': str(source), 'WPT_DEV_REPLACE_RESPONSE': 'copy',
+        'WPT_DEV_BINDER_SAVE_SEQUENCE': json.dumps([str(copy), str(other)]),
+    }) as page:
+        wait_open(page)
+        page.keyboard.press(f'{MOD}+s')
+        status(page, 'Saved Rent (edited).pdf')
+        saved = digest(copy)
+        turn_and_save(page)
+        status(page, 'Saved Rent again.pdf')
+        page.wait_for_timeout(1000)
+        assert (digest(source), digest(copy)) == (before, saved) and other.stat().st_size
+    print('PASS every later Save asks, and can make a separate copy instead', flush=True)
+
+
 def edit_while_reading(root):
     """Editing one PDF while scans are read keeps the text read in the others, and quitting then leaves nothing behind."""
     folder, profile = root / 'reading', root / 'profile-reading'
@@ -729,7 +770,7 @@ def main():
         root = root.resolve()
         chosen = sys.argv[1:]
         for part in (edit_and_save, replace_original, recover, recover_unsaved, say_what_was_lost, keep_original, removed_pages,
-                     long_ago, given_up, reopened_copy, saved_as_another, edit_while_reading):
+                     long_ago, given_up, reopened_copy, saved_as_another, save_asks, edit_while_reading):
             if not chosen or part.__name__ in chosen:
                 part(root)
 

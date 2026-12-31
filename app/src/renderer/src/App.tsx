@@ -3008,6 +3008,7 @@ export default function App(): React.JSX.Element {
    * The first save of an opened PDF makes a separate edited copy beside it.
    * `over` replaces the original instead, after main asks. Nothing else does:
    * main refuses the original's name when it is picked in the Save As window.
+   * Every later save asks too: replace the file, or make a separate copy.
    */
   const saveBinder = useCallback(
     async (forceDialog = false, over = false) => {
@@ -3016,15 +3017,25 @@ export default function App(): React.JSX.Element {
       saving.current = true
       try {
         if (over && !openedOriginal) {
-          return setStatus(binderPath ? 'There is no separate original. Save updates this file.'
+          return setStatus(binderPath ? 'There is no separate original. Use Save, which asks before it replaces this file.'
             : 'There is no original to save over. Use Save.')
         }
         let target = session
         let out = over ? openedOriginal!.path : forceDialog ? null : binderPath
+        const revision = liveRevision.current
+        const documentId = liveDocumentId.current
+        const changedMeanwhile = (): boolean =>
+          revision !== liveRevision.current || documentId !== liveDocumentId.current ||
+          session !== liveRefs.current.session || binderPath !== liveRefs.current.binderPath ||
+          pageCounts !== pageCountsRef.current || includeTapeVariance !== includeTapeVarianceRef.current
+        if (out && !over) {
+          const answer = await window.wpt.askReplace(out)
+          if (answer === 'cancel') return setStatus(`Nothing was saved. ${baseName(out)} was not changed.`)
+          if (changedMeanwhile()) return setStatus('The binder changed while you were answering. Review it and save again.')
+          if (answer === 'copy') out = null
+        }
         const ticket = out && !over ? undefined : crypto.randomUUID()
         if (!out) {
-          const revision = liveRevision.current
-          const documentId = liveDocumentId.current
           const name = binderPath ? `${baseName(binderPath).replace(/\.pdf$/i, '')} (editable copy).pdf`
             : firstSaveName(binderStem, [...(openedOriginal ? [openedOriginal.path] : []),
               ...session.sources.flatMap((source) => [source.path, source.name])])
@@ -3033,9 +3044,7 @@ export default function App(): React.JSX.Element {
             ? openedOriginal.path.slice(0, openedOriginal.path.length - baseName(openedOriginal.path).length) : ''
           out = await window.wpt.chooseBinderOutput(folder + name, ticket)
           if (!out) return
-          if (revision !== liveRevision.current || documentId !== liveDocumentId.current ||
-              session !== liveRefs.current.session || binderPath !== liveRefs.current.binderPath ||
-              pageCounts !== pageCountsRef.current || includeTapeVariance !== includeTapeVarianceRef.current) {
+          if (changedMeanwhile()) {
             return setStatus('The binder changed while choosing a destination. Review it and save again.')
           }
           if (out === workingSourceOwner.current && out !== binderPath) {
@@ -5051,7 +5060,7 @@ export default function App(): React.JSX.Element {
         <button onClick={() => void openBinder()} title={`Open a binder  ${MOD}O`}>
           Open
         </button>
-        {/* Save updates this binder. The menu separates editable and permanent copies. */}
+        {/* Save asks before it replaces the open file. The menu separates editable and permanent copies. */}
         <SaveMenu
           onSave={() => void saveBinder(false)}
           onSaveAs={() => void saveBinder(true)}

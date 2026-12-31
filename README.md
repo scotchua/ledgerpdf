@@ -60,7 +60,8 @@ tapes that show their addends, and link a figure to the page that supports it.
   look the same. The words are estimates, so check figures against the page.
 - **Your original stays as it was.** The first Save of a PDF you opened suggests
   a separate file, such as `Lease (edited).pdf`. To replace the original, open
-  the arrow beside Save and choose **Save over original…**, which asks first.
+  the arrow beside Save and choose **Save over original…**, which asks first. Every later Save asks before it
+  replaces the file, or makes a separate copy.
 - **Edit a separate copy.** Under PDF tools, choose a saved PDF and select a printed text run or one
   image use. Find editable text on the page, then replace or remove eligible
   text, or replace, move or resize the image use. Preview every change before saving a

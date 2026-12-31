@@ -19,7 +19,8 @@ Versioning once a stable compatibility promise is published.
 - **Save keeps your original.** The first Save of a PDF you opened suggests a
   separate "(edited)" file in the same folder. **Save over original…** is a new
   choice beside Save. It asks first, and refuses if another program changed the
-  file after you opened it. Undo still works afterward. It also refuses when the
+  file after you opened it. Undo still works afterward. Every later Save asks
+  before it replaces a file, and offers a separate copy first. **Save over original…** also refuses when the
   original is digitally signed or has attached files, layers, a password or a
   dynamic form, which a saved LedgerPDF file cannot keep. Saving a separate copy
   of such a file says what the copy does not have. No other command can replace

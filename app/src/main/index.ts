@@ -69,7 +69,7 @@ import {
   DESTINATION_UNREADABLE as DESTINATION_UNREAD,
   DocumentEdits
 } from './document-edits'
-import { documentFileName, EDITS_FOLDER_UNUSABLE, type SaveOverOriginalResult } from '../shared/document-edit'
+import { documentFileName, EDITS_FOLDER_UNUSABLE, type ReplaceAnswer, type SaveOverOriginalResult } from '../shared/document-edit'
 import { registerDocumentOcrIpc } from './document-ocr'
 import { registerExceptionWorkbookIpc } from './exception-register'
 import { registerFormCopyIpc } from './form-copy'
@@ -1788,6 +1788,28 @@ function registerIpc(): void {
    * still shows them. The export then replaces the original only while it still
    * holds the bytes that were opened.
    */
+  // A plain Save never replaces a file by itself, however often the person has saved it. The default is a separate copy.
+  ipcMain.handle('binder:askReplace', async (_e, binder: unknown): Promise<ReplaceAnswer> => {
+    assertTrustedIpc(_e)
+    const target = assertAllowed(allowedOutputs, binder, 'output path')
+    if (!existsSync(target)) return 'replace'
+    // A hidden test has nobody to answer. One that is about this question sets the answer.
+    if (isDev && backgroundTest) {
+      const scripted = process.env.WPT_DEV_REPLACE_RESPONSE
+      return scripted === 'copy' || scripted === 'cancel' ? scripted : 'replace'
+    }
+    const window = BrowserWindow.fromWebContents(_e.sender)
+    const question = {
+      type: 'question' as const,
+      title: 'Save',
+      message: `Replace ${path.basename(target)}?`,
+      detail: 'You can save a separate copy instead. If you replace it, LedgerPDF does not keep the old version.',
+      buttons: ['Save a Copy…', 'Replace', 'Cancel'], defaultId: 0, cancelId: 2, noLink: true
+    }
+    const { response } = await (window ? dialog.showMessageBox(window, question) : dialog.showMessageBox(question))
+    return response === 0 ? 'copy' : response === 1 ? 'replace' : 'cancel'
+  })
+
   ipcMain.handle('document:saveOverOriginal', async (_e, original: unknown, sha256: unknown, ticket: unknown, kept: unknown):
   Promise<SaveOverOriginalResult> => {
     assertTrustedIpc(_e)

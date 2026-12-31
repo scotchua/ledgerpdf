@@ -30,6 +30,9 @@ export interface RecognizedFile {
   error?: string
 }
 
+/** What a person wants when Save would replace the file they are working in. */
+export type ReplaceAnswer = 'copy' | 'replace' | 'cancel'
+
 /** What came of asking to save over the original. */
 export type SaveOverOriginalResult =
   | { ok: true; snapshot: string }

@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 const EDGE = 8
 
-/** Save updates the current binder. Keep editable copies and permanent
+/** Save asks before it replaces the current binder. Keep editable copies and permanent
  * send-out copies separate so their consequences are visible before picking a file. */
 export function SaveMenu({
   onSave,
