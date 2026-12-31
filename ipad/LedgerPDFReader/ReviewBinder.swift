@@ -105,7 +105,7 @@ struct ReviewBinder: Equatable {
     enum ReviewError: LocalizedError {
         case invalidDocument, stale, wrongRole, missingPage, missingItem, noChange
         case blankText, invalidTransition, openFindings, invalidTape, unverifiedEvidence
-        case duplicateName, totalOverflow, invalidMapping, invalidImport
+        case duplicateName, totalOverflow, invalidMapping, invalidImport, pendingReview
 
         var errorDescription: String? {
             switch self {
@@ -122,6 +122,7 @@ struct ReviewBinder: Equatable {
             case .unverifiedEvidence: return "The linked evidence could not be verified for this PDF."
             case .duplicateName: return "A snapshot with this name already exists on this page."
             case .totalOverflow: return "The snapshot totals are outside the supported range."
+            case .pendingReview: return "Ask the reviewer to return or resolve submitted corrections before starting a new period."
             case .invalidMapping: return "Confirm a one-to-one page mapping to roll the binder forward."
             case .invalidImport: return "This synthetic review fixture cannot be imported for the current PDF."
             }
@@ -177,6 +178,7 @@ struct ReviewBinder: Equatable {
         guard actor == .preparer else { throw ReviewError.wrongRole }
         guard Self.valid(document) else { throw ReviewError.invalidDocument }
 
+        guard !findings.contains(where: { $0.state == .submitted }) else { throw ReviewError.pendingReview }
         let previousByID = Dictionary(uniqueKeysWithValues: pages.map { ($0.id, $0) })
         guard !mapping.isEmpty, Set(mapping.values).count == mapping.count,
               mapping.allSatisfy({ id, index in
@@ -329,6 +331,7 @@ struct ReviewBinder: Equatable {
                                         by actor: Role, text: String) throws {
         guard let index = findings.firstIndex(where: { $0.id == id }) else { throw ReviewError.missingItem }
         let current = findings[index]
+        guard pages.contains(where: { $0.id == current.pageID }) else { throw ReviewError.missingPage }
         guard allowed.contains(current.state) else { throw ReviewError.invalidTransition }
         let reason = try Self.requiredText(text)
         findings[index].state = state
@@ -420,7 +423,7 @@ extension ReviewBinder {
 
     /// Reads the frozen synthetic review schema. Historical approvals stay in the event list.
     static func importLegacy(_ data: Data, document: Document) throws -> Self {
-        guard data.count <= 512 * 1024,
+        guard data.count <= 512 * 1024, String(data: data, encoding: .utf8) != nil,
               let package = try? StrictJSONParser.parse(Array(data)).root,
               let object = package.objectValue,
               object.hasOnlyKeys(["version", "digest", "count", "entries"]),

@@ -320,11 +320,20 @@ final class BinderUITests: XCTestCase {
         // SwiftUI can create a control in the hierarchy before it scrolls into view.
         // Use its frame to choose a direction, with bounded gestures for a missing frame.
         for _ in 0..<5 where !element.isHittable {
-            if !element.frame.isEmpty && element.frame.midY < scroll.frame.minY {
-                scroll.swipeDown()
-            } else {
-                scroll.swipeUp()
+            let bounds = scroll.frame
+            let target = element.frame
+            let distance = target.midY - bounds.midY
+            if target.isEmpty || abs(distance) > 2 * bounds.height {
+                if !target.isEmpty && distance < 0 { scroll.swipeDown() }
+                else { scroll.swipeUp() }
+                continue
             }
+            // A full flick can skip past a short history row in both directions.
+            // Drag toward the center and stop without inertial scrolling.
+            let offset = min(0.38, max(-0.38, distance / (2 * max(1, bounds.height))))
+            let start = scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5 + offset))
+            let end = scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5 - offset))
+            start.press(forDuration: 0.08, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0.2)
         }
     }
 

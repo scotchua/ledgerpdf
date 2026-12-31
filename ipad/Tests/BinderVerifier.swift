@@ -608,7 +608,11 @@ private func verifyImport(_ script: Script) throws {
                 && queue[0].pageID == imported.pages[1].id && queue[0].text == "Check balance",
                 "Historical finding was not preserved as outstanding")
 
+    var corrupt = legacy(entries)
+    let textRange = try present(corrupt.range(of: Data("Prior note".utf8)), "Missing text corruption target")
+    corrupt[textRange.lowerBound] = 0xff
     let bad: [(String, Data)] = [
+        ("Invalid UTF-8 inside comment", corrupt),
         ("Malformed JSON", Data("{".utf8)),
         ("Missing source", legacy(entries, digest: "")),
         ("Wrong digest", legacy(entries, digest: replacement.digest)),
@@ -692,6 +696,17 @@ private func verifyRevisionsAndIsolation(_ script: Script) throws {
     try refuse(.mark(script.pageA, true), in: next, "Command from replaced PDF session",
                session: evidence.session)
     try refuse(.mark(script.pageB, true), in: next, "Removed page is not a valid target")
+    let missing = try present(next.findings.first { $0.pageID == script.pageB }, "Expected removed target")
+    try refuse(.correct(missing.id, "No evidence"), in: next, "Correcting an orphaned finding")
+    let submitted = try present(script.states["08"], "Missing submitted finding")
+    var pending = submitted
+    for (document, mapping) in [(evidence, unchangedOrdinals), (replacement, valid)] {
+        try deny("Carrying a submitted correction into a different review period") {
+            try pending.rollForward(to: document, mapping: mapping, revision: submitted.revision,
+                                    actor: .preparer, session: evidence.session)
+        }
+        try unchanged(submitted, pending, "Rejected pending correction roll-forward")
+    }
     let onceRemoved = script.pageB
     try deny("Reattach an orphan with an existing historical page ID") {
         try next.rollForward(to: replacement, mapping: [onceRemoved: 3], revision: next.revision,

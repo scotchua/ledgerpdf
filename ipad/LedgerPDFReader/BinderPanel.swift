@@ -59,6 +59,16 @@ struct BinderPanel: View {
                 .accessibilityIdentifier("binder.close")
             }.padding(.horizontal, 16).padding(.vertical, 6)
             Divider()
+            if let message = warning {
+                HStack {
+                    Label(message, systemImage: "exclamationmark.triangle")
+                        .font(.subheadline).accessibilityIdentifier("binder.warning")
+                    Spacer()
+                    Button("Dismiss") { warning = nil }.frame(minHeight: 44)
+                }
+                .padding(.horizontal).background(.orange.opacity(0.14))
+                .onAppear { UIAccessibility.post(notification: .announcement, argument: message) }
+            }
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     Text("Review simulation · Only in this window. Closing the PDF or quitting discards binder work.")
@@ -93,9 +103,6 @@ struct BinderPanel: View {
                 } catch { return error.localizedDescription }
             }
         }
-        .alert("Couldn’t update the binder", isPresented: Binding(
-            get: { warning != nil }, set: { if !$0 { warning = nil } }
-        )) { Button("OK") { warning = nil } } message: { Text(warning ?? "") }
         .alert("Confirm change", isPresented: Binding(get: { confirmation != nil },
                 set: { if !$0 { confirmation = nil } }), presenting: confirmation) { decision in
             switch decision {
@@ -258,7 +265,7 @@ struct BinderPanel: View {
                 } label: {
                     Label("Attach Current Tape", systemImage: "plus.circle").frame(minHeight: 44)
                 }
-                .disabled(tape.calculated == nil || tape.editing || tape.problem != nil)
+                .disabled(tape.committedForReview() == nil)
                 .accessibilityIdentifier("binder.attach")
                 if let amount = tape.calculated, !tape.editing, tape.problem == nil {
                     Text("Live total  \(CalculatorTape.amount(amount))").font(.subheadline)
@@ -289,6 +296,7 @@ struct BinderPanel: View {
                         Button("Replace with Live Tape") {
                             confirmation = .replace(b, page.id, snapshot.id, tape)
                         }.frame(minHeight: 44)
+                        .disabled(tape.committedForReview() == nil)
                         Button("Remove Snapshot", role: .destructive) {
                             confirmation = .remove(b, page.id, snapshot.id)
                         }.frame(minHeight: 44)
@@ -330,19 +338,21 @@ struct BinderPanel: View {
                     if let latest = b.history.last(where: { $0.findingID == f.id }), latest.text != f.text {
                         Text("\(latest.author) · \(latest.text)").font(.subheadline).foregroundStyle(.secondary)
                     }
-                    if f.assignee == .preparer && b.role == .preparer {
-                        Button("Submit Correction") { start(b, "Submit Correction") { .correct(f.id, $0) } }
-                            .buttonStyle(.bordered).controlSize(.large).accessibilityIdentifier("binder.correct.\(i)")
-                    } else if b.role == .reviewer && f.state == .submitted {
-                        adaptive {
-                            Button("Return") { start(b, "Return to Preparer") { .sendBack(f.id, $0) } }
-                                .accessibilityIdentifier("binder.return.\(i)")
-                            Button("Resolve") { start(b, "Resolve Finding") { .resolve(f.id, $0) } }
-                                .accessibilityIdentifier("binder.resolve.\(i)")
+                    if b.pages.contains(where: { $0.id == f.pageID }) {
+                        if f.assignee == .preparer && b.role == .preparer {
+                            Button("Submit Correction") { start(b, "Submit Correction") { .correct(f.id, $0) } }
+                                .buttonStyle(.bordered).controlSize(.large).accessibilityIdentifier("binder.correct.\(i)")
+                        } else if b.role == .reviewer && f.state == .submitted {
+                            adaptive {
+                                Button("Return") { start(b, "Return to Preparer") { .sendBack(f.id, $0) } }
+                                    .accessibilityIdentifier("binder.return.\(i)")
+                                Button("Resolve") { start(b, "Resolve Finding") { .resolve(f.id, $0) } }
+                                    .accessibilityIdentifier("binder.resolve.\(i)")
+                            }
+                        } else if b.role == .reviewer && f.state == .resolved {
+                            Button("Reopen") { start(b, "Reopen Finding") { .reopen(f.id, $0) } }
+                                .frame(minHeight: 44).accessibilityIdentifier("binder.reopen.\(i)")
                         }
-                    } else if b.role == .reviewer && f.state == .resolved {
-                        Button("Reopen") { start(b, "Reopen Finding") { .reopen(f.id, $0) } }
-                            .frame(minHeight: 44).accessibilityIdentifier("binder.reopen.\(i)")
                     }
                 }.binderCard()
             }
@@ -413,6 +423,7 @@ struct BinderPanel: View {
             pdf.verifiedTapeMatch(for: $0) != nil
         }
         binder = current
+        warning = nil
     }
 
     private func send(_ action: ReviewBinder.Action, _ b: ReviewBinder) {
@@ -420,12 +431,16 @@ struct BinderPanel: View {
     }
 
     private func roll(_ b: ReviewBinder) {
-        guard var current = binder else { return }
+        guard var current = binder, current.document == b.document, b.document.digest == pdf.sourceSHA256 else {
+            warning = ReviewBinder.ReviewError.stale.localizedDescription
+            return
+        }
         do {
             let mapping = Dictionary(uniqueKeysWithValues: b.pages.map { ($0.id, $0.index) })
             try current.rollForward(to: b.document, mapping: mapping, revision: b.revision,
                                     actor: b.role, session: pdf.tapeSessionID)
             binder = current
+            warning = nil
         } catch { warning = error.localizedDescription }
     }
 }
