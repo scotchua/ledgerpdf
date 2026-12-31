@@ -13,7 +13,13 @@ struct BinderPanel: View {
     @State private var pageIndex = 0
     @State private var tab = SectionName.pages
     @State private var editor: Entry?
-    @State private var warning: String?
+    @State private var warning: PanelWarning?
+
+    private struct PanelWarning: Identifiable {
+        let id = UUID()
+        let message: String
+        init(_ message: String) { self.message = message }
+    }
     @State private var confirmation: Decision?
 
     private enum SectionName: String, CaseIterable {
@@ -59,15 +65,16 @@ struct BinderPanel: View {
                 .accessibilityIdentifier("binder.close")
             }.padding(.horizontal, 16).padding(.vertical, 6)
             Divider()
-            if let message = warning {
+            if let notice = warning {
                 HStack {
-                    Label(message, systemImage: "exclamationmark.triangle")
+                    Label(notice.message, systemImage: "exclamationmark.triangle")
                         .font(.subheadline).accessibilityIdentifier("binder.warning")
                     Spacer()
                     Button("Dismiss") { warning = nil }.frame(minHeight: 44)
                 }
                 .padding(.horizontal).background(.orange.opacity(0.14))
-                .onAppear { UIAccessibility.post(notification: .announcement, argument: message) }
+                .id(notice.id)
+                .onAppear { UIAccessibility.post(notification: .announcement, argument: notice.message) }
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
@@ -309,7 +316,7 @@ struct BinderPanel: View {
     private func sourceButton(_ source: TapeSource) -> some View {
         Button("View source page \(source.pageIndex + 1)") {
             guard pdf.verifiedTapeMatch(for: source) != nil else {
-                warning = "This source can’t be verified."
+                warning = PanelWarning("This source can’t be verified.")
                 return
             }
             jump(source.pageIndex)
@@ -389,7 +396,7 @@ struct BinderPanel: View {
         var labels = [String]()
         for index in 0..<pdf.pageCount {
             guard let label = pdf.document.page(at: index)?.label ?? pdf.page(at: index)?.label else {
-                warning = "Page information is unavailable."
+                warning = PanelWarning("Page information is unavailable.")
                 return
             }
             labels.append(label)
@@ -407,7 +414,7 @@ struct BinderPanel: View {
                 binder = try ReviewBinder.importLegacy(Data(sample.utf8), document: document)
                 #endif
             } else { binder = try ReviewBinder(document: document) }
-        } catch { warning = error.localizedDescription }
+        } catch { warning = PanelWarning(error.localizedDescription) }
     }
 
     private func start(_ b: ReviewBinder, _ title: String, _ original: String = "",
@@ -427,12 +434,12 @@ struct BinderPanel: View {
     }
 
     private func send(_ action: ReviewBinder.Action, _ b: ReviewBinder) {
-        do { try commit(action, from: b) } catch { warning = error.localizedDescription }
+        do { try commit(action, from: b) } catch { warning = PanelWarning(error.localizedDescription) }
     }
 
     private func roll(_ b: ReviewBinder) {
         guard var current = binder, current.document == b.document, b.document.digest == pdf.sourceSHA256 else {
-            warning = ReviewBinder.ReviewError.stale.localizedDescription
+            warning = PanelWarning(ReviewBinder.ReviewError.stale.localizedDescription)
             return
         }
         do {
@@ -441,7 +448,7 @@ struct BinderPanel: View {
                                     actor: b.role, session: pdf.tapeSessionID)
             binder = current
             warning = nil
-        } catch { warning = error.localizedDescription }
+        } catch { warning = PanelWarning(error.localizedDescription) }
     }
 }
 
