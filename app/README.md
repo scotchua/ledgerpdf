@@ -1948,8 +1948,9 @@ Findings from dogfooding actual tax-software output, each pinned by a test:
   engine, and packaged import/export are verified in CI. Signed and
   notarized release artifacts still require the platform credentials described
   in `../RELEASING.md` and final clean-machine installation checks.
-- Windows OCR is not implemented; scanned pages need OCR from a supported macOS
-  build or another approved workflow.
+- The packaged Windows app reads scans with its own Tesseract only. It checks
+  those files again when their size or modified time changes, and a damaged copy
+  means reinstalling. A Windows build run from source needs Tesseract installed.
 - Paired connectors support exact cross-references. The amount-comparison
   tool `binder_tie` creates page-level links. There is no
   general-purpose link inspector or arbitrary link-rectangle authoring yet.
