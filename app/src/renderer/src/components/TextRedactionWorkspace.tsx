@@ -70,6 +70,7 @@ export function TextRedactionWorkspace({
   const [selectedIds, setSelectedIds] = useState<string[]>([])
   const [result, setResult] = useState<TextRedactionApplyResult | null>(null)
   const [scans, setScans] = useState<{ scanned: number[]; notSearched: number[] }>({ scanned: [], notSearched: [] })
+  const [recheckNotSearched, setRecheckNotSearched] = useState<number[]>([])
   const [recheckMatches, setRecheckMatches] = useState<number | null>(null)
 
   useEffect(() => {
@@ -182,6 +183,7 @@ export function TextRedactionWorkspace({
         patterns
       })
       setRecheckMatches(check.matchCount)
+      setRecheckNotSearched(check.pagesNotSearched ?? [])
     } catch (err) {
       setError(plainError(err, 'The saved copy could not be checked.'))
     } finally {
@@ -332,8 +334,9 @@ export function TextRedactionWorkspace({
               )}
               {!!result.verification.stampsNotChecked?.length && (
                 <Warning>
-                  Stamps with pictures were not searched: <strong>{pageList(result.verification.stampsNotChecked)}</strong>.
-                  Look at them before you share the copy.
+                  Stamps or marks here hold a picture or other matching text:{' '}
+                  <strong>{pageList(result.verification.stampsNotChecked)}</strong>. Look at them before you share the
+                  copy.
                 </Warning>
               )}
               <ScanWarnings scanned={result.scannedPages ?? []} notSearched={result.verification.pagesNotSearched ?? []} />
@@ -348,7 +351,11 @@ export function TextRedactionWorkspace({
                 </div>
               )}
               {recheckMatches !== null && (
-                <p>Re-check saved copy match count: <strong>{recheckMatches}</strong></p>
+                <p>
+                  Re-check saved copy match count: <strong>{recheckMatches}</strong>
+                  {recheckNotSearched.length > 0 &&
+                    `. This counts searchable text only. Pictures were not searched: ${pageList(recheckNotSearched)}.`}
+                </p>
               )}
             </section>
           )}

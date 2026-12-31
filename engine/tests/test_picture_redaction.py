@@ -345,6 +345,120 @@ def test_a_number_just_below_that_was_left_stays_readable(tmp_path, reader):
     assert 0.02 < dark(out, 72, 117, 98, 122.5) < 0.3
 
 
+def image_stream(doc, image: Image.Image, **more) -> pikepdf.Stream:
+    coded = BytesIO()
+    image.save(coded, "JPEG")
+    return doc.make_indirect(pikepdf.Stream(
+        doc, coded.getvalue(), Type=Name.XObject, Subtype=Name.Image, Width=image.width, Height=image.height, BitsPerComponent=8,
+        ColorSpace=Name.DeviceRGB if image.mode == "RGB" else Name.DeviceGray, Filter=Name.DCTDecode, **more))
+
+
+def test_a_scan_laid_down_as_tiles_and_used_again_is_refused(tmp_path, reader):
+    src = pdf(tmp_path / "tiles.pdf", lambda c: page(c, LINES), lambda c: page(c, [(72, 100, "Second")]))
+    with pikepdf.open(src, allow_overwriting_input=True) as doc:
+        image = image_stream(doc, scan(LINES))
+        tile = doc.make_indirect(pikepdf.Stream(
+            doc, b"612 0 0 792 0 0 cm /I Do", Type=Name.Pattern, PatternType=1, PaintType=1, TilingType=1, BBox=[0, 0, 612, 792],
+            XStep=612, YStep=792, Resources=pikepdf.Dictionary(XObject=pikepdf.Dictionary(I=image))))
+        form = doc.make_indirect(pikepdf.Stream(
+            doc, b"/Pattern cs /T scn 0 0 612 792 re f", Type=Name.XObject, Subtype=Name.Form, BBox=[0, 0, 612, 792],
+            Resources=pikepdf.Dictionary(Pattern=pikepdf.Dictionary(T=tile))))
+        doc.pages[0].Resources.XObject.F = form
+        doc.pages[0].contents_add(b"q /F Do Q")
+        doc.pages[1].Resources.XObject.I2 = image
+        doc.pages[1].contents_add(b"q 60 0 0 80 10 10 cm /I2 Do Q")
+        doc.save(src)
+    with pytest.raises(TextRedactionRefusal, match="also used on page 2"):
+        redact(src, tmp_path / "out.pdf")
+
+
+def test_a_small_picture_of_the_page_named_elsewhere_goes_too(tmp_path, reader):
+    src = pdf(tmp_path / "thumb.pdf", lambda c: page(c, LINES), lambda c: page(c, [(72, 100, "Second")]))
+    small = scan(LINES).resize((400, 518))
+    with pikepdf.open(src, allow_overwriting_input=True) as doc:
+        thumb = image_stream(doc, small)
+        doc.pages[0].Thumb = thumb
+        doc.pages[1].Resources.XObject.Unused = thumb
+        doc.save(src)
+    assert redact(src, tmp_path / "out.pdf")["verification"]["verified"] is True
+    assert small.size not in [image.size for image in pictures(tmp_path / "out.pdf")]
+
+
+def test_a_mask_another_page_needs_is_left_alone(tmp_path, reader):
+    src = pdf(tmp_path / "mask.pdf", lambda c: page(c, LINES), lambda c: page(c, [(72, 100, "Second")]))
+    half = Image.new("L", (400, 400), 0)
+    half.paste(255, (0, 0, 200, 400))
+    with pikepdf.open(src, allow_overwriting_input=True) as doc:
+        mask = image_stream(doc, half)
+        for i, shade in enumerate(("white", "black")):
+            doc.pages[i].Resources.XObject.M = image_stream(doc, Image.new("RGB", (400 + i, 400), shade), SMask=mask)
+            doc.pages[i].contents_add(b"q 200 0 0 200 72 200 cm /M Do Q")
+        doc.save(src)
+    redact(src, tmp_path / "out.pdf")
+    with pdfium.PdfDocument(str(tmp_path / "out.pdf")) as doc:
+        drawn = doc[1].render(scale=1).to_pil()
+    assert dark(drawn, 80, 400, 160, 580) > 0.95 and dark(drawn, 185, 400, 265, 580) < 0.05
+
+
+@pytest.mark.parametrize("look, message", [
+    (b"BT /F 12 Tf [(900-12-) 0 (3456)] TJ ET", "also holds the text"),
+    (b"/Pattern cs /T scn 0 0 100 100 re f", "holds a picture over"),
+])
+def test_a_hidden_stamp_over_the_number(tmp_path, reader, look, message):
+    src = pdf(tmp_path / "scan.pdf", lambda c: page(c, LINES))
+    with pikepdf.open(src, allow_overwriting_input=True) as doc:
+        tile = doc.make_indirect(pikepdf.Stream(
+            doc, b"BI /W 1 /H 1 /CS /G /BPC 8 /F /AHx ID 00> EI", Type=Name.Pattern, PatternType=1, PaintType=1, TilingType=1,
+            BBox=[0, 0, 9, 9], XStep=9, YStep=9, Resources=pikepdf.Dictionary()))
+        lists = pikepdf.Dictionary(Font=pikepdf.Dictionary(F=pikepdf.Dictionary(Type=Name.Font, Subtype=Name.Type1, BaseFont=Name.Helvetica)))
+        if b"scn" in look:
+            lists.Pattern = pikepdf.Dictionary(T=tile)
+        form = pikepdf.Stream(doc, look, Type=Name.XObject, Subtype=Name.Form, BBox=[0, 0, 100, 100], Resources=lists)
+        doc.pages[0].Annots = pikepdf.Array([doc.make_indirect(pikepdf.Dictionary(
+            Type=Name.Annot, Subtype=Name.Stamp, Rect=[100, 670, 200, 700], F=2, AP=pikepdf.Dictionary(N=form)))])
+        doc.save(src)
+    with pytest.raises(TextRedactionRefusal, match=message):
+        redact(src, tmp_path / "out.pdf")
+    assert not (tmp_path / "out.pdf").exists()
+
+
+def test_a_number_read_over_two_lines(tmp_path, reader):
+    src = pdf(tmp_path / "scan.pdf", lambda c: page(c, [(72, 100, SSN), (72, 300, SSN)]))
+    first = choose_first(src)
+    reader["lines"] = [(72, 100, "900-12-"), (72, 116, "3456")]
+    with pytest.raises(TextRedactionRefusal, match="could still be read"):
+        redact(src, tmp_path / "out.pdf", approved_match_ids=[first])
+    reader["lines"] = [(72, 300, SSN), (72, 500, "900-98"), (72, 516, "7654")]
+    check = redact(src, tmp_path / "out.pdf", approved_match_ids=[first])["verification"]
+    assert check["verified"] is False and check["pictureMoreFound"] == [1]
+
+
+def test_a_number_lying_over_one_that_is_staying_is_refused(tmp_path, reader):
+    def both(c):
+        c.drawImage(ImageReader(scan([(72, 100, SSN)])), 0, 0, WIDE, HIGH)
+        for y, size, text in ((116, 14, SSN), (119, 6, OTHER)):
+            layer = c.beginText(72, HIGH - y)
+            layer.setTextRenderMode(3)
+            layer.setFont("Helvetica", size)
+            layer.textOut(text)
+            c.drawText(layer)
+        c.showPage()
+    src = pdf(tmp_path / "over.pdf", both)
+    with pytest.raises(TextRedactionRefusal, match="lies over text you left"):
+        redact(src, tmp_path / "out.pdf", approved_match_ids=[choose_first(src)])
+
+
+def test_empty_text_does_not_hide_an_unread_picture(tmp_path, reader):
+    def receipt(c):
+        c.drawImage(ImageReader(scan([(72, 400, OTHER)])), 100, 200, 100, 60)
+        c.showPage()
+    src = pdf(tmp_path / "r.pdf", lambda c: page(c, LINES), receipt)
+    with pikepdf.open(src, allow_overwriting_input=True) as doc:
+        doc.pages[1].contents_add(b"BT () Tj ( ) Tj ET")
+        doc.save(src)
+    assert redact(src, tmp_path / "out.pdf")["verification"]["pagesNotSearched"] == [2]
+
+
 @pytest.mark.parametrize("turn", [0, 90, 180, 270])
 def test_places_read_on_a_turned_page(turn):
     """The top left corner of the page as displayed, in the page's own points."""

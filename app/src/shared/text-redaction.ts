@@ -41,7 +41,7 @@ export interface TextRedactionApplyResult {
     pictureNotRead?: number[]
     /** Redrawn pages where reading them again found another match. */
     pictureMoreFound?: number[]
-    /** Pages with a stamp or mark that holds a picture. Pictures in stamps are not searched. */
+    /** Pages with a stamp or mark that holds a picture, which is not searched, or another match. */
     stampsNotChecked?: number[]
     /** Other pages that also use a picture from under a removed match. */
     pictureReused?: number[]

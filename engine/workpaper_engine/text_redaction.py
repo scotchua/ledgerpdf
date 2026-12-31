@@ -1395,6 +1395,53 @@ def _pages_to_redraw(
     return out
 
 
+def _look_text(look: Any, depth: int = 0) -> str:
+    """The letters a mark's appearance draws, however they are split up."""
+    if depth > picture_redaction.MAX_DEPTH or look.get("/Subtype") == Name.Image:
+        return ""
+    resources = look.get("/Resources")
+    fonts = (resources.get("/Font") or {}) if isinstance(resources, Dictionary) else {}
+    out, font, cmap = [], None, {}
+    try:
+        for operands, operator in pikepdf.parse_content_stream(look):
+            op = str(operator)
+            if op == "Tf" and len(operands) >= 2:
+                font = fonts.get(str(operands[0]))
+                cmap = _extract_tounicode_map(font)
+            elif op in ("Tj", "TJ", "'", '"') and operands:
+                items = operands[-1] if isinstance(operands[-1], Array) else [operands[-1]]
+                for item in items:
+                    if isinstance(item, pikepdf.String):
+                        out.append("".join(ch for _, _, ch in _decode_pdf_bytes(bytes(item), font, cmap)))
+            elif op in ("Td", "TD", "T*", "Tm", "ET"):
+                out.append(" ")
+    except (pikepdf.PdfError, ValueError, RuntimeError, TypeError):
+        pass
+    return "".join(out) + "".join(" " + _look_text(inner, depth + 1) for inner in picture_redaction._listed(resources))
+
+
+def _check_marks(candidate: bytes, removed: set[str], matchers: list[tuple[str, re.Pattern[str]]]) -> list[int]:
+    """Refuse if a mark or stamp still spells out a removed word. Returns pages where one holds another match."""
+    squeezed = picture_redaction.squeezed
+    wanted = {squeezed(t) for t in removed if squeezed(t)}
+    other = []
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        for index, page in enumerate(pdf.pages):
+            for note in page.obj.get("/Annots") or []:
+                if not isinstance(note, Dictionary):
+                    continue
+                for look in picture_redaction.looks(note):
+                    text = _look_text(look)
+                    if any(w in squeezed(text) for w in wanted):
+                        raise TextRedactionRefusal(
+                            "MARK_HOLDS_MATCH",
+                            f"A stamp or mark on page {index + 1} also holds the text you chose, so no copy was saved. Remove that mark first, then try again.",
+                        )
+                    if index + 1 not in other and any(rx.search(text) for _, rx in matchers):
+                        other.append(index + 1)
+    return other
+
+
 def _check_pictures(
     candidate: bytes, pages: list[int], selected_by_page: dict[int, list[dict[str, Any]]],
     unselected: list[dict[str, Any]], matchers: list[tuple[str, re.Pattern[str]]],
@@ -1419,18 +1466,15 @@ def _check_pictures(
         found = picture_redaction.find_in_lines(
             lines, [picture_redaction.loose(t) for t in removed.values()] + [rx for _, rx in matchers])
         left_over = []
-        for text, box in found:
-            near = [box[0], box[1] - (box[3] - box[1]), box[2], box[3] + (box[3] - box[1])]
+        for text, boxes in found:
+            near = [[b[0], b[1] - (b[3] - b[1]) / 2, b[2], b[3] + (b[3] - b[1]) / 2] for b in boxes]
             own = next((m for m in staying if squeezed(m["text"]) == squeezed(text)
-                        and picture_redaction._overlap(near, m["boxesPdfPt"])), None)
+                        and all(picture_redaction._overlap(b, m["boxesPdfPt"]) for b in near)), None)
             if own is None:
                 left_over.append(squeezed(text))
             else:
                 staying.remove(own)
-        # Words split over two lines are only found with the whole page run together.
-        page_text = squeezed(" ".join(word for line in lines for word, _ in line))
-        same = [squeezed(m["text"]) for m in unselected if m["pageIndex"] == index]
-        if any(wanted in left_over or page_text.count(wanted) > same.count(wanted) for wanted in removed):
+        if any(wanted in left_over for wanted in removed):
             raise TextRedactionRefusal(
                 "VERIFY_FAILED",
                 f"The text could still be read on page {index + 1} of the redacted copy, so no copy was saved. Use Redact a copy to black out the area instead.",
@@ -1546,16 +1590,28 @@ def redact_sensitive_text(command: dict[str, Any], mode: str = "apply") -> dict[
     with pikepdf.open(BytesIO(data), attempt_recovery=False) as pdf:
         excised_chars = excise(pdf, [i for i in selected_pages if i not in redraw], boxes_by_page)
         excised_chars += sum(len(m["text"]) for i in redraw for m in selected_by_page[i])
-        for i in selected_pages:
-            # A small stored picture of the page would still show the words.
-            if "/Thumb" in pdf.pages[i].obj:
-                del pdf.pages[i].obj["/Thumb"]
         staying_boxes: dict[int, list[list[float]]] = {}
         for m in all_matches:
             if m["matchId"] not in selected_ids:
                 staying_boxes.setdefault(m["pageIndex"], []).extend(m["boxesPdfPt"])
-        old_pictures, scan_reused, picture_reused = picture_redaction.replace_pages(
-            pdf, data, {i: boxes_by_page[i] for i in sorted(redraw)}, staying_boxes) if redraw else ([], set(), set())
+        try:
+            old_pictures, scan_reused, picture_reused = picture_redaction.replace_pages(
+                pdf, data, {i: boxes_by_page[i] for i in sorted(redraw)}, staying_boxes) if redraw else ([], set(), set())
+        except picture_redaction.TooClose:
+            raise TextRedactionRefusal(
+                "TOO_CLOSE",
+                "Text you chose lies over text you left, so one cannot be blacked out without the other. Choose both, or use Redact a copy to black out the area.",
+            ) from None
+        for i in selected_pages:
+            # A small stored picture of the page would still show the words. Other places may name it too.
+            small = pdf.pages[i].obj.get("/Thumb")
+            if small is not None:
+                del pdf.pages[i].obj["/Thumb"]
+                if isinstance(small, Stream):
+                    old_pictures.append(sha256(small.read_raw_bytes()).hexdigest())
+                    small.write(b"\xff")
+                    small.Width = small.Height = 1
+                    small.ColorSpace, small.BitsPerComponent = Name.DeviceGray, 8
         if scan_reused:
             raise TextRedactionRefusal(
                 "PICTURE_REUSED",
@@ -1607,7 +1663,7 @@ def redact_sensitive_text(command: dict[str, Any], mode: str = "apply") -> dict[
     verify.update(_check_pictures(
         candidate, sorted(redraw), selected_by_page, [m for m in all_matches if m["matchId"] not in selected_ids],
         matchers))
-    verify["stampsNotChecked"] = stamped
+    verify["stampsNotChecked"] = sorted({*stamped, *_check_marks(candidate, scrub_targets, matchers)})
     verify["pictureReused"] = sorted(i + 1 for i in picture_reused)
     verify["pagesNotSearched"] = scans["pagesNotSearched"]
     if any(verify[k] for k in ("pictureNotRead", "pictureMoreFound", "pagesNotSearched", "stampsNotChecked", "pictureReused")):

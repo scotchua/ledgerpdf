@@ -33,6 +33,10 @@ PAGE_KEYS = {"/Type", "/Parent", "/MediaBox", "/CropBox", "/TrimBox", "/BleedBox
 Box = list[float]
 
 
+class TooClose(ValueError):
+    """A match to black out lies over one that is staying."""
+
+
 def _multiply(m: tuple[float, ...], n: tuple[float, ...]) -> tuple[float, ...]:
     a, b, c, d, e, f = m
     g, h, i, j, k, l = n
@@ -87,8 +91,13 @@ class PageArt:
             elif op in ("Tj", "TJ", "'", '"'):
                 if mode in (3, 7):
                     self.hidden_text = True
-                else:
+                elif _has_letters(operands):
                     self.shows_text = True
+            elif op in ("scn", "SCN") and operands and isinstance(operands[-1], Name):
+                paint = (resources.get("/Pattern") or {}).get(str(operands[-1])) if isinstance(resources, Dictionary) else None
+                if isinstance(paint, Stream) and _holds_picture(paint, depth + 1):
+                    # A picture laid down as tiles can be anywhere on the page.
+                    self.pictures.append(list(self.box))
             elif op == "INLINE IMAGE":
                 self.pictures.append(self._bounds(ctm))
             elif op == "Do" and operands and isinstance(xobjects, Dictionary):
@@ -122,6 +131,11 @@ class PageArt:
         return shown / area >= PICTURE_SHARE
 
 
+def _has_letters(operands: Any) -> bool:
+    items = operands[-1] if operands and isinstance(operands[-1], Array) else operands
+    return any(isinstance(item, pikepdf.String) and bytes(item).strip(b" \0\t\r\n") for item in items)
+
+
 def _inherited(node: Any, key: str) -> Any:
     for _ in range(64):
         if node is None:
@@ -142,52 +156,70 @@ def picture_pages(pdf: pikepdf.Pdf) -> tuple[list[int], list[int]]:
     return read, unread
 
 
+def looks(note: Any) -> list[Any]:
+    """Every appearance a mark has, shown or not."""
+    found, streams = [note.get("/AP")], []
+    while found:
+        look = found.pop()
+        if isinstance(look, Stream):
+            streams.append(look)
+        elif isinstance(look, Dictionary):
+            found.extend(look.values())
+    return streams
+
+
 def stamp_pictures(page: Any) -> list[Box]:
     """Where a page has marks or stamps that hold a picture, shown or hidden, in any of their looks."""
     out = []
     for note in page.obj.get("/Annots") or []:
-        if not isinstance(note, Dictionary):
-            continue
-        looks, streams = [note.get("/AP")], []
-        while looks:
-            look = looks.pop()
-            if isinstance(look, Stream):
-                streams.append(look)
-            elif isinstance(look, Dictionary):
-                looks.extend(look.values())
-        if any(_holds_picture(s, s.get("/Resources"), 0) for s in streams):
+        if isinstance(note, Dictionary) and any(_holds_picture(look, 0) for look in looks(note)):
             box = [float(v) for v in note.get("/Rect") or [0, 0, 0, 0]]
             out.append([min(box[0], box[2]), min(box[1], box[3]), max(box[0], box[2]), max(box[1], box[3])])
     return out
 
 
-def _holds_picture(content: Any, resources: Any, depth: int) -> bool:
-    if depth > MAX_DEPTH:
+def _holds_picture(content: Any, depth: int) -> bool:
+    """Whether a form, pattern or mark draws a picture, or may."""
+    if depth > MAX_DEPTH or content.get("/Subtype") == Name.Image:
         return True
-    if b"BI" in content.read_bytes():
-        try:
-            if any(str(op) == "INLINE IMAGE" for _, op in pikepdf.parse_content_stream(content)):
-                return True
-        except (pikepdf.PdfError, ValueError, RuntimeError, TypeError):
+    try:
+        if any(str(op) == "INLINE IMAGE" for _, op in pikepdf.parse_content_stream(content)):
             return True
-    return any(_holds_picture(item, item.get("/Resources"), depth + 1) if item.get("/Subtype") == Name.Form else True
-               for item in _streams(resources))
+    except (pikepdf.PdfError, ValueError, RuntimeError, TypeError):
+        return True
+    resources = content.get("/Resources")
+    if isinstance(resources, Dictionary):
+        for font in (resources.get("/Font") or {}).values():
+            if font.get("/Subtype") == Name.Type3:
+                return True
+    return any(_holds_picture(item, depth + 1) for item in _listed(resources))
 
 
-def _streams(resources: Any) -> list[Any]:
-    """Pictures and forms a list of resources leads to, other than through a form's own list."""
-    out: list[Any] = []
+def _listed(resources: Any) -> list[Any]:
+    """The pictures, forms and patterns a list of resources names."""
     if not isinstance(resources, Dictionary):
-        return out
-    for item in (resources.get("/XObject") or {}).values():
-        if isinstance(item, Stream):
-            out.append(item)
-    for item in (resources.get("/Pattern") or {}).values():
-        out.extend(_streams(item.get("/Resources")))
+        return []
+    out = [item for kind in ("/XObject", "/Pattern") for item in (resources.get(kind) or {}).values()]
     for item in (resources.get("/ExtGState") or {}).values():
         mask = item.get("/SMask")
-        if isinstance(mask, Dictionary) and isinstance(mask.get("/G"), Stream):
+        if isinstance(mask, Dictionary):
             out.append(mask.get("/G"))
+    return [item for item in out if isinstance(item, Stream)]
+
+
+def _with_inner(streams: list[Any]) -> dict[tuple[int, int], Any]:
+    """These streams with everything they draw from: masks, inner forms, patterns and pictures."""
+    out: dict[tuple[int, int], Any] = {}
+    todo = list(streams)
+    while todo:
+        item = todo.pop()
+        if not isinstance(item, Stream) or item.objgen in out:
+            continue
+        out[item.objgen] = item
+        todo.extend(_listed(item.get("/Resources")))
+        todo.extend(item.get(key) for key in ("/SMask", "/Mask"))
+        for other in item.get("/Alternates") or []:
+            todo.append(other.get("/Image"))
     return out
 
 
@@ -260,17 +292,22 @@ def _grown(gray: Any, area: tuple[int, int, int, int], keep: list[tuple[int, int
     margin = max(2, round(height * 0.12))
     grown = [x0 + l - margin, y0 + t - margin, x0 + r + margin, y0 + b + margin]
     for k in keep:
+        across, down = min(right, k[2]) - max(left, k[0]), min(bottom, k[3]) - max(top, k[1])
+        slack = max(1, round(0.12 * min(k[3] - k[1], k[2] - k[0], bottom - top)))
+        if across > slack and down > slack:
+            raise TooClose
         if not (grown[0] < k[2] and k[0] < grown[2] and grown[1] < k[3] and k[1] < grown[3]):
             continue
-        # Give back only what was added on the side the staying match is on.
-        if k[1] >= bottom - height // 3:
-            grown[3] = max(bottom, min(grown[3], k[1]))
-        elif k[3] <= top + height // 3:
-            grown[1] = min(top, max(grown[1], k[3]))
-        elif k[0] >= right - height // 3:
-            grown[2] = max(right, min(grown[2], k[0]))
-        elif k[2] <= left + height // 3:
-            grown[0] = min(left, max(grown[0], k[2]))
+        # Stop at the edge of the match that is staying.
+        if down <= slack and across > slack:
+            if k[1] > top:
+                grown[3] = min(grown[3], k[1])
+            else:
+                grown[1] = max(grown[1], k[3])
+        elif k[0] > left:
+            grown[2] = min(grown[2], k[0])
+        else:
+            grown[0] = max(grown[0], k[2])
     return max(0, grown[0]), max(0, grown[1]), min(gray.width, grown[2]), min(gray.height, grown[3])
 
 
@@ -286,24 +323,29 @@ def replace_pages(
     Returns digests that must be gone from the file, and other pages that also
     draw a picture from under a match: from a scan, and from an ordinary page.
     """
-    replaced: dict[tuple[int, int], Any] = {}
+    old: dict[tuple[int, int], Any] = {}
     kept: dict[tuple[int, int], set[int]] = {}
     from_scan, from_text = set(), set()
     gone = []
     for index, page in enumerate(pdf.pages):
         art = PageArt(page)
+        listed = _listed(page.obj.get("/Resources") or _inherited(page.obj, "/Resources"))
+        # What a page only names, without drawing it, does not count as in use.
+        unplaced = [s for s in listed if s.get("/Subtype") not in (Name.Image, Name.Form)]
+        thumb = page.obj.get("/Thumb")
+        in_use = _with_inner([*art.objects.values(), *unplaced, thumb])
         if index not in boxes_by_page:
-            for key in art.objects:
+            for key in in_use:
                 kept.setdefault(key, set()).add(index)
             continue
-        replaced.update(art.objects)
+        old.update(in_use)
         touching = {key for box, key in art.placed if _overlap(box, boxes_by_page[index])}
-        (from_scan if art.hidden_text else from_text).update(touching)
-        resources = page.obj.get("/Resources") or _inherited(page.obj, "/Resources")
-        listed = {s.objgen for s in ((resources or {}).get("/XObject") or {}).values() if isinstance(s, Stream)}
-        for inner in _streams(resources):
-            if inner.objgen not in listed:
-                gone.append(sha256(inner.read_raw_bytes()).hexdigest())
+        # Only a picture whose every place is known, and clear of the matches, is harmless elsewhere.
+        clear = _with_inner([art.objects[key] for _, key in art.placed if key not in touching])
+        risky = {key for key in in_use if key not in clear}
+        risky |= set(_with_inner([s for key, s in art.objects.items() if key in touching and s.get("/Subtype") == Name.Image]))
+        risky |= set(_with_inner([*unplaced, thumb]))
+        (from_scan if art.hidden_text else from_text).update(risky)
     also_scan = {i for key in from_scan for i in kept.get(key, ())}
     also_text = {i for key in from_text for i in kept.get(key, ())}
     with pdfium.PdfDocument(data) as doc:
@@ -342,22 +384,19 @@ def replace_pages(
             page.Contents = pdf.make_indirect(Stream(
                 pdf, f"q {wide:.4f} 0 0 {high:.4f} {frame[0]:.4f} {frame[1]:.4f} cm /Page Do Q".encode()))
     # Another page's list of resources may still name an old picture that only these pages showed.
-    for key, target in replaced.items():
+    for key, item in old.items():
         if key in kept:
             continue
-        for old in (target, target.get("/SMask"), target.get("/Mask")):
-            if not isinstance(old, Stream):
-                continue
-            raw = old.read_raw_bytes()
-            if len(raw) > 64:
-                gone.append(sha256(raw).hexdigest())
-            for name in list(old.keys()):
-                if name != "/Length":
-                    del old[name]
-            old.write(b"\xff")
-            for name, value in {"/Type": Name.XObject, "/Subtype": Name.Image, "/Width": 1, "/Height": 1,
-                                "/ColorSpace": Name.DeviceGray, "/BitsPerComponent": 8}.items():
-                old[name] = value
+        raw = item.read_raw_bytes()
+        if len(raw) > 64:
+            gone.append(sha256(raw).hexdigest())
+        for name in list(item.keys()):
+            if name != "/Length":
+                del item[name]
+        item.write(b"\xff")
+        for name, value in {"/Type": Name.XObject, "/Subtype": Name.Image, "/Width": 1, "/Height": 1,
+                            "/ColorSpace": Name.DeviceGray, "/BitsPerComponent": 8}.items():
+            item[name] = value
     return gone, also_scan, also_text - also_scan
 
 
@@ -399,24 +438,21 @@ def _unturned(box: list[float], turn: int, frame: Box) -> Box:
     return [min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)]
 
 
-def find_in_lines(lines: list[list[tuple[str, Box]]], patterns: list[re.Pattern[str]]) -> list[tuple[str, Box]]:
-    """Each match in the words that were read, once, with the box around its words."""
-    out = []
-    for line in lines:
-        text, spans = "", []
-        for word, box in line:
-            text += " " if text else ""
-            spans.append((len(text), len(text) + len(word), box))
-            text += word
-        seen: list[tuple[int, int]] = []
-        for rx in patterns:
-            for m in rx.finditer(text):
-                if m.start() == m.end() or any(m.start() < b and a < m.end() for a, b in seen):
-                    continue
-                seen.append(m.span())
-                under = [box for a, b, box in spans if a < m.end() and m.start() < b]
-                out.append((m.group(0), [min(b[0] for b in under), min(b[1] for b in under),
-                                         max(b[2] for b in under), max(b[3] for b in under)]))
+def find_in_lines(lines: list[list[tuple[str, Box]]], patterns: list[re.Pattern[str]]) -> list[tuple[str, list[Box]]]:
+    """Each match in the words that were read, once, with the boxes of its words. A match may run on to the next line."""
+    text, spans = "", []
+    for word, box in (item for line in lines for item in line):
+        text += " " if text else ""
+        spans.append((len(text), len(text) + len(word), box))
+        text += word
+    out: list[tuple[str, list[Box]]] = []
+    seen: list[tuple[int, int]] = []
+    for rx in patterns:
+        for m in rx.finditer(text):
+            if m.start() == m.end() or any(m.start() < b and a < m.end() for a, b in seen):
+                continue
+            seen.append(m.span())
+            out.append((m.group(0), [box for a, b, box in spans if a < m.end() and m.start() < b]))
     return out
 
 
