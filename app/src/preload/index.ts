@@ -372,6 +372,8 @@ const api = {
     matchCount: number
     matches: TextRedactionMatch[]
     nonStreamHits: Record<string, string[]>
+    scannedPages?: number[]
+    pagesNotSearched?: number[]
   }> => ipcRenderer.invoke('redact:preview_text', req),
   textRedactSave: (req: {
     path: string

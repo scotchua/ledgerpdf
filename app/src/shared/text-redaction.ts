@@ -13,6 +13,10 @@ export interface TextRedactionSearchResult {
   matchCount: number
   matches: TextRedactionMatch[]
   nonStreamHits: Record<string, string[]>
+  /** Pages whose words were read from a scan, so some may have been missed. */
+  scannedPages?: number[]
+  /** Scanned pages with no text. Nothing on them was searched. */
+  pagesNotSearched?: number[]
 }
 
 export interface TextRedactionApplyResult {
@@ -24,11 +28,19 @@ export interface TextRedactionApplyResult {
   excisedCharCount: number
   scrubbedMetadataCount: number
   rasterizedPages: number
+  /** Pages replaced with one new picture because the match was part of a picture. */
+  redrawnPages?: number[]
+  scannedPages?: number[]
   verification: {
     verified: boolean
     rawBytesClean: boolean
     extractors: Record<string, { leaks: string[]; clean: boolean }>
     /** Attached files that could not be searched, such as zip, Office or locked files. */
     attachmentsNotChecked?: string[]
+    /** Redrawn pages that could not be read again to check them. */
+    pictureNotRead?: number[]
+    /** Redrawn pages where reading them again found another match. */
+    pictureMoreFound?: number[]
+    pagesNotSearched?: number[]
   }
 }

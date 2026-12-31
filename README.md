@@ -81,6 +81,11 @@ tapes that show their addends, and link a figure to the page that supports it.
   of a saved PDF. Inspect each affected page before saving a separate file
   with the selected areas permanently blacked out. Every page becomes a
   144 dpi image. Other occurrences of the same information stay visible.
+- **Find and redact text.** Search a saved PDF for words, SSNs, EINs or account
+  numbers and remove them from a separate copy. Pages of real text stay
+  searchable. A scanned page is replaced with a new picture with the words
+  blacked out, so run OCR first or its words are not searched, and look at each
+  scanned page yourself, since OCR can miss a number.
 - **Fill a PDF form.** Enter text or check boxes across several pages of a
   saved form. Review the changes together and save one new interactive PDF.
 - **Agents work in the same binder.** Not a chat box bolted onto a GUI — an MCP

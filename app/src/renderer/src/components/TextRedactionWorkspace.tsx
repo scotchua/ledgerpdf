@@ -1,9 +1,42 @@
 import { plainError } from '../../../shared/plain-errors'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import type { TextRedactionApplyResult, TextRedactionMatch } from '../../../shared/text-redaction'
 import { dialogKeyHandler } from '../dialog-focus'
 
 const AVAILABLE_PATTERNS = ['ssn', 'ein', 'account', 'email'] as const
+
+function pageList(pages: number[]): string {
+  const shown = pages.slice(0, 20).join(', ')
+  return `${pages.length === 1 ? 'Page' : 'Pages'} ${shown}${pages.length > 20 ? ` and ${pages.length - 20} more` : ''}`
+}
+
+function Warning({ children }: { children: ReactNode }): React.JSX.Element {
+  return (
+    <div className="preflight-row attention" role="alert">
+      <span>!</span>
+      <p>{children}</p>
+    </div>
+  )
+}
+
+function ScanWarnings({ scanned, notSearched }: { scanned: number[]; notSearched: number[] }): React.JSX.Element {
+  return (
+    <>
+      {notSearched.length > 0 && (
+        <Warning>
+          Not searched, because {notSearched.length === 1 ? 'it is a picture' : 'they are pictures'} with no text:{' '}
+          <strong>{pageList(notSearched)}</strong>. Run OCR first, then search again.
+        </Warning>
+      )}
+      {scanned.length > 0 && (
+        <Warning>
+          Read from a scan: <strong>{pageList(scanned)}</strong>. OCR can miss a number, so look at{' '}
+          {scanned.length === 1 ? 'this page' : 'these pages'} yourself before you share the copy.
+        </Warning>
+      )}
+    </>
+  )
+}
 
 export function TextRedactionWorkspace({
   sourcePath,
@@ -30,6 +63,7 @@ export function TextRedactionWorkspace({
   const [matches, setMatches] = useState<TextRedactionMatch[]>([])
   const [selectedIds, setSelectedIds] = useState<string[]>([])
   const [result, setResult] = useState<TextRedactionApplyResult | null>(null)
+  const [scans, setScans] = useState<{ scanned: number[]; notSearched: number[] }>({ scanned: [], notSearched: [] })
   const [recheckMatches, setRecheckMatches] = useState<number | null>(null)
 
   useEffect(() => {
@@ -76,6 +110,7 @@ export function TextRedactionWorkspace({
       setSourceSha(preview.source_sha256)
       setPreviewId(preview.preview_id)
       setMatches(preview.matches)
+      setScans({ scanned: preview.scannedPages ?? [], notSearched: preview.pagesNotSearched ?? [] })
       setSelectedIds(preview.matches.map((m) => m.matchId))
     } catch (err) {
       setError(plainError(err, 'This PDF could not be searched.'))
@@ -121,7 +156,7 @@ export function TextRedactionWorkspace({
       setResult(saved.result)
       onStatus?.(
         `Saved redacted copy: ${saved.result.redactedMatchCount} match(es) excised, ${saved.result.rasterizedPages} rasterized page(s).${
-          saved.result.verification.attachmentsNotChecked?.length ? ' Some attached files could not be checked.' : ''}`
+          saved.result.verification.verified ? '' : ' Some of it could not be checked. See the report.'}`
       )
     } catch (err) {
       setError(plainError(err, 'The redacted copy could not be saved.'))
@@ -174,8 +209,9 @@ export function TextRedactionWorkspace({
 
         <div className="preflight-body">
           <div className="preflight-fact">
-            Removes the text you find from a separate copy. The rest of each page stays real, searchable
-            text. The original is not changed.
+            Removes the text you find from a separate copy. The original is not changed. The rest of each
+            page stays real, searchable text, except on a scanned page: that page becomes a new picture with
+            the words blacked out.
           </div>
 
           {!result && (
@@ -223,6 +259,7 @@ export function TextRedactionWorkspace({
           {previewId && !result && (
             <section aria-label="Previewed redaction matches">
               <h3>Matches ({matches.length}) · Preview <code>{previewId.slice(0, 12)}…</code></h3>
+              <ScanWarnings scanned={scans.scanned} notSearched={scans.notSearched} />
               {matches.length === 0 ? (
                 <p>No matching sensitive text found.</p>
               ) : (
@@ -262,6 +299,25 @@ export function TextRedactionWorkspace({
                   </li>
                 ))}
               </ul>
+              {!!result.redrawnPages?.length && (
+                <p>
+                  Replaced with a new picture: <strong>{pageList(result.redrawnPages)}</strong>. Run OCR on the copy
+                  to make {result.redrawnPages.length === 1 ? 'it' : 'them'} searchable again.
+                </p>
+              )}
+              {!!result.verification.pictureMoreFound?.length && (
+                <Warning>
+                  More matching text was found on {pageList(result.verification.pictureMoreFound)} of the copy. Do not
+                  share it yet. Use Redact a copy to black out the rest.
+                </Warning>
+              )}
+              {!!result.verification.pictureNotRead?.length && (
+                <Warning>
+                  {pageList(result.verification.pictureNotRead)} could not be read again to check the result. Look at{' '}
+                  {result.verification.pictureNotRead.length === 1 ? 'it' : 'them'} before you share the copy.
+                </Warning>
+              )}
+              <ScanWarnings scanned={result.scannedPages ?? []} notSearched={result.verification.pagesNotSearched ?? []} />
               {!!result.verification.attachmentsNotChecked?.length && (
                 <div className="preflight-row attention" role="alert">
                   <span>!</span>

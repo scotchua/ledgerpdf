@@ -313,6 +313,7 @@ def test_partial_selection_verifies_approved_occurrence_by_location(tmp_path: Pa
 
     # Simulate a failed excision where the approved occurrence remains in the output
     monkeypatch.setattr(tr, "_excise_text_from_page", lambda *a, **kw: 11)
+    monkeypatch.setattr(tr.picture_redaction, "still_shown", lambda *a: set())
     out_leak = tmp_path / "dup_verify_leak.pdf"
     with pytest.raises(TextRedactionRefusal, match="VERIFY_FAILED"):
         redact_sensitive_text({
