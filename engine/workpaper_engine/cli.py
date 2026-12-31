@@ -178,6 +178,9 @@ def handle(command: dict) -> dict:
     if cmd == "searchable_copy_apply":
         from .searchable_copy import searchable_copy_apply
         return {"ok": True, "result": searchable_copy_apply(command)}
+    if cmd == "replace_check":
+        from .replace_check import replace_check
+        return {"ok": True, "result": replace_check(command)}
     if cmd == "searchable_copy_batch":
         from .searchable_copy import searchable_copy_batch
         return {"ok": True, "result": searchable_copy_batch(command)}

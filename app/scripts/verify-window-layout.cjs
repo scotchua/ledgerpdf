@@ -101,6 +101,14 @@ async function run(win) {
     .map((b) => b.innerText)`)
   check('status bar and Comments buttons keep to one line', wrapped.length === 0, wrapped)
 
+  // ---- a full sentence in the status bar takes a row or two, not the page's room
+  const bar = await js(`(() => { const t = document.querySelector('.statusbar .status-text').firstChild, was = t.data
+    t.data = 'Opened reviewed-receipts-and-schedules.pdf — 40 pages. Page 12 was changed in another program since it was saved.'
+    const r = [t.parentElement.getBoundingClientRect().width, document.querySelector('.statusbar').getBoundingClientRect().height]
+    t.data = was
+    return r.map(Math.round) })()`)
+  check('a status message stays readable', bar[0] >= Math.min(250, w - 40) && bar[1] <= 130, bar)
+
   // ---- Fit W really fits, and opening Find never cuts the page's left edge
   const fit = () => js(`(() => { const e = document.querySelector('.sheet-scroll'), v = e.getBoundingClientRect()
     const s = document.querySelector('.page-slot.is-current').getBoundingClientRect()
@@ -128,8 +136,6 @@ async function run(win) {
   check('Agent access is above the Find panel', bad.length === 0, bad)
   await js('document.querySelector(".ap-done").click()')
   await until('!document.querySelector(".agent-panel")')
-  await click('.pdf-tools-trigger')
-  await until('!!document.querySelector(".native-editor-trigger")')
   await click('.native-editor-trigger')
   await until('!!document.querySelector(".ne-overlay")')
   await delay(300)

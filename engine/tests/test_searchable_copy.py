@@ -445,7 +445,7 @@ def test_batch_bad_page_indices_refuse(tmp_path, monkeypatch, bad_indices):
                                       'page_indices': bad_indices})
 
 
-def test_batch_all_already_searchable_refuses_no_text(tmp_path, monkeypatch):
+def test_batch_all_already_searchable_says_so(tmp_path, monkeypatch):
     source, output = tmp_path/'scan.pdf', tmp_path/'out.pdf'
     _fixture(source, two_pages=True)
     with pikepdf.open(source, allow_overwriting_input=True) as pdf:
@@ -457,7 +457,21 @@ def test_batch_all_already_searchable_refuses_no_text(tmp_path, monkeypatch):
         pdf.save(source)
     monkeypatch.setattr(target, '_backends', lambda *_: [('tesseract', lambda png: ([], None))])
     monkeypatch.setattr(target, '_recognize', lambda *_: [{'text': 'SCAN', 'confidence': 90.0, 'rect': [0.2, 0.2, 0.3, 0.23]}])
-    with pytest.raises(target.SearchableRefusal, match='SEARCHABLE_NO_TEXT'):
+    with pytest.raises(target.SearchableRefusal, match='SEARCHABLE_ALREADY_SEARCHABLE'):
+        target.searchable_copy_batch({'path': str(source), 'output_path': str(output)})
+    assert not output.exists()
+
+
+@pytest.mark.parametrize('code', ['NO_BACKEND', 'NO_TEXT'])
+def test_batch_reports_why_nothing_was_read(tmp_path, monkeypatch, code):
+    source, output = tmp_path/'scan.pdf', tmp_path/'out.pdf'
+    _fixture(source, two_pages=True)
+
+    def refuse(*_):
+        target._refuse(code, 'synthetic')
+    monkeypatch.setattr(target, '_backends', lambda *_: [('tesseract', lambda png: ([], None))])
+    monkeypatch.setattr(target, '_recognize', refuse)
+    with pytest.raises(target.SearchableRefusal, match=f'SEARCHABLE_{code}:'):
         target.searchable_copy_batch({'path': str(source), 'output_path': str(output)})
     assert not output.exists()
 
@@ -471,3 +485,298 @@ def test_batch_existing_output_refuses(tmp_path, monkeypatch):
     with pytest.raises(target.SearchableRefusal, match='SEARCHABLE_OUTPUT_EXISTS'):
         target.searchable_copy_batch({'path': str(source), 'output_path': str(output)})
     assert output.read_bytes() == b'keep'
+
+
+# ---------------------------------------------------- the open document, read in place
+
+def _words(*_):
+    return [{'text': 'SCAN', 'confidence': 90.0, 'rect': [0.2, 0.2, 0.3, 0.23]}]
+
+
+def _in_place(monkeypatch, source, output, recognize=_words, **extra):
+    monkeypatch.setattr(target, '_backends', lambda *_: [('tesseract', lambda png: ([], None))])
+    monkeypatch.setattr(target, '_recognize', recognize)
+    return target.searchable_copy_batch({'path': str(source), 'output_path': str(output), 'in_place': True, **extra})
+
+
+def _open_document(path):
+    """What a separate copy refuses but a person may well have open: a form, tags and private data."""
+    _multi_fixture(path, 3)
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        field = pdf.make_indirect(pikepdf.Dictionary(
+            Type=pikepdf.Name.Annot, Subtype=pikepdf.Name.Widget, FT=pikepdf.Name.Tx, T='Preparer', V='Synthetic',
+            Rect=pikepdf.Array([72, 72, 200, 92]), F=4))
+        pdf.pages[0].obj.Annots = pikepdf.Array([field])
+        pdf.Root.AcroForm = pikepdf.Dictionary(Fields=pikepdf.Array([field]))
+        pdf.Root.MarkInfo = pikepdf.Dictionary(Marked=True)
+        pdf.Root.StructTreeRoot = pdf.make_indirect(pikepdf.Dictionary(Type=pikepdf.Name.StructTreeRoot))
+        pdf.Root[pikepdf.Name('/WPT_EditCopy')] = pikepdf.Dictionary(Actor='user')
+        pdf.attachments['note.txt'] = b'synthetic'
+        pdf.save(path)
+
+
+def test_in_place_reads_a_document_a_separate_copy_refuses(tmp_path, monkeypatch):
+    source, output = tmp_path/'open.pdf', tmp_path/'.open.wpt-working.pdf'
+    _open_document(source)
+    before = source.read_bytes()
+    monkeypatch.setattr(target, '_backends', lambda *_: [('tesseract', lambda png: ([], None))])
+    monkeypatch.setattr(target, '_recognize', _words)
+    with pytest.raises(target.SearchableRefusal, match='SEARCHABLE_UNSUPPORTED_PDF'):
+        target.searchable_copy_batch({'path': str(source), 'output_path': str(output)})
+    result = _in_place(monkeypatch, source, output)
+    assert source.read_bytes() == before
+    assert [page['page_index'] for page in result['pages']] == [0, 1, 2]
+    with pikepdf.open(output) as pdf:
+        assert str(pdf.Root.AcroForm.Fields[0].V) == 'Synthetic'
+        assert '/StructTreeRoot' in pdf.Root and '/WPT_EditCopy' in pdf.Root
+        assert pdf.attachments['note.txt'].get_file().read_bytes() == b'synthetic'
+        added = pdf.pages[0].obj.Contents[-1].read_bytes()
+        assert added.startswith(b'/Artifact BMC') and added.rstrip().endswith(b'EMC')
+    # Running it again finds nothing left to do.
+    with pytest.raises(target.SearchableRefusal, match='SEARCHABLE_ALREADY_SEARCHABLE'):
+        _in_place(monkeypatch, output, tmp_path/'again.pdf')
+
+
+def test_in_place_never_breaks_a_signature(tmp_path, monkeypatch):
+    source, output = tmp_path/'signed.pdf', tmp_path/'out.pdf'
+    _multi_fixture(source, 1)
+    with pikepdf.open(source, allow_overwriting_input=True) as pdf:
+        pdf.Root.Synthetic = pdf.make_indirect(pikepdf.Dictionary(Type=pikepdf.Name.Sig, ByteRange=pikepdf.Array([0, 1, 2, 3])))
+        pdf.save(source)
+    with pytest.raises(target.SearchableRefusal, match='SEARCHABLE_SIGNED'):
+        _in_place(monkeypatch, source, output)
+    assert not output.exists()
+
+
+@pytest.mark.parametrize('bad', [0, 1, 2])
+@pytest.mark.parametrize('how', ['refused', 'misplaced'])
+def test_in_place_one_unreadable_page_does_not_end_the_run(tmp_path, monkeypatch, bad, how):
+    source, output = tmp_path/'open.pdf', tmp_path/'out.pdf'
+    _multi_fixture(source, 3)
+    calls = []
+
+    def recognize(*_):
+        calls.append(1)
+        if len(calls) - 1 == bad:
+            if how == 'refused':
+                target._refuse('TOO_MANY_WORDS', 'synthetic')
+            return [{'text': 'SCAN SCAN', 'confidence': 90.0, 'rect': [0.2, 0.2, 0.3, 0.23]}]
+        return _words()
+    result = _in_place(monkeypatch, source, output, recognize)
+    assert [page['page_index'] for page in result['pages']] == [i for i in range(3) if i != bad]
+    assert [entry['page_index'] for entry in result['skipped']] == [bad]
+    with pikepdf.open(output) as pdf:
+        assert [target.MARKER in page.obj for page in pdf.pages] == [i != bad for i in range(3)]
+
+
+@pytest.mark.parametrize('bad', [0, 1])
+def test_in_place_a_page_that_cannot_take_text_does_not_end_the_run(tmp_path, monkeypatch, bad):
+    source, output = tmp_path/'open.pdf', tmp_path/'out.pdf'
+    _multi_fixture(source, 2)
+    with pikepdf.open(source, allow_overwriting_input=True) as pdf:
+        page = pdf.pages[bad].obj
+        page.Resources = pikepdf.Dictionary(page.Resources)
+        page.Resources.Font = pikepdf.Dictionary({str(target.FONT_NAME): pikepdf.Dictionary(
+            Type=pikepdf.Name.Font, Subtype=pikepdf.Name.Type1, BaseFont=pikepdf.Name.Courier)})
+        before = page.Contents.read_bytes()
+        pdf.save(source)
+    result = _in_place(monkeypatch, source, output)
+    assert [page['page_index'] for page in result['pages']] == [1 - bad]
+    assert [(entry['page_index'], entry['code']) for entry in result['skipped']] == [(bad, 'UNSUPPORTED_PDF')]
+    with pikepdf.open(output) as pdf:
+        assert target.MARKER not in pdf.pages[bad].obj
+        assert pdf.pages[bad].obj.Contents.read_bytes() == before
+        assert str(pdf.pages[bad].obj.Resources.Font[target.FONT_NAME].BaseFont) == '/Courier'
+
+
+def test_in_place_a_full_drive_costs_only_the_pages_it_stopped(tmp_path, monkeypatch):
+    source, output = tmp_path/'source.pdf', tmp_path/'out.pdf'
+    _multi_fixture(source, 3)
+    recognize, save, calls = target._recognize, Image.Image.save, []
+
+    def full(self, fp, *args, **kwargs):
+        if Path(str(fp)).name != 'page.png':
+            return save(self, fp, *args, **kwargs)
+        calls.append(fp)
+        if len(calls) > 1:
+            raise OSError(28, 'No space left on device')
+        return save(self, fp, *args, **kwargs)
+    monkeypatch.setattr(Image.Image, 'save', full)
+
+    def read(*args):
+        recognize(args[0], 'test', lambda png: ([{'t': 'Total', 'conf': 90, 'box': (.1, .1, .2, .2)}], None))
+        return _words(*args)
+    result = _in_place(monkeypatch, source, output, read)
+    assert len(result['pages']) == 1 and output.exists()
+    assert {entry['code'] for entry in result['skipped']} == {'WRITE_FAILED'}
+    calls[:] = ['already full']
+    with pytest.raises(target.SearchableRefusal, match='SEARCHABLE_WRITE_FAILED'):
+        _in_place(monkeypatch, source, tmp_path/'none.pdf', read)
+
+
+def test_in_place_keeps_what_it_read_when_time_runs_out(tmp_path, monkeypatch):
+    source, output = tmp_path/'open.pdf', tmp_path/'out.pdf'
+    _multi_fixture(source, 4)
+    clock = [0.0]
+    monkeypatch.setattr(target.time, 'monotonic', lambda: clock[0])
+
+    def slow(*_):
+        clock[0] += 40
+        return _words()
+    result = _in_place(monkeypatch, source, output, slow, time_limit_seconds=60)
+    assert [page['page_index'] for page in result['pages']] == [0, 1]
+    assert [(entry['page_index'], entry['code']) for entry in result['skipped']] == [(2, 'OUT_OF_TIME'), (3, 'OUT_OF_TIME')]
+    with pikepdf.open(output) as pdf:
+        assert [target.MARKER in page.obj for page in pdf.pages] == [True, True, False, False]
+    # The next run goes on from there, and always gets at least one page further.
+    again = _in_place(monkeypatch, output, tmp_path/'again.pdf', slow, time_limit_seconds=0)
+    assert [page['page_index'] for page in again['pages']] == [2]
+
+    def nothing(*_):
+        clock[0] += 40
+        target._refuse('READ_FAILED', 'synthetic')
+    none = _in_place(monkeypatch, source, tmp_path/'none.pdf', nothing, time_limit_seconds=0)
+    assert none['output_path'] is None and none['pages'] == [] and not (tmp_path/'none.pdf').exists()
+    assert [entry['code'] for entry in none['skipped']] == ['READ_FAILED'] + ['OUT_OF_TIME'] * 3
+    with pytest.raises(target.SearchableRefusal, match='SEARCHABLE_READ_FAILED'):
+        _in_place(monkeypatch, source, tmp_path/'none.pdf', nothing)
+
+
+def test_in_place_pages_that_failed_before_wait_for_the_others(tmp_path, monkeypatch):
+    source = tmp_path/'open.pdf'
+    _multi_fixture(source, 5)
+    clock, turn = [0.0], []
+    monkeypatch.setattr(target.time, 'monotonic', lambda: clock[0])
+
+    def one_page_each(*_):
+        clock[0] += 40
+        return _words()
+    preflight = target._page_preflight
+    monkeypatch.setattr(target, '_page_preflight', lambda pdf, data, idx, count: turn.append(idx) or preflight(pdf, data, idx, count))
+    result = _in_place(monkeypatch, source, tmp_path/'out.pdf', one_page_each,
+                       time_limit_seconds=130, last_page_indices=[2, 0, 2, 9, 'x'])
+    assert turn == [1, 3, 4, 2], 'the untried pages first, then the one tried longest ago'
+    assert [page['page_index'] for page in result['pages']] == [1, 2, 3, 4]
+    assert [(entry['page_index'], entry['code']) for entry in result['skipped']] == [(0, 'OUT_OF_TIME')]
+    with pikepdf.open(tmp_path/'out.pdf') as pdf:
+        assert [target.MARKER in page.obj for page in pdf.pages] == [False, True, True, True, True]
+
+
+def test_in_place_keeps_the_page_limit(tmp_path, monkeypatch):
+    source, output = tmp_path/'long.pdf', tmp_path/'out.pdf'
+    with pikepdf.new() as pdf:
+        for _ in range(target.MAX_PAGES + 1):
+            pdf.add_blank_page()
+        pdf.save(source)
+    with pytest.raises(target.SearchableRefusal, match='SEARCHABLE_TOO_MANY_PAGES'):
+        _in_place(monkeypatch, source, output, page_indices=[0])
+    assert not output.exists()
+
+
+def _reader(text='SCAN'):
+    return lambda png: ([{'t': text, 'conf': 90.0, 'box': [0.2, 0.2, 0.3, 0.23]}], None)
+
+
+@pytest.mark.parametrize('bad', [0, 1, 2])
+def test_in_place_one_page_that_cannot_be_drawn_does_not_end_the_run(tmp_path, monkeypatch, bad):
+    source, output = tmp_path/'open.pdf', tmp_path/'out.pdf'
+    _multi_fixture(source, 3)
+    drawn, render = [], target.pdfium.PdfPage.render
+
+    def broken(self, *args, **options):
+        if options.get('draw_annots') is False:
+            drawn.append(1)
+            if len(drawn) - 1 == bad:
+                raise target.pdfium.PdfiumError('synthetic')
+        return render(self, *args, **options)
+    monkeypatch.setattr(target.pdfium.PdfPage, 'render', broken)
+    monkeypatch.setattr(target, '_backends', lambda *_: [('tesseract', _reader())])
+    command = {'path': str(source), 'output_path': str(output)}
+    result = target.searchable_copy_batch({**command, 'in_place': True})
+    assert [page['page_index'] for page in result['pages']] == [index for index in range(3) if index != bad]
+    assert [(page['page_index'], page['code']) for page in result['skipped']] == [(bad, 'PAGE_FAILED')]
+    with target.pdfium.PdfDocument(str(output)) as made:
+        for index in range(3):
+            assert ('SCAN' in made[index].get_textpage().get_text_range()) is (index != bad)
+
+
+@pytest.mark.parametrize('problem, code', [
+    ('OCR timed out', 'READ_FAILED'), ('OCR failed: synthetic', 'READ_FAILED'), ('tesseract not found', 'NO_BACKEND')])
+def test_only_a_missing_program_is_reported_as_missing(tmp_path, monkeypatch, problem, code):
+    source, output = tmp_path/'open.pdf', tmp_path/'out.pdf'
+    _multi_fixture(source, 2)
+    monkeypatch.setattr(target, '_backends', lambda *_: [('tesseract', lambda png: ([], problem))])
+    for in_place in (True, False):
+        with pytest.raises(target.SearchableRefusal, match=f'SEARCHABLE_{code}:'):
+            target.searchable_copy_batch({'path': str(source), 'output_path': str(output), 'in_place': in_place})
+    assert not output.exists()
+
+
+def test_a_reader_that_is_not_there_is_missing_not_failing(tmp_path, monkeypatch):
+    from PIL import Image
+    png = tmp_path/'page.png'
+    Image.new('L', (10, 10), 255).save(png)
+    monkeypatch.setenv('WPT_TESSERACT', str(tmp_path/'no-such-program'))
+    assert target.ocr._tesseract_pass(str(png)) == ([], target.ocr.NOT_INSTALLED)
+
+
+def test_in_place_checks_size_after_dropping_unverified_pages(tmp_path, monkeypatch):
+    source = tmp_path/'open.pdf'
+    _multi_fixture(source, 2)
+    baseline = tmp_path/'baseline.pdf'
+    _in_place(monkeypatch, source, baseline, page_indices=[0])
+    good_size = baseline.stat().st_size
+    limit = good_size + 128
+
+    bloated_bad = [
+        {'text': f'{h[:12]} {h[12:24]}', 'confidence': 90.0, 'rect': [0.2, 0.2, 0.3, 0.23]}
+        for h in (sha256(f'bad-{i}'.encode()).hexdigest() for i in range(500))
+    ]
+    calls = []
+
+    def recognize(*_):
+        calls.append(1)
+        return _words() if len(calls) == 1 else bloated_bad
+
+    draft_sizes = []
+    real_verify = target._verify
+
+    def spy_verify(src, out, *args, **kwargs):
+        draft_sizes.append(len(out))
+        return real_verify(src, out, *args, **kwargs)
+
+    monkeypatch.setattr(target, '_verify', spy_verify)
+    monkeypatch.setattr(target, 'MAX_SOURCE_BYTES', limit)
+
+    # In place: the draft exceeds the limit because of page 1, _verify reads it
+    # and drops page 1, and the rebuilt file fits within the limit.
+    in_place_out = tmp_path/'in_place.pdf'
+    result = _in_place(monkeypatch, source, in_place_out, recognize)
+    assert max(draft_sizes) > limit
+    assert [page['page_index'] for page in result['pages']] == [0]
+    assert [(entry['page_index'], entry['code']) for entry in result['skipped']] == [(1, 'VERIFY_FAILED')]
+    assert in_place_out.exists() and in_place_out.stat().st_size <= limit
+
+    # Not in place: oversized draft is still refused before _verify runs.
+    calls.clear()
+    before_verify = len(draft_sizes)
+    copy_out = tmp_path/'copy.pdf'
+    monkeypatch.setattr(target, '_backends', lambda *_: [('tesseract', lambda png: ([], None))])
+    monkeypatch.setattr(target, '_recognize', recognize)
+    with pytest.raises(target.SearchableRefusal, match='SEARCHABLE_UNSUPPORTED_PDF:.*128 MiB'):
+        target.searchable_copy_batch({'path': str(source), 'output_path': str(copy_out)})
+    assert len(draft_sizes) == before_verify
+    assert not copy_out.exists()
+
+    # In place: the final file still never exceeds the limit, whether rebuilt or not.
+    monkeypatch.setattr(target, 'MAX_SOURCE_BYTES', good_size - 1)
+    calls.clear()
+    too_big_rebuilt = tmp_path/'too_big_rebuilt.pdf'
+    with pytest.raises(target.SearchableRefusal, match='SEARCHABLE_UNSUPPORTED_PDF:.*128 MiB'):
+        _in_place(monkeypatch, source, too_big_rebuilt, recognize)
+    assert not too_big_rebuilt.exists()
+
+    too_big_clean = tmp_path/'too_big_clean.pdf'
+    with pytest.raises(target.SearchableRefusal, match='SEARCHABLE_UNSUPPORTED_PDF:.*128 MiB'):
+        _in_place(monkeypatch, source, too_big_clean, _words, page_indices=[0])
+    assert not too_big_clean.exists()

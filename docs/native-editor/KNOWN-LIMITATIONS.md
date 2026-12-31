@@ -36,7 +36,7 @@ LedgerPDF refuses unsupported constructs with typed `NativeEditRefusal` codes ra
 
 ## 4. Retained Edit History vs Permanent Redaction
 
-- Ordinary native editing (`Edit PDF (Native Workspace)…` and `pdf_apply_*` MCP tools) **may leave prior objects in PDF incremental history or unreferenced indirect objects**.
+- Ordinary native editing (`Edit PDF` and `pdf_apply_*` MCP tools) **may leave prior objects in PDF incremental history or unreferenced indirect objects**.
 - Confidential removal MUST continue to use LedgerPDF's dedicated permanent redaction flow (`Redact a copy`), which permanently blacks out areas and purges underlying content streams.
 - UI, IPC, and MCP payloads explicitly surface `retainedHistoryNotice` to preserve this distinction.
 

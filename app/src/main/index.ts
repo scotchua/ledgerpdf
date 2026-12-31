@@ -20,8 +20,10 @@ import { buildAppMenuTemplate } from './app-menu'
 import {
   atomicWriteJson,
   binderRecoveryPathFor,
+  originalRecoveryPathFor,
   orderRecovery,
   hideFromUser,
+  isPrivateWorkingPdf,
   readSessionWithRecovery,
   workingCopyPathFor
 } from './persistence'
@@ -60,7 +62,15 @@ import { listBinderComments, safeCommentsError } from './source-comments'
 import { COMMENTS_MAX_LIMIT, type BinderComment } from '../shared/source-comments'
 import { COMMENT_SUMMARY_MAX_ROWS, commentSummaryCsv } from '../shared/comment-summary'
 import { registerEditCopyIpc } from './edit-copy'
-import { registerNativeEditorIpc } from './native-editor'
+import { registerNativeEditorIpc, type DocumentFiles } from './native-editor'
+import {
+  assertNotOriginalHash,
+  DESTINATION_ORIGINAL as IS_ORIGINAL,
+  DESTINATION_UNREADABLE as DESTINATION_UNREAD,
+  DocumentEdits
+} from './document-edits'
+import { documentFileName, EDITS_FOLDER_UNUSABLE, type ReplaceAnswer, type SaveOverOriginalResult } from '../shared/document-edit'
+import { registerDocumentOcrIpc } from './document-ocr'
 import { registerExceptionWorkbookIpc } from './exception-register'
 import { registerFormCopyIpc } from './form-copy'
 import { registerPdfToolsIpc } from './pdf-tools'
@@ -346,6 +356,11 @@ function authorizeOpenedInput(p: string): void {
   try { openedInputCanonical.set(abs, realpathSync(abs)) } catch { /* a missing legacy source stays unreadable */ }
 }
 
+/** Whether this name still leads to the file it did when the person opened it. */
+function stillOpenedFile(abs: string): boolean {
+  try { return openedInputCanonical.get(abs) === realpathSync(abs) } catch { return false }
+}
+
 function openedSearchSource(p: string): string {
   return authorizeBinderFindSource(p, {
     allowedInputs, openedInputCanonical, agentSessionCanonical,
@@ -371,6 +386,8 @@ const knownBinderBytes = new Map<string, string>()
 interface SaveAsAsk { ticket: string; windowId: number }
 let latestAsk: SaveAsAsk | undefined
 /** The version on disk the person agreed to replace in that Save As. */
+let saveYes: (SaveAsAsk & { output: string }) | undefined
+const SAVE_UNANSWERED = 'LedgerPDF did not get a yes to replacing this file, so nothing was saved. Save again.'
 let agreedReplacement: (SaveAsAsk & { output: string; sha256: string }) | undefined
 /**
  * What was at the name picked for a copy to send: the bytes the person agreed
@@ -380,8 +397,6 @@ let agreedReplacement: (SaveAsAsk & { output: string; sha256: string }) | undefi
 const copyDestinations = new Map<string, string | null>()
 const DESTINATION_TAKEN =
   'Another file was saved with this name after you chose it, so LedgerPDF did not replace it. Choose a different name.'
-const DESTINATION_UNREAD =
-  'LedgerPDF could not check the file that already has this name, so it did not replace it. Choose a different name.'
 const BINDER_CHANGED =
   'Another program changed this binder after you opened it, so LedgerPDF did not save over it. ' +
   'Use Save As with a new name to keep both versions.'
@@ -437,6 +452,30 @@ function beginExport(output: string, sources: string[], editable: boolean, windo
   return { mine, earlier }
 }
 
+/** The app's own folder for edited pages, and for the autosave of a PDF that was never saved. */
+const editsFolder = (): string => path.join(app.getPath('userData'), 'document-edits')
+
+/** Aborted only on a committed quit, so in-flight OCR or page-edit runs stop promptly. */
+const quitEdits = new AbortController()
+const editEngineRuns = new Set<Promise<unknown>>()
+const stopEditWriters = async (): Promise<void> => {
+  quitEdits.abort()
+  if (!editEngineRuns.size) return
+  let timer: ReturnType<typeof setTimeout> | undefined
+  await Promise.race([
+    Promise.allSettled([...editEngineRuns]),
+    new Promise<void>((resolve) => { timer = setTimeout(resolve, 2600) })
+  ]).finally(() => clearTimeout(timer))
+}
+
+/** The private files the open document is made of once it has been edited. */
+const documentEdits = new DocumentEdits({
+  ledger: () => path.join(app.getPath('userData'), 'document-edits.json'),
+  dir: editsFolder,
+  settled: () => Promise.all([...exportsInProgress].map((one) => one.done)),
+  stopWriters: stopEditWriters
+})
+
 /** Wait until nothing is writing or closing this binder, so opening it reads the version that stays. */
 async function binderSettled(absolute: string): Promise<void> {
   for (;;) {
@@ -455,8 +494,37 @@ async function assertBinderDestination(output: string, editable: boolean, source
     if (editable && file === output && binderLocks.has(file)) continue
     protectedPaths.add(file)
   }
+  await assertNotOneOf(output, protectedPaths, 'This file belongs to an open binder. Choose a different name.')
+}
+
+/** 0-based page numbers from the window. */
+const pageList = (raw: unknown): number[] =>
+  Array.isArray(raw) ? raw.filter((page): page is number => Number.isSafeInteger(page) && page >= 0) : []
+
+const textList = (raw: unknown): string[] => Array.isArray(raw) ? raw.filter((item): item is string => typeof item === 'string') : []
+
+/**
+ * `originals` can be places a saved file only remembers. One that is gone, or on
+ * a drive that is not connected, must not stop a save, so it is compared by name.
+ */
+async function assertNotOriginal(output: string, originals: string[]): Promise<void> {
+  const target = await stat(output, { bigint: true }).catch(() => null)
+  if (!target) return // nothing there to replace
+  // An edited copy can be moved together with its original.
+  const beside = [...binderLocks.keys()].flatMap((binder) => originals.map((file) =>
+    path.join(path.dirname(binder), file.split(/[\\/]/).pop() ?? '')))
+  const same = await Promise.all([...new Set([...originals, ...beside])].map(async (file) => {
+    if (file === output) return true
+    const other = await stat(file, { bigint: true }).catch(() => null)
+    return !!other && other.dev === target.dev && other.ino === target.ino
+  }))
+  if (same.includes(true)) throw new Error(IS_ORIGINAL)
+}
+
+/** Refuse a destination that is one of these files, whatever name or link leads to it. */
+async function assertNotOneOf(output: string, protectedPaths: ReadonlySet<string>, message: string): Promise<void> {
   if (!protectedPaths.size) return
-  const collision = new Error('This file belongs to an open binder. Choose a different name.')
+  const collision = new Error(message)
   if (protectedPaths.has(output)) throw collision
   const identity = async (file: string) => {
     try { return await stat(file, { bigint: true }) }
@@ -499,6 +567,35 @@ async function releaseBinderLease(lease: BinderLease): Promise<void> {
  * binder that never reached the window keeps it: nobody has seen it yet.
  */
 const unfinishedOpens = new Set<string>()
+/**
+ * PDFs a person opened that are not LedgerPDF files, with the bytes they held.
+ * Until the first Save such a document has no file of its own, so its autosave
+ * is in the app's folder.
+ */
+const openOriginals = new Map<string, { sha256: string; recovery: string }>()
+/** The autosaves of those documents this window wrote or restored. They go when the document does. */
+const originalAutosaves = new Map<string, symbol>()
+
+async function dropOriginalAutosave(original: string): Promise<void> {
+  const token = originalAutosaves.get(original)
+  const recovery = openOriginals.get(original)?.recovery
+  if (recovery) await orderRecovery(original, async () => {
+    await rm(recovery, { force: true })
+    await documentEdits.recoveryRemoved(recovery)
+  })
+  // A document opened again in the meantime may have written a newer one.
+  if (originalAutosaves.get(original) === token) originalAutosaves.delete(original)
+}
+
+/** The window is gone. A save that failed with nobody left to tell keeps the autosave for the next open. */
+async function dropOriginalAutosaves(): Promise<void> {
+  const originals = [...originalAutosaves.keys()]
+  if (!originals.length) return
+  const written = await Promise.all([...exportsInProgress].filter((one) => one.editable).map((one) => one.done))
+  await Promise.all(originals.map((original) => written.includes(false)
+    ? originalAutosaves.delete(original) : dropOriginalAutosave(original).catch(() => {})))
+}
+
 /** Working copies the engine is writing now. They must not outlive the binder either. */
 const copiesInProgress = new Map<string, Promise<unknown>>()
 
@@ -529,7 +626,11 @@ async function releaseBinder(binder: string, preserveAutosave = false): Promise<
         ? Promise.resolve(copying).catch(() => {}).then(() => rm(copy, { force: true })).catch(() => {})
         : undefined,
       orderRecovery(absolute, async () => {
-        if (!keepAutosave && !lost) await rm(binderRecoveryPathFor(absolute), { force: true }).catch(() => {})
+        if (!keepAutosave && !lost) {
+          const recovery = binderRecoveryPathFor(absolute)
+          await rm(recovery, { force: true }).catch(() => {})
+          await documentEdits.recoveryRemoved(recovery).catch(() => {})
+        }
       })
     ])
     knownBinderBytes.delete(absolute)
@@ -550,6 +651,16 @@ function openedBinderPath(binder: unknown): string {
     throw new Error('refused: binder is not open in this process')
   }
   return absolute
+}
+
+/** The open document an autosave belongs to: a binder, or a PDF that has not been saved yet. */
+function openedDocumentPath(document: unknown): string {
+  if (typeof document === 'string') {
+    const absolute = path.resolve(document)
+    const binder = closingBinders.has(absolute) || openWorkingCopies.has(absolute) || binderLocks.has(absolute)
+    if (!binder && openOriginals.has(absolute)) return absolute
+  }
+  return openedBinderPath(document)
 }
 let rendererDirty = false
 let rendererWorkspaceDirty = false
@@ -582,24 +693,27 @@ interface EngineOk {
 interface EngineErr {
   ok: false
   error: string
+  cancelled?: boolean
   trace?: string
 }
 
 /** Spawn the Python engine for one bounded JSON command. */
 async function runEngine(
   command: unknown,
-  opts?: { signal?: AbortSignal; checkpointPath?: string; outputPaths?: string[] }
+  opts?: { signal?: AbortSignal; checkpointPath?: string; outputPaths?: string[]; timeoutMs?: number; tempDir?: string }
 ): Promise<EngineOk | EngineErr> {
   const engine = engineCommand()
+  const temp = opts?.tempDir ? { TMPDIR: opts.tempDir, TEMP: opts.tempDir, TMP: opts.tempDir } : {}
   const result = await runJsonCommand<(EngineOk | EngineErr) & { warnings?: string }>({
     executable: engine.executable,
     args: engine.args,
     cwd: engine.cwd,
-    env: restrictedProcessEnv(isDev ? { PYTHONPATH: engine.cwd } : {}),
+    env: restrictedProcessEnv({ ...(isDev ? { PYTHONPATH: engine.cwd } : {}), ...temp }),
     command,
     signal: opts?.signal,
     checkpointPath: opts?.checkpointPath,
-    outputPaths: opts?.outputPaths
+    outputPaths: opts?.outputPaths,
+    timeoutMs: opts?.timeoutMs
   })
   // Engine stderr on a successful call is a warning, not noise — a discarded
   // PageCopyWarning is how dropped form fields stayed invisible.
@@ -911,7 +1025,8 @@ async function setLiveAccess(on: boolean): Promise<{ on: boolean; socketPath?: s
   const started = await startLive({
     pull: async () => ({
       ...((await askRenderer('pull')) as PulledBinder),
-      writeMode: await currentAgentWriteMode()
+      writeMode: await currentAgentWriteMode(),
+      openEdits: documentEdits.openEdits()
     }),
     push: applyLivePush,
     withdraw: (connection) => liveApprovals.withdraw(connection),
@@ -960,11 +1075,43 @@ async function openBinderAt(target: string, window: WebContents): Promise<unknow
     // Saving writes back over this same file, so it is an authorized output too.
     allowedOutputs.add(target)
 
+    // A PDF with no session is an ordinary file someone wants to work on, which
+    // is the normal way a binder starts. Hand it back for import, not an error.
+    const asPlain = async (found: { reason?: string; flattened?: boolean }): Promise<unknown> => {
+      if (found.flattened) {
+        const result = await dialog.showMessageBox({
+          type: 'warning',
+          title: 'This is a flattened copy',
+          message: `${path.basename(target)} is a copy for sending, not the editable binder.`,
+          detail:
+            'Its LedgerPDF marks and note icons are printed permanently into the pages. They cannot be clicked, edited, or recovered from this copy. Open the editable binder if you need the comments.\n\nYou can still open this PDF as a new binder and add new marks of your own.',
+          buttons: ['Cancel', 'Open as a new binder'],
+          defaultId: 0,
+          cancelId: 0,
+          noLink: true
+        })
+        if (result.response !== 1) return null
+      }
+      return {
+        kind: 'plain' as const,
+        path: target,
+        reason: found.reason,
+        ...(found.flattened ? { flattened: true } : {})
+      }
+    }
+
     let claimed: { lease: BinderLease; acquired: boolean }
     try {
       await binderSettled(target)
       claimed = await claimBinder(target)
     } catch (error) {
+      // A folder that can only be read has no room for the lock. An ordinary PDF needs none:
+      // nothing is written beside it, and its first Save goes wherever the person picks.
+      if (['EACCES', 'EPERM', 'EROFS'].includes((error as NodeJS.ErrnoException).code ?? '')) {
+        const looked = await runEngine({ cmd: 'open_binder', path: target })
+        const found = looked.ok ? (looked as EngineOk).binder as { found: boolean; reason?: string; flattened?: boolean } : undefined
+        if (found && !found.found) return asPlain(found)
+      }
       return { kind: 'error' as const, path: target, error: String((error as Error).message) }
     }
     if (claimed.acquired) unfinishedOpens.add(target)
@@ -1002,30 +1149,9 @@ async function openBinderAt(target: string, window: WebContents): Promise<unknow
     }
     if (abandoned()) return closedMeanwhile
 
-    // A PDF with no session is an ordinary file someone wants to work on, which
-    // is the normal way a binder starts. Hand it back for import, not an error.
     if (!info.found) {
       await releaseFailedOpen()
-      if (info.flattened) {
-        const result = await dialog.showMessageBox({
-          type: 'warning',
-          title: 'This is a flattened copy',
-          message: `${path.basename(target)} is a copy for sending, not the editable binder.`,
-          detail:
-            'Its LedgerPDF marks and note icons are printed permanently into the pages. They cannot be clicked, edited, or recovered from this copy. Open the editable binder if you need the comments.\n\nYou can still open this PDF as a new binder and add new marks of your own.',
-          buttons: ['Cancel', 'Open as a new binder'],
-          defaultId: 0,
-          cancelId: 0,
-          noLink: true
-        })
-        if (result.response !== 1) return null
-      }
-      return {
-        kind: 'plain' as const,
-        path: target,
-        reason: info.reason,
-        ...(info.flattened ? { flattened: true } : {})
-      }
+      return asPlain(info)
     }
 
     if (info.payload_intact !== true) {
@@ -1056,30 +1182,7 @@ async function openBinderAt(target: string, window: WebContents): Promise<unknow
     // An autosave sibling means the app closed without a save. Its date proves
     // nothing: another program may have written the binder since. Hand both to the renderer and let the user choose; never silently
     // prefer one over the other.
-    const pendingAutosave = await orderRecovery(target, async () => {
-      // A corrupt recovery is still recovery evidence. Hand a deliberately
-      // invalid wrapper to the renderer so it stops and offers Preserve or
-      // explicit Discard instead of opening normally and deleting it later.
-      const unreadable = { error: 'recovery file cannot be read' }
-      const recoveryPath = binderRecoveryPathFor(target)
-      let text: string
-      try {
-        text = await readFile(recoveryPath, 'utf8')
-      } catch (error) {
-        // No autosave sibling is the normal case, and only this read can say so.
-        return (error as NodeJS.ErrnoException).code === 'ENOENT' ? undefined : unreadable
-      }
-      let saved: unknown
-      try { saved = JSON.parse(text) } catch { return unreadable }
-      if (typeof saved !== 'object' || saved === null) return unreadable
-      const madeFor = (saved as { binderSha256?: unknown }).binderSha256
-      if (typeof madeFor === 'string') return { ...saved, binderMatches: madeFor === openedBytes }
-      // An older autosave names no version. Unless its date shows the binder was
-      // not written since, it may have been made from another one.
-      const newer = await Promise.all([stat(recoveryPath), stat(target)])
-        .then(([recovery, binder]) => recovery.mtimeMs > binder.mtimeMs, () => false)
-      return newer ? saved : { ...saved, binderMatches: false }
-    })
+    const pendingAutosave = await readPendingAutosave(target, binderRecoveryPathFor(target), openedBytes)
 
     return {
       kind: 'binder' as const,
@@ -1102,6 +1205,41 @@ async function openBinderAt(target: string, window: WebContents): Promise<unknow
         .filter((id): id is string => typeof id === 'string'),
       ...(pendingAutosave !== undefined ? { pendingAutosave } : {})
     }
+}
+
+/** The autosave beside this document, or undefined when there is none. */
+function readPendingAutosave(target: string, recoveryPath: string, openedBytes: string | undefined): Promise<unknown> {
+  return orderRecovery(target, async () => {
+    // A corrupt recovery is still recovery evidence. Hand a deliberately
+    // invalid wrapper to the renderer so it stops and offers Preserve or
+    // explicit Discard instead of opening normally and deleting it later.
+    const unreadable = { error: 'recovery file cannot be read' }
+    let text: string
+    try {
+      text = await readFile(recoveryPath, 'utf8')
+    } catch (error) {
+      // No autosave sibling is the normal case, and only this read can say so.
+      return (error as NodeJS.ErrnoException).code === 'ENOENT' ? undefined : unreadable
+    }
+    let saved: unknown
+    try { saved = JSON.parse(text) } catch { return unreadable }
+    if (typeof saved !== 'object' || saved === null) return unreadable
+    const madeFor = (saved as { binderSha256?: unknown }).binderSha256
+    if (typeof madeFor === 'string') {
+      const binderMatches = madeFor === openedBytes
+      // Edited pages are in private files of their own. Let the window read only those that are still
+      // intact, and none at all for an autosave of some other version.
+      const availableEdits = binderMatches ? await documentEdits.available(recoveryPath,
+        (saved as { session?: { sources?: unknown } | null }).session?.sources) : []
+      for (const file of availableEdits) authorizeOpenedInput(file)
+      return { ...saved, availableEdits, binderMatches }
+    }
+    // An older autosave names no version. Unless its date shows the binder was
+    // not written since, it may have been made from another one.
+    const newer = await Promise.all([stat(recoveryPath), stat(target)])
+      .then(([recovery, binder]) => recovery.mtimeMs > binder.mtimeMs, () => false)
+    return { ...saved, availableEdits: [], ...(newer ? {} : { binderMatches: false }) }
+  })
 }
 
 function registerIpc(): void {
@@ -1377,6 +1515,7 @@ function registerIpc(): void {
     // The sources the user authorized this session are, by definition, folders
     // they chose on purpose — which is what an engagement folder is.
     for (const input of [...allowedInputs].reverse()) {
+      if (documentEdits.owns(input)) continue
       const dir = path.dirname(input)
       if (existsSync(dir)) return dir
     }
@@ -1399,15 +1538,55 @@ function registerIpc(): void {
     authorizeOriginal: authorizeOpenOriginal,
     isActiveWorkingCopy
   })
+  const document: DocumentFiles = {
+    isCurrent: (canonical) => isActiveWorkingCopy(canonical) || documentEdits.owns(canonical),
+    create: (near) => documentEdits.create(near),
+    accept: async (file) => {
+      await documentEdits.written(file)
+      authorizeOpenedInput(file)
+    },
+    discard: (files) => documentEdits.discard(files),
+    origin: (canonical) => documentEdits.originOf(canonical)
+  }
+  const runDocumentEditEngine = (
+    command: unknown,
+    opts?: { timeoutMs?: number }
+  ): Promise<EngineOk | EngineErr> => {
+    const run = (async (): Promise<EngineOk | EngineErr> => {
+      let tempDir: string
+      try {
+        tempDir = await documentEdits.scratch()
+      } catch {
+        return { ok: false, error: EDITS_FOLDER_UNUSABLE, ...(quitEdits.signal.aborted ? { cancelled: true } : {}) }
+      }
+      try {
+        return await runEngine(command, { ...opts, signal: quitEdits.signal, tempDir })
+      } finally {
+        await documentEdits.dropScratch(tempDir)
+      }
+    })()
+    editEngineRuns.add(run)
+    const done = (): void => { editEngineRuns.delete(run) }
+    run.then(done, done)
+    return run
+  }
   registerNativeEditorIpc({
     assertTrusted: assertTrustedIpc,
-    runEngine,
+    runEngine: runDocumentEditEngine,
     dialog,
     defaultDir: defaultSaveDir,
     hiddenDevTest: isDev && backgroundTest,
     authorizeOriginal: authorizeOpenOriginal,
     isActiveWorkingCopy,
-    readApprovedRoots: readAgentRoots
+    readApprovedRoots: readAgentRoots,
+    document
+  })
+  registerDocumentOcrIpc({
+    assertTrusted: assertTrustedIpc,
+    runEngine: runDocumentEditEngine,
+    authorizeOriginal: authorizeOpenOriginal,
+    isActiveWorkingCopy,
+    document
   })
   registerExceptionWorkbookIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, defaultDir: defaultSaveDir, hiddenDevTest: isDev && backgroundTest })
   registerFormCopyIpc({
@@ -1603,11 +1782,104 @@ function registerIpc(): void {
     return chosen(path.resolve(res.filePath), ask)
   })
 
-  ipcMain.handle('engine:export', async (_e, spec: unknown, ticket: unknown) => {
+  /**
+   * Save over the file the document was opened from. Only ever on a yes to this
+   * question. Picking that file in a Save window is not one.
+   *
+   * The old bytes are copied to a private file first, because the undo history
+   * still shows them. The export then replaces the original only while it still
+   * holds the bytes that were opened.
+   */
+  // A plain Save never replaces a file by itself, however often the person has saved it. The default is a separate copy.
+  ipcMain.handle('binder:askReplace', async (_e, binder: unknown, ticket: unknown): Promise<ReplaceAnswer> => {
+    assertTrustedIpc(_e)
+    const target = assertAllowed(allowedOutputs, binder, 'output path')
+    if (typeof ticket !== 'string' || !ticket) throw new Error('refused: invalid save request')
+    saveYes = undefined
+    const answer = await askReplace(_e, target)
+    // The yes is for this one save. The export refuses to replace an open binder without it.
+    if (answer === 'replace') saveYes = { ticket, windowId: _e.sender.id, output: target }
+    return answer
+  })
+  const askReplace = async (_e: IpcMainInvokeEvent, target: string): Promise<ReplaceAnswer> => {
+    if (!existsSync(target)) return 'replace'
+    // A hidden test has nobody to answer. One that is about this question sets the answer.
+    if (isDev && backgroundTest) {
+      const scripted = process.env.WPT_DEV_REPLACE_RESPONSE
+      return scripted === 'copy' || scripted === 'cancel' ? scripted : 'replace'
+    }
+    const window = BrowserWindow.fromWebContents(_e.sender)
+    const question = {
+      type: 'question' as const,
+      title: 'Save',
+      message: `Replace ${path.basename(target)}?`,
+      detail: 'You can save a separate copy instead. If you replace it, LedgerPDF does not keep the old version.',
+      buttons: ['Save a Copy…', 'Replace', 'Cancel'], defaultId: 0, cancelId: 2, noLink: true
+    }
+    const { response } = await (window ? dialog.showMessageBox(window, question) : dialog.showMessageBox(question))
+    return response === 0 ? 'copy' : response === 1 ? 'replace' : 'cancel'
+  }
+
+  ipcMain.handle('document:saveOverOriginal', async (_e, original: unknown, sha256: unknown, ticket: unknown, kept: unknown):
+  Promise<SaveOverOriginalResult> => {
+    assertTrustedIpc(_e)
+    const target = assertAllowed(allowedInputs, original, 'original file')
+    if (typeof sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(sha256) || typeof ticket !== 'string' || !ticket) {
+      throw new Error('refused: invalid save request')
+    }
+    if (path.extname(target).toLowerCase() !== '.pdf' || isPrivateWorkingPdf(target) || documentEdits.owns(target) ||
+        !stillOpenedFile(target) || openOriginals.get(target)?.sha256 !== sha256) {
+      return { ok: false, error: 'The original PDF moved or was replaced. Use Save As with a new name.' }
+    }
+    const changed = { ok: false as const,
+      error: 'Another program changed the original after you opened it, so LedgerPDF did not save over it. Use Save As with a new name.' }
+    if (await sha256OfFile(target) !== sha256) return changed
+    // A save builds a new file from the pages. Never let that destroy something only the original holds.
+    const checked = await runEngine({ cmd: 'replace_check', path: target, expected_sha256: sha256, kept_pages: pageList(kept) })
+    if (!checked.ok) {
+      return await sha256OfFile(target) !== sha256 ? changed
+        : { ok: false, error: 'LedgerPDF could not check what the original holds, so it did not save over it. Use Save As with a new name.' }
+    }
+    const holds = checked.result as { signed: boolean; blocked: string[]; dropped: string[] }
+    if (holds.signed) {
+      return { ok: false, error: 'The original is digitally signed, or has a place for a signature, and saving over it would destroy that. Use Save As with a new name.' }
+    }
+    if (holds.blocked.length) {
+      return { ok: false, error: `The original has ${holds.blocked.join(' and ')}, which a saved LedgerPDF file cannot keep. Use Save As with a new name.` }
+    }
+    const scripted = isDev && backgroundTest ? process.env.WPT_DEV_SAVE_OVER_RESPONSE : undefined
+    const window = BrowserWindow.fromWebContents(_e.sender)
+    const question = {
+      type: 'warning' as const,
+      title: 'Save over the original',
+      message: `Save over ${path.basename(target)}?`,
+      detail: 'The original is replaced with what you have open now. LedgerPDF does not keep the old version.' +
+        (holds.dropped.length ? ` The saved file will not have the original’s ${holds.dropped.join(' or ')}.` : ''),
+      buttons: ['Cancel', 'Save over original'], defaultId: 0, cancelId: 0, noLink: true
+    }
+    const response = scripted ? (scripted === 'replace' ? 1 : 0)
+      : (await (window ? dialog.showMessageBox(window, question) : dialog.showMessageBox(question))).response
+    if (response !== 1) return { ok: false, cancelled: true }
+    const snapshot = await documentEdits.snapshot(target, sha256).catch(() => undefined)
+    if (!snapshot) {
+      return await sha256OfFile(target) !== sha256 ? changed
+        : { ok: false, error: 'LedgerPDF could not prepare the save. Check the free space on that drive.' }
+    }
+    authorizeOpenedInput(snapshot)
+    const ask = { ticket, windowId: _e.sender.id }
+    latestAsk = ask
+    agreedReplacement = { ...ask, output: target, sha256 }
+    allowedOutputs.add(target)
+    return { ok: true, snapshot }
+  })
+
+  ipcMain.handle('engine:export', async (_e, spec: unknown, ticket: unknown, history: unknown) => {
     assertTrustedIpc(_e)
     // The yes ends with this attempt, whether or not it gets as far as writing.
     const agreed = agreedReplacement
     agreedReplacement = undefined
+    const yes = saveYes
+    saveYes = undefined
     if (typeof spec !== 'object' || spec === null) {
       return { ok: false, error: 'bad spec' }
     }
@@ -1621,6 +1893,11 @@ function registerIpc(): void {
       return { ok: false, error: 'Invalid flatten setting.' }
     }
     const retain = s.session != null && !s.flatten
+    const answered = (one: SaveAsAsk & { output: string } | undefined): boolean =>
+      one !== undefined && one.ticket === ticket && one.windowId === _e.sender.id && one.output === output
+    if (retain && knownBinderBytes.has(output) && existsSync(output) && !answered(agreed) && !answered(yes)) {
+      return { ok: false, error: SAVE_UNANSWERED }
+    }
     const picked = retain ? undefined : copyDestinations.get(output)
     if (!retain && picked === undefined) return { ok: false, error: DESTINATION_UNREAD }
     // Nothing above waits, so the window cannot close or reopen this binder unseen.
@@ -1629,6 +1906,18 @@ function registerIpc(): void {
     let claimed: { lease: BinderLease; acquired: boolean }
     try {
       await earlier
+      const replaces = agreed && agreed.ticket === ticket && agreed.windowId === mine.windowId && agreed.output === output
+      // Every file the document or its undo history was made from is still the
+      // person's original, whether or not a page of it is being saved now. Only
+      // Save over original may replace one. A saved binder remembers where its
+      // originals were and what they held, and either one is enough.
+      if (!(retain && (replaces || knownBinderBytes.has(output)))) {
+        const { files, sha256s } = (history ?? {}) as { files?: unknown; sha256s?: unknown }
+        await assertNotOriginal(output, [
+          ...documentEdits.openEdits().map((edit) => edit.origin), ...textList(files).map((file) => path.resolve(file))
+        ])
+        await assertNotOriginalHash(output, textList(sha256s))
+      }
       await assertBinderDestination(output, retain, sourcePaths)
       claimed = await claimBinder(output)
     } catch (error) {
@@ -1786,14 +2075,20 @@ function registerIpc(): void {
 
   ipcMain.handle('binder:autosave', async (_e, binder: unknown, session: unknown) => {
     assertTrustedIpc(_e)
-    const target = openedBinderPath(assertAllowed(allowedOutputs, binder, 'binder path'))
-    const recovery = binderRecoveryPathFor(target)
+    const target = openedDocumentPath(binder)
+    const unsaved = !binderLocks.has(target) && !openWorkingCopies.has(target)
+    if (unsaved) originalAutosaves.set(target, Symbol(target))
+    else assertAllowed(allowedOutputs, binder, 'binder path')
+    const recovery = (unsaved ? openOriginals.get(target)?.recovery : undefined) ?? binderRecoveryPathFor(target)
     // The bytes this work was built on: recovery never lands on another binder.
-    const binderSha256 = knownBinderBytes.get(target)
+    const binderSha256 = unsaved ? openOriginals.get(target)?.sha256 : knownBinderBytes.get(target)
     const snapshot = { binder: target, savedAt: new Date().toISOString(), ...(binderSha256 ? { binderSha256 } : {}),
       session: toSaved(session as Session) }
     return orderRecovery(target, async () => {
+      const files = snapshot.session.sources.map((source) => source.path)
+      await documentEdits.recoveryNames(recovery, files, true)
       await atomicWriteJson(recovery, snapshot, { keepRecovery: false })
+      await documentEdits.recoveryNames(recovery, files)
       // A dot prefix hides this on macOS and does nothing on Windows.
       await hideFromUser(recovery)
       return recovery
@@ -1936,8 +2231,55 @@ function registerIpc(): void {
   /** The reviewer explicitly chose the last saved binder over the autosave. */
   ipcMain.handle('binder:discardAutosave', async (event, binder: unknown) => {
     assertTrustedIpc(event)
-    const target = openedBinderPath(binder)
-    await orderRecovery(target, () => rm(binderRecoveryPathFor(target), { force: true }))
+    const target = openedDocumentPath(binder)
+    if (!binderLocks.has(target) && !openWorkingCopies.has(target)) return dropOriginalAutosave(target)
+    // Saved over the original: the work done before that save is in the file now.
+    if (originalAutosaves.has(target)) await dropOriginalAutosave(target)
+    await orderRecovery(target, async () => {
+      await rm(binderRecoveryPathFor(target), { force: true })
+      await documentEdits.recoveryRemoved(binderRecoveryPathFor(target))
+    })
+  })
+
+  /**
+   * A PDF was opened as a new document. Returns the bytes it holds and the
+   * autosave a crash left, if there is one.
+   */
+  ipcMain.handle('document:openOriginal', async (event, file: unknown) => {
+    assertTrustedIpc(event)
+    if (typeof file !== 'string') throw new Error('refused: invalid document path')
+    const target = path.resolve(file)
+    // Only a PDF a person opened, never one an agent named.
+    authorizeOpenOriginal(target)
+    if (path.extname(target).toLowerCase() !== '.pdf' || isPrivateWorkingPdf(target) || documentEdits.owns(target)) {
+      throw new Error('refused: not an original PDF')
+    }
+    const sha256 = await sha256OfFile(target)
+    if (!sha256) throw new Error('The PDF could not be read.')
+    // Work this window already agreed to discard is not offered again.
+    const recovery = originalRecoveryPathFor(target, editsFolder())
+    const pendingAutosave = originalAutosaves.has(target) ? undefined : await readPendingAutosave(target, recovery, sha256)
+    openOriginals.set(target, { sha256, recovery })
+    return { sha256, ...(pendingAutosave !== undefined ? { pendingAutosave } : {}) }
+  })
+
+  /** What a separate copy of this original will not have, so the person can be told. */
+  ipcMain.handle('document:notInCopy', async (event, file: unknown, kept: unknown): Promise<string[]> => {
+    assertTrustedIpc(event)
+    const target = typeof file === 'string' ? path.resolve(file) : ''
+    const sha256 = openOriginals.get(target)?.sha256
+    if (!sha256) return []
+    authorizeOpenOriginal(target)
+    const checked = await runEngine({ cmd: 'replace_check', path: target, expected_sha256: sha256, kept_pages: pageList(kept) })
+    if (!checked.ok) return []
+    const holds = checked.result as { signed: boolean; blocked: string[] }
+    return [...(holds.signed ? ['a digital signature'] : []), ...holds.blocked]
+  })
+
+  /** The name of the open document while it has work no save or autosave holds, or null. */
+  ipcMain.on('document:unsavedWork', (event, name: unknown) => {
+    assertTrustedIpc(event)
+    void documentEdits.noteUnsaved(typeof name === 'string' && name ? documentFileName(name).slice(0, 255) : undefined).catch(() => {})
   })
 
   /**
@@ -2092,7 +2434,8 @@ function registerIpc(): void {
     'session:chooseAutosave',
     async (event, binder: unknown, savedAt: unknown, recoverable: unknown, notRestored: unknown) => {
       assertTrustedIpc(event)
-      const target = openedBinderPath(binder)
+      const target = openedDocumentPath(binder)
+      const original = !binderLocks.has(target) && !openWorkingCopies.has(target)
       const canRecover = recoverable === true
       const parsedAt = typeof savedAt === 'string' ? new Date(savedAt) : null
       const when = parsedAt && Number.isFinite(parsedAt.getTime()) ? parsedAt.toLocaleString() : null
@@ -2114,9 +2457,9 @@ function registerIpc(): void {
           message: `${path.basename(target)} has unsaved work that this version cannot safely restore.`,
           detail:
             `${when ? `Autosaved ${when}. ` : ''}` +
-            'Its pages cannot be matched to the saved binder. ' +
-            'Cancel preserves the recovery file. Open the last saved binder only if you intend to discard those unsaved changes.',
-          buttons: ['Cancel', 'Open saved binder and discard recovery'],
+            (original ? 'It cannot be matched to this PDF. ' : 'Its pages cannot be matched to the saved binder. ') +
+            `Cancel preserves the recovery file. Open ${original ? 'the PDF' : 'the last saved binder'} only if you intend to discard those unsaved changes.`,
+          buttons: ['Cancel', original ? 'Open the PDF and discard recovery' : 'Open saved binder and discard recovery'],
           defaultId: 0,
           cancelId: 0,
           noLink: true
@@ -2132,8 +2475,8 @@ function registerIpc(): void {
           `${when ? `Autosaved ${when}. ` : ''}` +
           (typeof notRestored === 'string' && notRestored
             ? `Everything can be recovered except ${notRestored.slice(0, 200)}. ` : '') +
-          'Recover them and Save to make them permanent, or open the last saved binder and discard them.',
-        buttons: ['Recover unsaved changes', 'Open saved binder', 'Cancel'],
+          `Recover them and Save to make them permanent, or open ${original ? 'the PDF as it is' : 'the last saved binder'} and discard them.`,
+        buttons: ['Recover unsaved changes', original ? 'Open without them' : 'Open saved binder', 'Cancel'],
         defaultId: 0,
         cancelId: 2,
         noLink: true
@@ -2144,10 +2487,29 @@ function registerIpc(): void {
 
   // Releasing a rejected incoming binder must not revoke access to the
   // live sources still in the active document. Only a real switch does.
-  ipcMain.on('session:documentReplaced', (event, binder: unknown) => {
+  ipcMain.on('session:documentReplaced', (event, binder: unknown, files: unknown) => {
     assertTrustedIpc(event)
+    void documentEdits.keepOnly(Array.isArray(files) ? files.filter((file) => typeof file === 'string') : [])
     if (typeof binder === 'string') unfinishedOpens.delete(path.resolve(binder))
     agentSessionCanonical.clear()
+  })
+
+  /** The private files the open document and its undo history still read. */
+  ipcMain.on('document:editsInUse', (event, files: unknown) => {
+    assertTrustedIpc(event)
+    void documentEdits.stillUsed(textList(files))
+  })
+
+  /** Versions made for the document that it did not take, because it changed in the meantime. */
+  ipcMain.on('document:editsNotUsed', (event, files: unknown) => {
+    assertTrustedIpc(event)
+    void documentEdits.notUsed(textList(files))
+  })
+
+  /** The bytes of the open binder as this window last read or wrote them. A document saved from it remembers them. */
+  ipcMain.handle('session:binderSha256', (event, binder: unknown): string | undefined => {
+    assertTrustedIpc(event)
+    return knownBinderBytes.get(openedBinderPath(binder))
   })
 
   ipcMain.on('session:setDirty', (_e, dirty: unknown, workspaceDirty: unknown) => {
@@ -2458,6 +2820,8 @@ function createWindow(): void {
     for (const other of exportsInProgress) if (other.windowId === windowContentsId) other.windowClosed = true
     if (liveWindow !== win) return
     agentSessionCanonical.clear()
+    void dropOriginalAutosaves()
+    void documentEdits.keepOnly([])
     // macOS keeps running with no window. The binder is closed either way, so
     // its private copy and its lock go now instead of waiting for Quit.
     for (const binder of new Set([...openWorkingCopies.keys(), ...binderLocks.keys()])) {
@@ -2546,8 +2910,19 @@ app.whenReady().then(async () => {
       })
     )
   )
+  const lostIn = await documentEdits.startUp()
   registerIpc()
   createWindow()
+  if (lostIn) {
+    console.log('[recovery] some work was not kept')
+    void dialog.showMessageBox({
+      type: 'warning',
+      title: 'Your last changes were not kept',
+      message: `LedgerPDF closed before it could keep your last changes to ${lostIn}.`,
+      detail: 'Open it again to see what is there now. If LedgerPDF kept any of your earlier unsaved work, it offers that back.',
+      buttons: ['OK'], defaultId: 0, noLink: true
+    })
+  }
   // Dev seam, empty-start case: WPT_DEV_LIVE with nothing preloading brings
   // live access up at launch — an app started empty never fires dev:rendered,
   // which is where the preloading case starts it (see registerIpc; ordering
@@ -2614,6 +2989,6 @@ const quitCleanup = registerQuitCleanup(app, {
   }),
   savesInProgress: () => [...exportsInProgress].map((one) => one.done),
   releaseBinder: (binder) => releaseBinder(binder),
-  hasPrintWork: () => pendingPrintSpoolCount() > 0 || pendingPrivateCopyCount() > 0,
-  cleanupPrint: cleanupPendingPrintSpools
+  hasPrintWork: () => pendingPrintSpoolCount() > 0 || pendingPrivateCopyCount() > 0 || documentEdits.pending() || originalAutosaves.size > 0,
+  cleanupPrint: () => Promise.all([cleanupPendingPrintSpools(), dropOriginalAutosaves(), documentEdits.keepOnly([]), documentEdits.quitCleanup()])
 })

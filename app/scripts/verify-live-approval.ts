@@ -468,7 +468,8 @@ function wordChecks(): void {
     links: [{ id: 'l', page: 'a', target: 'b' }], reviewer: 'QQ', stamps: ['TB'], legend: { TB: 'trial balance' },
     tapes: [{ id: 't', page: 'a', entries: [] }], calculatorMemoryCents: 5, footingExceptions: [{ id: 'f', followUps: [] }],
     sectionSignoffs: [{ id: 's' }], shapes: [{ id: 'h', page: 'a', kind: 'rect' }], statusDefs: [{ id: 'z', label: 'Z' }],
-    statuses: { a: { status: 'z' } }, statusParts: { label: false }, numbering: { on: true }, handoff: { a: 1 }, cover: { path: 'x' }
+    statuses: { a: { status: 'z' } }, statusParts: { label: false }, numbering: { on: true }, handoff: { a: 1 }, cover: { path: 'x' },
+    originals: ['0'.repeat(64)], originalPaths: ['/synthetic/Original.pdf']
   }
   const silent = Object.entries(samples).filter(([key, value]) =>
     /No visible change/.test(words((s) => { any(s)[key] = value }))).map(([key]) => key)

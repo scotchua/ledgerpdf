@@ -16,6 +16,7 @@ import time
 
 from reportlab.pdfgen.canvas import Canvas
 
+from lib.binder_toolbar import click_pdf_tool
 from lib.hidden_cdp import hidden_electron, hidden_test_directory
 
 
@@ -50,8 +51,8 @@ def wait_stable(path, timeout=90):
 
 
 def completed_preview(page):
-    page.locator('.edit-copy-trigger').wait_for(timeout=60000)
-    page.locator('.edit-copy-trigger').click()
+    page.locator('.native-editor-trigger').wait_for(timeout=60000)
+    click_pdf_tool(page, '.edit-copy-trigger')
     workspace = page.locator('.edit-copy-workspace')
     workspace.wait_for()
     workspace.get_by_role('button', name='Choose a PDF…').click()

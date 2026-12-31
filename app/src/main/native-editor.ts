@@ -21,6 +21,7 @@ import {
 } from '../shared/native-editor-handoff'
 import { getPidStartTime } from '../shared/production-handoff'
 import { resolveApprovedOutputPath, resolveApprovedReadFile, sha256File } from '../shared/production-paths'
+import { documentFileName, EDITS_FOLDER_UNUSABLE } from '../shared/document-edit'
 import { nativeEditorFontQuestion } from '../shared/native-editor'
 import type {
   NativeEditorAccessibilityReport,
@@ -257,7 +258,22 @@ interface SourceSession extends PickedFile {
   preview?: PreviewPin
   previewSeq: number
   images: Map<string, ImagePin>
+  /** Opened as the document in the window, so a change goes back into it. */
+  inDocument?: boolean
   produced?: ProducedCopy
+}
+
+/** Main's hold on the private files the open document is made of. */
+export interface DocumentFiles {
+  /** Whether this canonical path is the file an open document is showing. */
+  isCurrent: (canonical: string) => boolean
+  /** Reserve a private file for the next version of `near`. */
+  create: (near: string) => Promise<string>
+  /** The version is complete: let the window read it. */
+  accept: (file: string) => Promise<void>
+  discard: (files: readonly string[]) => Promise<void>
+  /** The file a person opened that this version was made from, or the path itself. */
+  origin: (canonical: string) => string
 }
 
 export interface NativeEditorDeps {
@@ -269,6 +285,8 @@ export interface NativeEditorDeps {
   authorizeOriginal?: (path: string) => string
   isActiveWorkingCopy?: (canonical: string) => boolean
   readApprovedRoots?: () => Promise<string[]>
+  /** The open document's own files. Without it, only separate copies can be made. */
+  document?: DocumentFiles
 }
 
 function samePath(a: string, b: string): boolean {
@@ -459,42 +477,43 @@ export function registerNativeEditorIpc(deps: NativeEditorDeps): void {
 
   ipcMain.handle(
     'nativeEditor:openOriginal',
-    async (event, raw: unknown): Promise<{ sourceId: string; name: string; pageIndex: number; sha256: string }> => {
+    async (event, raw: unknown, inDocument?: unknown): Promise<{ sourceId: string; name: string; pageIndex: number; sha256: string }> => {
       deps.assertTrusted(event)
       const wcId = trackWebContents(event)
       const request = parseOpenDocumentOriginalRequest(raw)
-      const choice = (choices.get(wcId) ?? 0) + 1
-      choices.set(wcId, choice)
-      const verified = await verifyOpenDocumentOriginal(request, {
+      const document = inDocument === true ? deps.document : undefined
+      const boundary = {
         authorizeOriginal: deps.authorizeOriginal,
         isActiveWorkingCopy: deps.isActiveWorkingCopy,
-        maxBytes: MAX_PDF_BYTES
-      })
+        maxBytes: MAX_PDF_BYTES,
+        ...(document ? { isDocumentFile: document.isCurrent } : {})
+      }
+      const choice = (choices.get(wcId) ?? 0) + 1
+      choices.set(wcId, choice)
+      const verified = await verifyOpenDocumentOriginal(request, boundary)
       const pinned = await pinFile(verified.chosen)
       if (!samePath(pinned.canonical, verified.canonical) || pinned.dev !== verified.dev || pinned.ino !== verified.ino) {
         throw new Error('The original PDF moved or was replaced. Choose the PDF yourself.')
       }
-      if (deps.isActiveWorkingCopy?.(pinned.canonical) || isApplicationPrivateOriginal(verified.chosen, pinned.canonical, deps.isActiveWorkingCopy)) {
+      if (!document?.isCurrent(pinned.canonical) &&
+          isApplicationPrivateOriginal(verified.chosen, pinned.canonical, deps.isActiveWorkingCopy)) {
         throw new Error('This page is stored in the binder’s own working PDF, not an original. Choose the original PDF yourself.')
       }
       const pinnedSha256 = await fileSha256(pinned.canonical, MAX_PDF_BYTES)
       if (pinnedSha256 !== verified.sha256) {
         throw new Error('The original PDF has changed since it was added to the binder. Choose the PDF yourself.')
       }
-      await reverifyOpenDocumentOriginal(verified, {
-        authorizeOriginal: deps.authorizeOriginal,
-        isActiveWorkingCopy: deps.isActiveWorkingCopy,
-        maxBytes: MAX_PDF_BYTES
-      })
+      await reverifyOpenDocumentOriginal(verified, boundary)
       deps.assertTrusted(event)
       if (choices.get(wcId) !== choice) throw new Error('The PDF selection changed. Choose it again.')
       const id = randomUUID()
-      const name = path.basename(verified.chosen)
+      const name = document ? documentFileName(verified.chosen) : path.basename(verified.chosen)
       sessions.set(id, {
         ...pinned,
         id,
         ownerWebContentsId: wcId,
         name,
+        ...(document ? { inDocument: true } : {}),
         pinnedSha256,
         previewSeq: 0,
         images: new Map()
@@ -679,10 +698,15 @@ export function registerNativeEditorIpc(deps: NativeEditorDeps): void {
     expectedSha256: string,
     operations: NativeEditorOperation[],
     previewId: string,
-    acknowledgeEvidenceImpact?: boolean
+    acknowledgeEvidenceImpact?: boolean,
+    toDocument?: boolean
   ): Promise<NativeEditorApplyResult | null> => {
     deps.assertTrusted(event)
     const session = requireSession(event, sourceId)
+    const document = toDocument === true ? deps.document : undefined
+    if (toDocument === true && (!document || !session.inDocument)) {
+      throw new Error('This PDF is not the open document. Save the change as a copy instead.')
+    }
     const safePage = pageIndexSchema.parse(pageIndex)
     const safeSha = shaSchema.parse(expectedSha256).toLowerCase()
     const safePreviewId = String(previewId || '').toLowerCase()
@@ -716,11 +740,16 @@ export function registerNativeEditorIpc(deps: NativeEditorDeps): void {
 
     let outputPath: string | undefined
     const testSave = deps.hiddenDevTest ? process.env.WPT_TEST_NATIVE_EDIT_SAVE_AS : undefined
-    if (testSave) {
+    if (document) {
+      try {
+        outputPath = await document.create(session.canonical)
+      } catch {
+        throw new Error(EDITS_FOLDER_UNUSABLE)
+      }
+    } else if (testSave) {
       outputPath = testSave
     } else {
-      const parsed = path.parse(session.canonical)
-      const suggested = path.join(parsed.dir, `${parsed.name} (edited).pdf`)
+      const suggested = path.join(path.dirname(session.canonical), `${path.parse(session.name).name} (edited).pdf`)
       const picked = await deps.dialog.showSaveDialog({
         title: 'Save Edited PDF Copy',
         defaultPath: suggested,
@@ -730,73 +759,86 @@ export function registerNativeEditorIpc(deps: NativeEditorDeps): void {
       outputPath = picked.filePath
     }
 
-    // Re-check preview pin after dialog return to prevent cancel/supersede race
-    assertCurrentPreview()
-    if (!(await stillSameFile(session))) {
-      throw new Error('The source PDF changed while choosing a destination. Reopen and preview again.')
-    }
-    const canonOut = await canonicalDestination(outputPath, session.canonical, deps.isActiveWorkingCopy)
-
-    // Re-verify immutable image inputs right before apply
-    const freshResolved = await resolveOperationsForEngine(session, validatedOps)
-    if (freshResolved.engineOps.length !== engineOps.length) {
-      throw new Error('Edit operations changed before save.')
-    }
-    assertCurrentPreview()
-    let result: Record<string, unknown>
+    // A private file that never became part of the document must not stay behind.
+    const reserved = document ? outputPath : undefined
     try {
-      result = await callEngine({
-        cmd: 'native_edit_apply',
-        path: session.canonical,
-        pageIndex: safePage,
-        expectedSha256: safeSha,
-        operations: freshResolved.engineOps,
-        previewId: pin.previewId,
-        expectedEditedSha256: pin.editedSha256,
-        output: canonOut,
-        actor: 'user',
-        ...(pin.requiresEvidenceAcknowledgment ? { acknowledgeEvidenceImpact: true } : {})
-      })
-    } catch (error) {
-      if ((error as { code?: unknown }).code === 'PREVIEW_MISMATCH') {
-        // Drop only the preview that was refused. A newer preview may already have replaced it.
-        if (session.preview === pin) session.preview = undefined
-        throw new Error(
-          'The saved PDF would not match the preview you reviewed (for example, installed fonts changed). Nothing was saved. Preview again, review the result, then save.'
-        )
+      // Re-check preview pin after dialog return to prevent cancel/supersede race
+      assertCurrentPreview()
+      if (!(await stillSameFile(session))) {
+        throw new Error('The source PDF changed while choosing a destination. Reopen and preview again.')
       }
+      const canonOut = await canonicalDestination(outputPath, session.canonical, deps.isActiveWorkingCopy)
+
+      // Re-verify immutable image inputs right before apply
+      const freshResolved = await resolveOperationsForEngine(session, validatedOps)
+      if (freshResolved.engineOps.length !== engineOps.length) {
+        throw new Error('Edit operations changed before save.')
+      }
+      assertCurrentPreview()
+      let result: Record<string, unknown>
+      try {
+        result = await callEngine({
+          cmd: 'native_edit_apply',
+          path: session.canonical,
+          pageIndex: safePage,
+          expectedSha256: safeSha,
+          operations: freshResolved.engineOps,
+          previewId: pin.previewId,
+          expectedEditedSha256: pin.editedSha256,
+          output: canonOut,
+          actor: 'user',
+          ...(pin.requiresEvidenceAcknowledgment ? { acknowledgeEvidenceImpact: true } : {})
+        })
+      } catch (error) {
+        if ((error as { code?: unknown }).code === 'PREVIEW_MISMATCH') {
+          // Drop only the preview that was refused. A newer preview may already have replaced it.
+          if (session.preview === pin) session.preview = undefined
+          throw new Error(
+            'The saved PDF would not match the preview you reviewed (for example, installed fonts changed). Nothing was saved. Preview again, review the result, then save.'
+          )
+        }
+        throw error
+      }
+
+      const savedCanon = await realpath(String(result.output || ''))
+      if (!samePath(savedCanon, canonOut)) {
+        throw new Error('Engine output path did not match the confirmed destination.')
+      }
+      const savedInfo = await stat(savedCanon, { bigint: true })
+      const verifiedSha = await fileSha256(savedCanon, MAX_PDF_BYTES)
+      const engineOutSha = String(result.outputSha256 || '').toLowerCase()
+      if (!engineOutSha || verifiedSha !== engineOutSha) {
+        throw new Error('Saved PDF digest verification failed.')
+      }
+      try {
+        await document?.accept(savedCanon)
+      } catch {
+        throw new Error(EDITS_FOLDER_UNUSABLE)
+      }
+
+      // Consume preview pin once apply succeeds
+      session.preview = undefined
+      session.previewSeq += 1
+
+      const continueId = randomUUID()
+      session.produced = {
+        id: continueId,
+        chosen: savedCanon,
+        canonical: savedCanon,
+        dev: savedInfo.dev,
+        ino: savedInfo.ino,
+        sha256: verifiedSha
+      }
+
+      return {
+        ...(result as unknown as Omit<NativeEditorApplyResult, 'continueId' | 'outputName'>),
+        output: savedCanon,
+        continueId,
+        outputName: document ? session.name : path.basename(savedCanon)
+      }
+    } catch (error) {
+      if (reserved) await document!.discard([reserved])
       throw error
-    }
-
-    const savedCanon = await realpath(String(result.output || ''))
-    if (!samePath(savedCanon, canonOut)) {
-      throw new Error('Engine output path did not match the confirmed destination.')
-    }
-    const savedInfo = await stat(savedCanon, { bigint: true })
-    const verifiedSha = await fileSha256(savedCanon, MAX_PDF_BYTES)
-    const engineOutSha = String(result.outputSha256 || '').toLowerCase()
-    if (!engineOutSha || verifiedSha !== engineOutSha) {
-      throw new Error('Saved PDF digest verification failed.')
-    }
-
-    // Consume preview pin once apply succeeds
-    session.preview = undefined
-    session.previewSeq += 1
-
-    const continueId = randomUUID()
-    session.produced = {
-      id: continueId,
-      chosen: savedCanon,
-      canonical: savedCanon,
-      dev: savedInfo.dev,
-      ino: savedInfo.ino,
-      sha256: verifiedSha
-    }
-
-    return {
-      ...(result as unknown as Omit<NativeEditorApplyResult, 'continueId' | 'outputName'>),
-      continueId,
-      outputName: path.basename(savedCanon)
     }
   })
 
@@ -819,11 +861,13 @@ export function registerNativeEditorIpc(deps: NativeEditorDeps): void {
       throw new Error('The saved copy changed after it was saved. Open it again manually.')
     }
     const nextId = randomUUID()
-    const name = path.basename(prod.canonical)
+    const inDocument = session.inDocument === true && deps.document?.isCurrent(prod.canonical) === true
+    const name = inDocument ? session.name : path.basename(prod.canonical)
     sessions.set(nextId, {
       id: nextId,
       ownerWebContentsId: session.ownerWebContentsId,
       name,
+      ...(inDocument ? { inDocument: true } : {}),
       chosen: prod.chosen,
       canonical: prod.canonical,
       dev: prod.dev,

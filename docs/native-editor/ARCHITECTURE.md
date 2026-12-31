@@ -31,7 +31,7 @@
 - **Shared Types:** [native-editor.ts](../../app/src/shared/native-editor.ts) defines canonical DTOs for page models, edit operations, preview responses, and tool modes (`select`, `paragraph`, `textbox`, `image`, `shape`).
 - **Main Process Bridge:** [native-editor.ts](../../app/src/main/native-editor.ts) registers `nativeEditor:*` IPC channels (`choosePdf`, `inspect`, `inspectFonts`, `inspectAccessibility`, `preview`, `apply`, `continueCopy`, `compare`, `chooseImage`, `cancelPreview`, `close`, `handoffList`, `handoffResolve`) behind strict Zod validation, `bigint` inode identity pinning, approved-root verification, and save-dialog destination gating (`showSaveDialog`, copy-only write).
 - **Preload Exposure:** [preload/index.ts](../../app/src/preload/index.ts) exposes typed `window.wpt.nativeEditor*` methods.
-- **Renderer Workspace:** Integrated cleanly into existing `App.tsx` via `PdfToolsMenu` ("Edit PDF (Native Workspace)…"):
+- **Renderer Workspace:** Integrated cleanly into existing `App.tsx` as the review row's **Edit PDF** button. It opens the open document itself (`openOriginal` with `inDocument`); `apply` with `toDocument` writes a private version beside the document, tracked by [document-edits.ts](../../app/src/main/document-edits.ts), and `replaceSourceFile` in `session.ts` swaps it in as one undoable step:
   - [NativeEditorToolbar.tsx](../../app/src/renderer/src/components/NativeEditor/NativeEditorToolbar.tsx)
   - [NativeEditorInspector.tsx](../../app/src/renderer/src/components/NativeEditor/NativeEditorInspector.tsx)
   - [NativeEditorWorkspace.tsx](../../app/src/renderer/src/components/NativeEditor/NativeEditorWorkspace.tsx)

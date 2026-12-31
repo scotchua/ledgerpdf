@@ -34,6 +34,8 @@ export interface NativeEditorToolbarProps {
   onPreview: () => void
   onCancelPreview?: () => void
   onSaveCopy: () => void
+  /** Set when the open document is being edited. Replaces Save Copy. */
+  onApplyToDocument?: () => void
   fontFamily: 'Liberation Sans' | 'Bitstream Vera Sans'
   onChangeFontFamily: (f: 'Liberation Sans' | 'Bitstream Vera Sans') => void
   fontSizePt: number
@@ -93,6 +95,7 @@ export function NativeEditorToolbar(props: NativeEditorToolbarProps): React.JSX.
     onPreview,
     onCancelPreview,
     onSaveCopy,
+    onApplyToDocument,
     fontFamily,
     onChangeFontFamily,
     fontSizePt,
@@ -223,7 +226,15 @@ export function NativeEditorToolbar(props: NativeEditorToolbarProps): React.JSX.
               Cancel Preview
             </button>
           )}
-          <button
+          {onApplyToDocument ? <button
+            type="button"
+            className="ne-btn-primary"
+            disabled={!hasOperations || evidenceAcknowledgment?.checked === false || busy}
+            onClick={onApplyToDocument}
+            title="Put these changes into the open document. You can undo them there."
+          >
+            {saveBusy ? 'Applying…' : 'Apply to document'}
+          </button> : <button
             type="button"
             className="ne-btn-primary"
             disabled={!hasOperations || !isPreviewCurrent || evidenceAcknowledgment?.checked === false || busy}
@@ -231,7 +242,7 @@ export function NativeEditorToolbar(props: NativeEditorToolbarProps): React.JSX.
             title={!isPreviewCurrent && hasOperations ? 'Preview current edits before saving a copy' : 'Save a new edited PDF copy'}
           >
             {saveBusy ? 'Saving…' : 'Save Copy…'}
-          </button>
+          </button>}
         </div>
       </div>
 

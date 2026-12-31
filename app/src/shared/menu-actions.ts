@@ -8,6 +8,7 @@ export const APP_MENU_ACTIONS = [
   'add-files',
   'save',
   'save-as',
+  'save-over',
   'send-out',
   'print',
   'find',

@@ -7,6 +7,7 @@ import subprocess
 
 from playwright.sync_api import expect
 
+from lib.binder_toolbar import click_command
 from lib.hidden_cdp import hidden_electron, hidden_test_directory
 
 
@@ -106,7 +107,7 @@ def exercise(page, source, output, touch, face):
         cdp = None
         trigger = '.edit-copy-trigger'
     try:
-        page.locator(trigger).click()
+        click_command(page, trigger)
         panel = page.locator('.edit-copy-workspace')
         panel.get_by_role('button', name='Choose a PDF…').click()
         panel.locator('.edit-copy-target-list').wait_for(timeout=30000)
@@ -209,7 +210,7 @@ def main():
                     'WPT_DEV_EDIT_COPY_SOURCE': str(source),
                     'WPT_DEV_EDIT_COPY_SAVE': str(output)
                 }) as page:
-                    page.locator('.edit-copy-trigger').wait_for(timeout=30000)
+                    page.locator('.native-editor-trigger').wait_for(timeout=30000)
                     exercise(page, source, output, touch, face)
                 assert digest(binder) == binder_hash, 'The open binder changed during separate-copy editing'
     print(f'PASS subset font substitution desktop/touch, screenshots {SHOTS}')

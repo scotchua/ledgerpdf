@@ -31,6 +31,11 @@ export interface OpenDocumentAuthorizeDeps {
   authorizeOriginal?: (path: string) => string
   /** The open binder's private de-marked sibling, held by the main process. */
   isActiveWorkingCopy?: (canonical: string) => boolean
+  /**
+   * Set only when the open document itself is being changed. Accepts the private
+   * file the document is made of right now, which is otherwise never an original.
+   */
+  isDocumentFile?: (canonical: string) => boolean
   /** Upper bound on verified PDF size in bytes (defaults to 128 MiB). */
   maxBytes?: number
 }
@@ -92,6 +97,12 @@ export function isApplicationPrivateOriginal(
   return [chosen, canonical].some((p) => isEditCopyStagePath(p) || isPrivateWorkingPdf(p))
 }
 
+/** A private file is refused, unless it is the open document and that is what was asked for. */
+function refusedAsPrivate(chosen: string, canonical: string, deps: OpenDocumentAuthorizeDeps): boolean {
+  if (deps.isDocumentFile?.(canonical)) return [chosen, canonical].some(isEditCopyStagePath)
+  return isApplicationPrivateOriginal(chosen, canonical, deps.isActiveWorkingCopy)
+}
+
 export function parseOpenDocumentOriginalRequest(raw: unknown): OpenDocumentOriginalRequest {
   if (typeof raw !== 'object' || !raw || Array.isArray(raw)) {
     throw new OpenDocumentOriginalError(OPEN_ORIGINAL_UNAVAILABLE)
@@ -151,7 +162,7 @@ export async function verifyOpenDocumentOriginal(
       'This binder page does not come from a PDF. Choose the PDF yourself.'
     )
   }
-  if (isApplicationPrivateOriginal(chosen, canonical, deps.isActiveWorkingCopy)) {
+  if (refusedAsPrivate(chosen, canonical, deps)) {
     throw new OpenDocumentOriginalError(
       'This page is stored in the binder’s own working PDF, not an original. Choose the original PDF yourself.'
     )
@@ -234,7 +245,7 @@ export async function reverifyOpenDocumentOriginal(
   } catch {
     regranted = false
   }
-  if (!regranted || isApplicationPrivateOriginal(verified.chosen, verified.canonical, deps.isActiveWorkingCopy)) {
+  if (!regranted || refusedAsPrivate(verified.chosen, verified.canonical, deps)) {
     throw new OpenDocumentOriginalError(
       'The original PDF moved or was replaced. Choose the PDF yourself.'
     )
@@ -278,7 +289,7 @@ export function reverifyOpenDocumentOriginalSync(
   } catch {
     regranted = false
   }
-  if (!regranted || isApplicationPrivateOriginal(verified.chosen, verified.canonical, deps.isActiveWorkingCopy)) {
+  if (!regranted || refusedAsPrivate(verified.chosen, verified.canonical, deps)) {
     throw new OpenDocumentOriginalError(
       'The original PDF moved or was replaced. Choose the PDF yourself.'
     )

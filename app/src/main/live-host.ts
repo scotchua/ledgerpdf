@@ -52,6 +52,8 @@ export interface LiveHooks {
     revision?: number
     /** Whether changes apply at once or wait for a person. For an agent to know, never to set. */
     writeMode?: AgentWriteMode
+    /** Edited pages are in the app's own folder. An agent may read one only if it may read the file it was made from. */
+    openEdits?: Array<{ path: string; origin: string }>
   }>
   push: (
     session: unknown,
@@ -220,7 +222,8 @@ async function startLiveNow(hooks: LiveHooks): Promise<LiveHandle> {
                 documentId: got.documentId,
                 currentPage: got.currentPage ?? null,
                 revision: got.revision,
-                writeMode: got.writeMode
+                writeMode: got.writeMode,
+                openEdits: got.openEdits
               })
             } else if (msg.verb === 'push') {
               agent ??= plainText(msg.agent, 60)

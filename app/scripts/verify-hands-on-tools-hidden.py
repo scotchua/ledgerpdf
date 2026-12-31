@@ -71,7 +71,7 @@ def wait_open(page):
 
 
 def check_editor(page):
-    click_pdf_tool(page, '.native-editor-trigger')
+    page.locator('.native-editor-trigger').click()
     panel = page.get_by_role('dialog', name='Edit PDF')
     surface = panel.locator('.ne-page-surface')
     surface.wait_for(timeout=60000)
@@ -202,8 +202,7 @@ def check_builder(page):
 def check_copy_tool(page, source, output):
     before = digest(source)
     for trigger, title in (('.pdf-compress-trigger', 'Save a smaller copy'),
-                           ('.pdf-pages-trigger', 'Export pages as images'),
-                           ('.pdf-ocr-batch-trigger', 'Make every scanned page searchable')):
+                           ('.pdf-pages-trigger', 'Export pages as images')):
         click_pdf_tool(page, trigger)
         dialog = page.get_by_role('dialog', name=title)
         expect(dialog).to_contain_text(source.name)

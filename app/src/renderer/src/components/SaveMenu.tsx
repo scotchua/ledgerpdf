@@ -2,11 +2,13 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 const EDGE = 8
 
-/** Save updates the current binder. Keep editable copies and permanent
+/** Save asks before it replaces the current binder. Keep editable copies and permanent
  * send-out copies separate so their consequences are visible before picking a file. */
 export function SaveMenu({
   onSave,
   onSaveAs,
+  onSaveOver,
+  originalName,
   onSendOut,
   disabled,
   saveHint,
@@ -14,6 +16,9 @@ export function SaveMenu({
 }: {
   onSave: () => void
   onSaveAs: () => void
+  /** Replaces the PDF this document was opened from. Absent when there is none. */
+  onSaveOver?: () => void
+  originalName?: string
   onSendOut: () => void
   disabled: boolean
   saveHint: string
@@ -75,7 +80,7 @@ export function SaveMenu({
         disabled={disabled}
         aria-label="Other save destinations"
         aria-expanded={open}
-        title="Save As or send out a permanent copy"
+        title="Save As, save over the original or send out a permanent copy"
         onKeyDown={(event) => {
           if (event.key !== 'ArrowDown') return
           event.preventDefault()
@@ -108,6 +113,19 @@ export function SaveMenu({
             <span className="sm-item-name">Save As…</span>
             <span className="sm-item-why">Keep marks and tapes editable. Continue working in the new binder.</span>
           </button>
+          {onSaveOver && (
+            <button
+              className="sm-item sm-over"
+              onClick={() => {
+                setOpen(false)
+                caret.current?.focus()
+                onSaveOver()
+              }}
+            >
+              <span className="sm-item-name">Save over original…</span>
+              <span className="sm-item-why">Replace {originalName ?? 'the PDF you opened'} with what you have open now.</span>
+            </button>
+          )}
           <button
             className="sm-item"
             onClick={() => {

@@ -286,6 +286,8 @@ export interface SessionOwner {
     revision?: number
     /** 'ask': the person approves each change before it applies. Read-only from here. */
     writeMode?: AgentWriteMode
+    /** The open document's edited pages, each with the file it was made from. */
+    openEdits?: Array<{ path: string; origin: string }>
   }>
   push: (
     session: Session,
@@ -421,6 +423,9 @@ const SOURCE_EXTS = [
  */
 const mcpRoots = (): string[] => readAgentRootsSync()
 
+/** Edited pages of the open document. LedgerPDF keeps them in its own folder, so the folder of the file they came from decides. */
+let openEdits = new Map<string, string>()
+
 function resolveAllowedPath(p: string, options: { mustExist: boolean; purpose: string }): string {
   const roots = mcpRoots()
   if (roots.length === 0) {
@@ -440,7 +445,9 @@ function resolveAllowedPath(p: string, options: { mustExist: boolean; purpose: s
     if (!existsSync(parent)) throw new Error(`destination folder does not exist: ${parent}`)
     canonical = path.join(realpathSync(parent), path.basename(requested))
   }
-  if (!roots.some((root) => isPathInsideRoot(root, canonical))) {
+  const origin = options.mustExist ? openEdits.get(canonical) : undefined
+  const judged = origin && existsSync(origin) ? realpathSync(origin) : canonical
+  if (!roots.some((root) => isPathInsideRoot(root, judged))) {
     throw new Error(
       `${options.purpose} is outside the approved folders: ${canonical}\n` +
         `Approved folders: ${roots.join(', ')}`
@@ -772,6 +779,8 @@ const registerTool: typeof server.registerTool = (name, config, handler) =>
     : server.registerTool(name, config, ((...args: unknown[]) => withSessionTurn(LIVE_WRITE_TOOLS.has(name), async (hold) => {
     const context = (args[args.length - 1] ?? {}) as CallContext
     let pulledRevision: number | undefined
+    // Only the app can say which edited pages are open now, never an earlier call.
+    openEdits = new Map()
     if (owner) {
       // Cancelled while it stood in line behind a change waiting for approval.
       if (context.signal?.aborted) throw new Error('This call was cancelled before it ran.')
@@ -793,6 +802,7 @@ const registerTool: typeof server.registerTool = (name, config, handler) =>
       sessionPath = pulled.path
       currentPage = pulled.currentPage ?? null
       liveWriteMode = pulled.writeMode ?? 'direct'
+      openEdits = new Map((pulled.openEdits ?? []).map((edit) => [edit.path, edit.origin]))
       pulledRevision = pulled.revision
       activeTurn = { revision: pulled.revision, documentId: pulled.documentId }
       // The app's session never carries a run (see currentRun above). Restore

@@ -7,7 +7,8 @@
  * file is kept beside it as a one-generation recovery copy.
  */
 
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import { realpathSync } from 'node:fs'
 import { open, readFile, rename, rm } from 'node:fs/promises'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
@@ -76,6 +77,16 @@ export function isPrivateWorkingPdf(file: string): boolean {
 export function binderRecoveryPathFor(binder: string): string {
   const dir = path.dirname(path.resolve(binder))
   return path.join(dir, `.${path.basename(binder, path.extname(binder))}.wpt-recovery.json`)
+}
+
+/**
+ * The autosave of a PDF that was opened and never saved. It has no lock, so two
+ * people can have the same PDF open from one folder, and the folder may not be
+ * writable. So it goes in the app's own folder, under a name made from the
+ * file's exact path. Two different files never share one.
+ */
+export function originalRecoveryPathFor(original: string, dir: string): string {
+  return path.join(dir, `.${createHash('sha256').update(realpathSync.native(original)).digest('hex')}.wpt-recovery.json`)
 }
 
 const pendingRecovery = new Map<string, Promise<void>>()

@@ -4841,7 +4841,7 @@ button.preflight-anyway.armed:hover:not(:disabled) {
 /* PDF utility workspaces stay outside the binder's editing canvas. */
 .touch-compare-menu, .touch-pdf-accessibility-menu, .touch-document-properties-menu { display: none; }
 .touch-form-copy-menu, .touch-form-author-menu, .touch-doc-intel-menu { display: none; }
-.touch-crop-pages-menu, .touch-extract-pages-menu, .touch-searchable-copy-menu, .touch-redact-menu, .touch-grand-total-menu { display: none; }
+.touch-crop-pages-menu, .touch-extract-pages-menu, .touch-searchable-copy-menu, .touch-recognize-menu, .touch-redact-menu, .touch-grand-total-menu { display: none; }
 .touch-locate-original-menu { display: none; }
 @media (pointer: coarse), (max-width: 1100px) {
   .app:has(.touch-review-nav) .toolbar .touch-locate-original-menu { display: inline-flex; }
@@ -4854,6 +4854,7 @@ button.preflight-anyway.armed:hover:not(:disabled) {
   .app:has(.touch-review-nav) .toolbar .touch-crop-pages-menu,
   .app:has(.touch-review-nav) .toolbar .touch-extract-pages-menu,
   .app:has(.touch-review-nav) .toolbar .touch-searchable-copy-menu,
+  .app:has(.touch-review-nav) .toolbar .touch-recognize-menu,
   .app:has(.touch-review-nav) .toolbar .touch-redact-menu,
   .app:has(.touch-review-nav) .toolbar .touch-grand-total-menu { display: inline-flex; }
 }
@@ -6165,4 +6166,8 @@ textarea:focus-visible,
 /* On smaller windows the message needs this room. Shortcuts (?) lists the keys. */
 @media (pointer: coarse), (max-width: 1400px) {
   .statusbar .key-hints { display: none; }
+  /* Beside the counts and buttons it can be left one letter wide, which made
+     the bar taller than the page. The rest moves to a second row instead. */
+  .statusbar { flex-wrap: wrap; }
+  .statusbar > span.status-text:first-child { flex: 1 1 260px; }
 }

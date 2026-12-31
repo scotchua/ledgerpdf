@@ -143,6 +143,9 @@ for (const code of codes) {
   assert.equal(/Error invoking remote method/.test(msg), false)
 }
 
+assert.match(formatDocIntelError({ code: 'NO_OCR_BACKEND', message: 'x' }), /^Tesseract, .* is missing or damaged\. On Windows, reinstall LedgerPDF/)
+assert.match(formatDocIntelError({ code: 'OCR_BACKEND_UNAVAILABLE', message: 'x' }), /If it is Tesseract, reinstall LedgerPDF on Windows/)
+
 // Raw string code (as returned by documentIntelligence:revealFile)
 const revealMsg = formatDocIntelError('PATH_OUTSIDE_APPROVED_ROOTS')
 assert.equal(RAW_CODE_RE.test(revealMsg), false, `raw code leaked: ${revealMsg}`)

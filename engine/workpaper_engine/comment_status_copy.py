@@ -100,6 +100,23 @@ def _read_decision_origin(annot: Dictionary) -> tuple[str, bool, str | None, str
     return "unknown", False, None, None
 
 
+def has_signature(pdf: pikepdf.Pdf) -> bool:
+    """Whether rewriting this PDF could break a signature, or remove the place for one.
+
+    Broader than `has_signed_field`: it also finds signature boxes on a page and
+    signature records that no form field leads to.
+    """
+    if has_signed_field(pdf):
+        return True
+    for page in pdf.pages:
+        for annot in page.obj.get("/Annots", []):
+            if (isinstance(annot, Dictionary) and annot.get("/Subtype") == pikepdf.Name.Widget and
+                    annot.get("/FT") == pikepdf.Name.Sig):
+                return True
+    return any(isinstance(obj, (Dictionary, pikepdf.Stream)) and
+               ("/ByteRange" in obj or obj.get("/Type") == pikepdf.Name.Sig) for obj in pdf.objects)
+
+
 def has_signed_field(pdf: pikepdf.Pdf) -> bool:
     """Detect /Perms, SigFlags append-only bit (2), and signed fields anywhere in /AcroForm tree.
 

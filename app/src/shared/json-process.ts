@@ -58,6 +58,10 @@ export function runJsonCommand<T extends { ok: boolean; error?: string }>(option
   const timeoutMs = options.timeoutMs ?? (inspection ? 30_000 : properties ? 60_000 : productionBatch ? prodTimeoutMs : 5 * 60_000)
   const maxOutputBytes = options.maxOutputBytes ?? (privateDiagnostics ? 64 * 1024 : 16 * 1024 * 1024)
 
+  // Nothing is started for a request that was given up before it got here.
+  if (options.signal?.aborted) {
+    return Promise.resolve({ ok: false, error: 'Operation cancelled before start.', cancelled: true } as unknown as T)
+  }
   return new Promise((resolve) => {
     const child = spawn(options.executable, options.args, {
       cwd: options.cwd,
@@ -175,14 +179,7 @@ export function runJsonCommand<T extends { ok: boolean; error?: string }>(option
     const onAbort = (): void => {
       stopGracefully('Operation cancelled by user; stopped cleanly.', true)
     }
-    if (options.signal) {
-      if (options.signal.aborted) {
-        child.kill('SIGTERM')
-        finish({ ok: false, error: 'Operation cancelled before start.', cancelled: true } as unknown as T)
-        return
-      }
-      options.signal.addEventListener('abort', onAbort, { once: true })
-    }
+    options.signal?.addEventListener('abort', onAbort, { once: true })
     const capture = (kind: 'out' | 'err', data: Buffer): void => {
       outputBytes += data.length
       if (outputBytes > maxOutputBytes) {

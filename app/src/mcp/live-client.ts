@@ -31,6 +31,7 @@ interface Reply {
   currentPage?: string | null
   revision?: number
   writeMode?: AgentWriteMode
+  openEdits?: Array<{ path: string; origin: string }>
   /** An interim reply: the change is held for a person. The real answer follows. */
   waiting?: boolean
   expiresInMs?: number
@@ -181,7 +182,8 @@ export async function attachToRunningApp(): Promise<SessionOwner | null> {
         documentId: reply.documentId,
         currentPage: reply.currentPage ?? null,
         revision: reply.revision,
-        writeMode: reply.writeMode
+        writeMode: reply.writeMode,
+        openEdits: reply.openEdits
       }
     },
     push: async (session, focus, expectedRevision, options = {}) => {

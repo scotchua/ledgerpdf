@@ -116,8 +116,7 @@ async function run(win) {
 
   // Open Edit PDF dialog
   await until(`document.querySelectorAll('.page-slot').length >= 1`, 'binder loaded')
-  await evaluate(`document.querySelector('.pdf-tools-trigger').click()`)
-  await until(`!!document.querySelector('.native-editor-trigger')`, 'Edit PDF menu trigger')
+  await until(`!!document.querySelector('.native-editor-trigger')`, 'Edit PDF button')
   await evaluate(`document.querySelector('.native-editor-trigger').click()`)
   await until(`!!document.querySelector('.ne-shell')`, 'Edit PDF dialog opened')
   await clickBtn('Choose PDF')

@@ -475,7 +475,7 @@ try {
 
   // The whole-document tools use the open document too, without a file picker.
   for (const [kind, cmd] of [['sanitize', 'sanitize_copy'], ['compress', 'compress_copy'],
-    ['ocr', 'searchable_copy_batch'], ['pages', 'page_export']]) {
+    ['pages', 'page_export']]) {
     const pickers = openDialogCalls
     const savers = saveDialogCalls
     if (kind === 'pages') nextOpenDialog = { canceled: false, filePaths: [folderOut] }
@@ -594,7 +594,6 @@ try {
     ['pdfTools sanitize', (req) => invoke('pdfTools:run', 'sanitize', { original: req })],
     ['pdfTools compress', (req) => invoke('pdfTools:run', 'compress', { original: req })],
     ['pdfTools pages', (req) => invoke('pdfTools:run', 'pages', { original: req })],
-    ['pdfTools ocr', (req) => invoke('pdfTools:run', 'ocr', { original: req })],
     ['docIntel', (req) => invoke('documentIntelligence:openOriginal', req)],
     ['compare', (req) => invoke('comparePages:openOriginal', 'before', req)],
     ['formAuthor', (req) => invoke('formAuthor:openOriginal', req)]
@@ -662,7 +661,7 @@ try {
 
   // The Tools menu copies tell the engine which file it must read, so a file swapped in after the
   // last check here is refused by the engine (test_expected_source.py covers that side).
-  for (const [kind, extra] of [['sanitize', {}], ['compress', {}], ['ocr', {}], ['pages', {}],
+  for (const [kind, extra] of [['sanitize', {}], ['compress', {}], ['pages', {}],
     ['stamp', { footer: { center: 'Page {page}' } }], ['table', { page: 1 }]]) {
     if (kind === 'pages') nextOpenDialog = { canceled: false, filePaths: [folderOut] }
     else nextSaveDialog = { canceled: false, filePath: path.join(folderOut, `pinned-${kind}.${kind === 'table' ? 'xlsx' : 'pdf'}`) }

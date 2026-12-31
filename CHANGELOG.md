@@ -7,6 +7,35 @@ Versioning once a stable compatibility promise is published.
 
 ### Added
 
+- **Edit PDF works on the document you have open.** It no longer asks you to
+  choose a file. **Apply to document** puts the change on the page in front of
+  you, with Undo and Redo, and you save when you are done.
+- **Read scans in the open document.** **Recognize text in scans (OCR)** adds
+  searchable text to every scanned page without making a separate file. Pages
+  look the same, and a page or file that cannot be read no longer stops the rest. It
+  reads PDFs of up to 500 pages. If a long scan runs out of time, the pages read
+  so far are kept, and running it again reads the rest, starting with pages it
+  has not tried yet.
+- **Save keeps your original.** The first Save of a PDF you opened suggests a
+  separate "(edited)" file in the same folder. **Save over original…** is a new
+  choice beside Save. It asks first, and refuses if another program changed the
+  file after you opened it. Undo still works afterward. Every later Save asks
+  before it replaces a file, and offers a separate copy first. **Save over
+  original…** also refuses when the original is digitally signed or has attached files, layers, a password or a
+  dynamic form, which a saved LedgerPDF file cannot keep. Saving a separate copy
+  of such a file says what the copy does not have. No other command can replace
+  an original, including **Save**, **Save As** and **Save a copy to send out**. A
+  saved file remembers its originals, so this holds after you reopen it too, and
+  even if another program changed the original in the meantime. A LedgerPDF file
+  you save under another name counts as an original of the new file.
+- **Unsaved edits survive a crash.** If LedgerPDF stops before the first Save of
+  a PDF you opened, opening that PDF again offers your work back, even from a
+  folder you can only read. LedgerPDF says so if your last changes could not be
+  kept. Edited pages wait in LedgerPDF's own data folder, not beside your file,
+  and are deleted when you close the document.
+- **LedgerPDF says when Tesseract is missing.** Reading a scan on a computer
+  without it used to point to a setting or show an engine code. On Windows it
+  says to reinstall LedgerPDF, which now includes Tesseract.
 - **The Windows app reads scans without a separate install.** It now includes
   Tesseract, with English and page orientation data. It runs on your PC and has
   no network code. It uses only that copy, so if the files are damaged, reinstall
@@ -103,6 +132,10 @@ Versioning once a stable compatibility promise is published.
   Tools sheet.
 ### Fixed
 
+- **A PDF in a folder you can only read opens.** Opening one from the desktop or
+  the Open button used to fail, because LedgerPDF tried to lock it first.
+- On a small window the message at the bottom could break into one-letter lines
+  and cover most of the page. It now takes a row of its own when it needs one.
 - **Unsaved work is no longer dropped without asking.** Closing or choosing another
   PDF in Fill form, Create a fillable PDF, Redact a copy or Document Intelligence
   asks first when there are changes, new fields, marked areas or table corrections

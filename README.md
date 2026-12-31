@@ -51,7 +51,18 @@ tapes that show their addends, and link a figure to the page that supports it.
   on Mac or Ctrl+Shift+S on Windows). Choose a new name to keep the binder
   editable. Further saves update the new copy. For a permanent copy without
   the editable session, choose **Save a copy to send out…** instead.
-- **Edit a copy.** Choose a saved PDF and select a printed text run or one
+- **Edit PDF.** Change text, add text boxes, images and shapes, or move and
+  remove what is there, on the page you have open. **Apply to document** puts
+  the change into the open document, and Undo takes it out again. A change to a
+  figure linked to a tape flags the link so you can link it again.
+- **Read scanned pages.** **Recognize text in scans (OCR)**, under PDF tools,
+  adds searchable text to every scanned page of the open document. The pages
+  look the same. The words are estimates, so check figures against the page.
+- **Your original stays as it was.** The first Save of a PDF you opened suggests
+  a separate file, such as `Lease (edited).pdf`. To replace the original, open
+  the arrow beside Save and choose **Save over original…**, which asks first. Every later Save asks before it
+  replaces the file, or makes a separate copy.
+- **Edit a separate copy.** Under PDF tools, choose a saved PDF and select a printed text run or one
   image use. Find editable text on the page, then replace or remove eligible
   text, or replace, move or resize the image use. Preview every change before saving a
   new PDF, and continue editing the saved copy if needed. The open binder and
@@ -74,7 +85,7 @@ tapes that show their addends, and link a figure to the page that supports it.
   be removed after you save and reopen. You can save a separate cropped PDF
   instead. Content outside the crop remains in the file: cropping is not
   redaction.
-- **Make a scan searchable.** Choose a scanned page, review the words an
+- **Make one scanned page searchable in a copy.** Choose a scanned page, review the words an
   on-device reader recognized, then save a separate PDF. The page image
   stays intact. LedgerPDF labels the searchable words as OCR estimates.
 - **Redact a PDF copy.** Draw up to 64 rectangles across the physical pages
@@ -326,9 +337,11 @@ facts are ours to state and be held to.
 - **FTC Safeguards Rule (16 CFR Part 314) and the WISP it requires.**
   *To consider:* how a local tool fits the written information security program
   you maintain, and which controls it supplies against which it leaves to you.
-  *The facts:* binders, working copies and recovery files sit in the engagement
-  folder you chose rather than a temp directory or a vendor's storage, owner-only
-  on POSIX and inheriting folder permissions on Windows. The app does not encrypt
+  *The facts:* binders, their working copies and their recovery files sit in the
+  engagement folder you chose rather than a temp directory or a vendor's storage,
+  owner-only on POSIX and inheriting folder permissions on Windows. Pages you
+  edit, and unsaved work on a PDF you have not saved yet, are kept in the app's
+  own data folder under your user account until you close the document. The app does not encrypt
   files itself, enforce retention, or provide access control or administration.
   IRS Pubs 4557 and 5708 are useful starting points.
 - **Circular 230 (31 CFR Part 10).** *To consider:* how you supervise

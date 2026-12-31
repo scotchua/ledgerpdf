@@ -308,7 +308,6 @@ async function run(win) {
 
   // Open Edit PDF workspace from binder
   await until('document.querySelectorAll(".thumb").length >= 1', 'binder thumbnail')
-  await clickSelector('.pdf-tools-trigger')
   await clickSelector('.native-editor-trigger')
   await until('!!document.querySelector(\'[role="dialog"][aria-label="Edit PDF"]\')', 'Edit PDF dialog')
 
@@ -403,7 +402,9 @@ async function run(win) {
   // An unrelated apply failure keeps the reviewed preview, so Save Copy stays available.
   injectedApplyFailures.push('EACCES: permission denied, open the destination')
   await clickButtonByText('Save Copy')
-  await until(`${alertText}.includes('EACCES: permission denied')`, 'ordinary apply error shown')
+  // It is explained in a sentence, without the system's own error text.
+  await until(`${alertText}.includes('Your edits are still here')`, 'ordinary apply error shown')
+  assert.equal(await evaluate(`document.body.innerText.includes('EACCES')`), false)
   assert.equal(await evaluate(`document.body.innerText.includes('Preview verified and ready to save.')`), true)
   assert.equal(await evaluate(saveCopyDisabled), false)
 
