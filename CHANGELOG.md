@@ -41,9 +41,12 @@ Versioning once a stable compatibility promise is published.
 - Account numbers printed in groups, after words such as **Account No.**, or below
   that heading in a table are found, and so is the same number wherever else it
   stands without a label. So are SSNs and EINs in a list with commas and no spaces.
-- After a search for account numbers, the window names pages with other long
-  numbers that nothing calls an account number, and, after any search, pages with
-  stamps that are pictures, so that you can look at them.
+- After a search for account numbers, SSNs or EINs, the window names pages with
+  other long numbers that may be one, and, after any search, pages with stamps that
+  are pictures, so that you can look at them.
+- A redacted copy no longer has the hidden replacement text that some programs add
+  for screen readers, because it repeats the words of the page. Descriptions of
+  pictures stay unless they have digits or a removed word.
 - Names are found with straight or curly apostrophes, with or without accents, with
   letters a font joins, hyphenated at the end of a line, or spaced out.
 - A file with a picture that is partly cropped or covered is rebuilt, because the

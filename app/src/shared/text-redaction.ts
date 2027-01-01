@@ -21,7 +21,7 @@ export interface TextRedactionSearchResult {
   pagesNotSearched?: number[]
   /** Pages with a stamp or form box that is a picture. It was not searched. */
   stampsNotSearched?: number[]
-  /** Pages with a long number that an account search did not list, because nothing calls it an account number. */
+  /** Pages with a long number that the search did not list, because it is not clear what it is. */
   numbersToCheck?: number[]
 }
 

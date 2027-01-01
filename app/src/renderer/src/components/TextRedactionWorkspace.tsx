@@ -43,7 +43,7 @@ function ScanWarnings({ scanned, notSearched, small, stamps, numbers }: Record<'
       )}
       {numbers.length > 0 && (
         <Warning>
-          Long numbers here are not listed, because nothing says they are account numbers:{' '}
+          Long numbers here are not listed, because it is not clear what they are:{' '}
           <strong>{pageList(numbers)}</strong>. If one should go, add it to the words to find and search again.
         </Warning>
       )}

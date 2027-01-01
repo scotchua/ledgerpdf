@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from hashlib import sha256
 from io import BytesIO
+from datetime import date
 import math
 import re
 import time
@@ -41,7 +42,7 @@ LOOKALIKES = str.maketrans({**ACCENTS, **{chr(n): chr(n - 0xFEE0) for n in range
 #: Words further apart than this, in points, are not read as one number. Forms print an SSN in boxes up to half an
 #: inch apart, and missing one is worse than listing three amounts that a person can leave out.
 MAX_GAP = 60.0
-#: A day that exists, with dashes.
+#: What looks like a day, with dashes.
 DATE = r"(?:0?[1-9]|1[0-2])-(?:0?[1-9]|[12]\d|3[01])-(?:\d{4}|\d{2})(?!\d)|(?:19|20)\d\d-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?!\d)"
 #: Letters that fonts join into one.
 JOINED = {"ffi": ("\ufb03", "\ufb00i", "f\ufb01"), "ffl": ("\ufb04", "\ufb00l", "f\ufb02"), "ff": ("\ufb00",), "fi": ("\ufb01",), "fl": ("\ufb02",),
@@ -316,8 +317,10 @@ def _partly_hidden(image: Any, ctm: tuple[float, ...], page: Any, frame: Box) ->
             x1, y1 = (math.ceil((v + 2) * COMPARE_SCALE) for v in (frame[2] - box[0], box[3] - frame[1]))
             inside = np.zeros(whole.shape[:2], bool)
             inside[max(0, y0):max(0, y1), max(0, x0):max(0, x1)] = True
-            if any((_spread(whole[..., c], False)[_blocks(~inside)] > FAINT).sum() >= 2 for c in range(3)):
-                return True
+            for part in [whole, *(_drawn_alone(image[key], ctm, box, False) for key in ("/SMask", "/Mask")
+                                  if isinstance(image, Stream) and isinstance(image.get(key), Stream))]:
+                if any((_spread(part[..., c], False)[_blocks(~inside)] > FAINT).sum() >= 2 for c in range(3)):
+                    return True
         # The same page size gives the same dots, so what is not covered is the same in both. Each color by itself:
         # orange on gray may be as light as the gray.
         alone = _drawn_alone(image, ctm, frame, True)
@@ -607,7 +610,7 @@ def leftovers(candidate: bytes) -> bool:
                 parts = [item.get(k) for k in ("/ToUnicode", "/Encoding", "/CIDToGIDMap", "/CIDSet", "/FontFile", "/FontFile2", "/FontFile3")]
                 known.update(one.objgen for one in parts if isinstance(one, Stream))
                 for shape in (item.get("/CharProcs") or {}).values():
-                    if not draws(shape, item.get("/Resources"), 0):
+                    if not draws(shape, item.get("/Resources"), 0) or _draws_more(shape):
                         return True
         for item in every:
             if not isinstance(item, Stream) or item.objgen in known:
@@ -618,6 +621,19 @@ def leftovers(candidate: bytes) -> bool:
             if "/N" in item and item.read_bytes()[36:40] == b"acsp":
                 continue
             return True
+    return False
+
+
+def _draws_more(shape: Any) -> bool:
+    """Whether one letter of a font holds a picture or words of its own. Nobody sees a letter that is not used."""
+    try:
+        for operands, operator in pikepdf.parse_content_stream(shape):
+            if str(operator) in ("Do", "BT", "sh"):
+                return True
+            if str(operator) == "INLINE IMAGE" and max(operands[0].width, operands[0].height) > 300:
+                return True
+    except (pikepdf.PdfError, ValueError, RuntimeError, TypeError, AttributeError):
+        return True
     return False
 
 
@@ -780,9 +796,64 @@ def box_parts(lines: list[list[tuple[Word, Box]]]) -> list[list[tuple[Word, Box]
 
 
 def crowded(lines: list[list[tuple[Word, Box]]]) -> list[tuple[str, list[Box]]]:
-    """Rows of ten to twelve boxes of one digit: a number of nine digits may be among them, with other boxes at its side."""
-    return [(str(word), [list(b) for b in word.places]) for line in lines for word, _ in line
-            if word.mark and word.single and 10 <= len(word) <= 12 and word.isdigit()]
+    """Rows of ten to fourteen boxes of one digit, in groups or not: a number of nine digits may be among them, with
+    other boxes at its side."""
+    out = []
+    for line in lines:
+        rows: list[list[tuple[Word, Box]]] = [[]]
+        for word, box in line:
+            if not (word.mark and word.single and word.isdigit()):
+                rows.append([])
+                continue
+            if rows[-1] and box[0] - rows[-1][-1][1][2] > MAX_GAP / 2:
+                rows.append([])
+            rows[-1].append((word, box))
+        out += [("".join(w for w, _ in row), [list(b) for w, _ in row for b in w.places]) for row in rows if 10 <= sum(len(w) for w, _ in row) <= 14]
+    return out
+
+
+def is_date(text: str) -> bool:
+    """Whether this is a day that exists, with dashes or slashes."""
+    parts = re.split(r"[-/]", text.strip())
+    if len(parts) != 3 or not all(part.isdigit() for part in parts):
+        return False
+    year, month, day = parts if len(parts[0]) == 4 else (parts[2], parts[0], parts[1])
+    try:
+        date(int(year) if len(year) == 4 else 2000 + int(year), int(month), int(day))
+    except ValueError:
+        return False
+    return len(year) == 2 or 1900 <= int(year) < 2100
+
+
+#: What a long number may be that everyone knows: an amount, a day, a telephone number, a ZIP code after its state.
+_KNOWN_KINDS = re.compile(
+    r"\$ ?\d[\d,]*(?:\.\d+)?|(?<![\d,.])\d{1,3}(?:,\d{3})+(?:\.\d+)?(?!\d|,\d)|(?<![\d.])\d+\.\d{1,2}(?![\d.])"
+    # With a short year, only when no other digits stand beside it.
+    r"|(?P<day>(?<![\d/-])(?:\d{4}[-/]\d{1,2}[-/]\d{2}|\d{1,2}[-/]\d{1,2}[-/]\d{4}|(?<!\d )\d{1,2}[-/]\d{1,2}[-/]\d{2}(?! ?-? ?\d))(?![\d/-]))"
+    r"|(?<![\d-])(?:1[- ])?(?:\([2-9]\d\d\) ?|[2-9]\d\d[- ])[2-9]\d\d-\d{4}(?![\d-])|(?<=[A-Z]{2} )\d{5}-\d{4}(?![\d-])")
+
+
+def long_numbers(lines: list[list[tuple[Word, Box]]], least: int, most: int) -> list[list[Box]]:
+    """Where a line has a number of this many digits, in whatever groups, that is none of the kinds everyone knows."""
+    out = []
+    for line in lines:
+        text, spans, last = "", [], None
+        for word, box in line:
+            if last is not None:
+                single = len(word) == 1 and len(last[0]) == 1
+                text += " " if box[0] - last[1][2] <= (MAX_GAP if single or word.mark else 1.2 * (box[3] - box[1])) else "\n"
+            spans.append((len(text), len(text) + len(word), box, word))
+            text += word.translate(LOOKALIKES)
+            last = (word, box)
+        plain = _KNOWN_KINDS.sub(lambda m: m[0] if m["day"] and not is_date(m[0]) else "x" * len(m[0]), text)
+        for m in re.finditer(r"\d(?:(?: ?- ?| )?\d)+", plain):
+            groups = re.split(r"[ -]+", m[0])
+            size = sum(map(len, groups))
+            if not least <= size <= most or (len(groups) > 1 and all(re.fullmatch(r"(?:19|20)\d\d", g) for g in groups)) or (
+                    "-" not in m[0] and max(map(len, groups)) == 2):
+                continue
+            out.append([piece for a, b, box, word in spans if a < m.end() and m.start() < b for piece in _piece(word, box, a, b, *m.span())])
+    return out
 
 
 def _union(a: Box, b: Box) -> Box:
@@ -1198,7 +1269,7 @@ def under_labels(lines: list[list[tuple]], number: re.Pattern[str]) -> list[tupl
                 some = cells[best]
                 text = " ".join(w[0] for w in some)
                 # Below Account No. everything is one. Below Account alone, a date is a date.
-                if sure or not re.fullmatch(DATE, text):
+                if sure or not is_date(text):
                     found = (text, [piece for w in some for piece in _piece(w[1], w[2], 0, len(w[1]), 0, len(w[1]))])
                     out += [found] if found not in out else []
                     low = min(w[2][1] for w in some)
@@ -1267,9 +1338,11 @@ def _held(text: str, at: list[tuple[int, int, Box]], before: list[tuple[int, int
                         left = p[0]
                 starts = [p[0] for s, p in turned if s == 0 or s == first]
                 # A year at the start of the next line is a year.
-                apart = (abs(left - b[0]) > 72 and all(abs(x - b[0]) > 2 * tall for x in starts)) or (label and sum(ch.isdigit() for ch in text[:start]) >= 6 and re.match(r"(?:19|20)\d\d(?!\d)", text[start:]) is not None)
+                apart = (label and re.match(DATE, text[start:].translate(LOOKALIKES)) is not None) or (abs(left - b[0]) > 72 and all(abs(x - b[0]) > 2 * tall for x in starts)) or (label and sum(ch.isdigit() for ch in text[:start]) >= 6 and re.match(r"(?:19|20)\d\d(?!\d)", text[start:]) is not None)
         if apart:
             return start
+    if breaks and not dashed and re.fullmatch(r"\d{5}\s+\d{4}|[\d\s]+\s(?:19|20)\d\d", text):
+        return breaks[0]  # A ZIP code or other number, and a year on the next line.
     # A number may run on to the next line. Over three lines it is a column of numbers.
     return breaks[0] if len(breaks) > 1 and not label and not dashed else len(text)
 

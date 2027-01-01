@@ -11,7 +11,7 @@ export function registerTextRedactionMcpTools(server: McpServer, deps: Deps): vo
   server.registerTool(
     'pdf_search_sensitive_text',
     {
-      description: 'Search literal terms or sensitive patterns (ssn, ein, account, email) across split runs, rotated pages, cross-line matches, metadata, outlines, annotations, tags, and attachments. scannedPages were read by OCR and may hold matches it missed. pagesNotSearched have pictures whose words were not read: run OCR on them first. stampsNotSearched have a stamp that is a picture. numbersToCheck have a long number that the account search did not list: ask the person whether it is an account number.',
+      description: 'Search literal terms or sensitive patterns (ssn, ein, account, email) across split runs, rotated pages, cross-line matches, metadata, outlines, annotations, tags, and attachments. scannedPages were read by OCR and may hold matches it missed. pagesNotSearched have pictures whose words were not read: run OCR on them first. stampsNotSearched have a stamp that is a picture. numbersToCheck have a long number that the search did not list: ask the person what it is.',
       inputSchema: {
         path: z.string().min(1),
         terms: z.array(z.string()).optional(),

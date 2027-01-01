@@ -54,11 +54,14 @@ from .pdf_snapshot import read_pdf_snapshot
 
 _ACCOUNT = r"\b(?:ACCOUNT|ACCT|ACC|A/C)\.?\s*(?:NUMBER|NUM|NBR|NO)?[-.#:\s]*"
 #: The number itself: in one piece or with dashes, or in groups as on a statement. It may start with letters, as Z12-345678.
-_ACCOUNT_NUMBER = (r"(?:[A-Z]{1,3}-?(?=\d))?(?:(?=(?:[ -]?\d){8,20}(?!\d))\d{6,12}(?:[ -](?!(?:19|20)\d\d(?!\d))\d{2,8})+(?![.,/]?\d)|"
+_SEP = r"(?: ?- ?| )"
+_ACCOUNT_NUMBER = (rf"(?:[A-Z]{{1,3}}-?(?=\d))?(?:(?=(?:{_SEP}?\d){{8,20}}(?!\d))\d{{6,12}}(?:{_SEP}(?!(?:19|20)\d\d(?!\d)|{picture_redaction.DATE})\d{{2,8}})+(?![.,/]?\d)|"
                    r"(?=(?:-?\d){6,20}(?!\d|-\d|\.\d|,\d{1,3}(?!\d)))\d+(?:-\d+)*|"
-                   r"(?=(?:[ -]?\d){6,20}(?!\d))\d{2,5}(?:[ -]\d{2,12})+(?![.,/]?\d)|"
-                   # One digit at a time, as in printed boxes.
-                   r"\d(?: \d){5,19}(?! ?\d|[.,/]\d))")
+                   rf"(?=(?:{_SEP}?\d){{6,20}})\d{{2,5}}(?:{_SEP}(?!{picture_redaction.DATE})\d{{2,12}})+(?![.,/]?\d)|"
+                   # One digit at a time, as in printed boxes, also in groups.
+                   rf"\d(?:{_SEP}\d){{5,19}}(?!{_SEP}?\d|[.,/]\d)|"
+                   # Any other grouping, as long as every group is near the next.
+                   rf"\d(?:{_SEP}?(?!{picture_redaction.DATE})\d){{5,19}}(?![.,/]?\d))")
 BUILTIN_PATTERNS: dict[str, re.Pattern[str]] = {
     # Also one digit to a box, as tax forms print them.
     # With both dashes it counts whatever letter or comma is beside it, as in an old Medicare number or a list. Without
@@ -76,7 +79,7 @@ MISREAD_PATTERNS = {
     "ein": re.compile(rf"(?<![0-9A-Za-z])(?<![0-9][.,])(?=(?:[^\d\n]{{0,3}}\d){{6}}){_D}{{2}}\s?[-.~_]\s?{_D}{{7}}(?![0-9A-Za-z])"),
 }
 #: An account number split over form boxes.
-SPLIT_ACCOUNT = re.compile(_ACCOUNT + r"\d(?:[\s-]?\d){5,19}\b", re.IGNORECASE)
+SPLIT_ACCOUNT = re.compile(_ACCOUNT + r"\d(?:[\s-]?\d){5,19}\b(?![.,/]\d)", re.IGNORECASE)
 #: The same without its label, in a column of a table.
 ACCOUNT_ALONE = re.compile(_ACCOUNT_NUMBER, re.IGNORECASE)
 #: How long to spend reading pages of typed text once more, as a last look for matches the search missed.
@@ -1610,7 +1613,7 @@ def _seen_matches(
                         sum(_covered(b, m["boxesPdfPt"]) for b in boxes) >= 9 for m in known + [o for o in out if o["pageIndex"] == page])
                     ] if label in ("pattern:ssn", "pattern:ein") and some is lines else []
                     for text, boxes in picture_redaction.find_in_lines(some, [rx] if label != "pattern:account" else [rx, SPLIT_ACCOUNT]) + columns + crowded:
-                        if label == "pattern:account" and (text, boxes) not in columns and not rx.search(text) and not any(b in in_boxes for b in boxes):
+                        if label == "pattern:account" and (text, boxes) not in columns and not ((m := rx.search(text)) and m[0] == text) and not any(b in in_boxes for b in boxes):
                             continue
                         if some is lines and (text, boxes) not in crowded and "-" not in text and not label.startswith("literal:") and label != "pattern:account":
                             continue
@@ -1707,17 +1710,25 @@ def _every_match(
     data: bytes, digest: str, matchers: list[tuple[str, re.Pattern[str]]], scanned: list[int],
 ) -> tuple[list[dict[str, Any]], list[tuple[str, re.Pattern[str]]]]:
     """All matches, and the search that finds them. An account number is found by its label first, and then wherever
-    else it stands without one, such as in the title of the file or on the next page."""
+    else it stands without one, such as in the title of the file or on the next page. An SSN or EIN that was found is
+    searched once more in whatever groups it may stand."""
     matches = _all_matches(data, digest, matchers, scanned)
     # Without its last groups too: those may be another number on the next line.
     parts = {"".join(groups[:k]) for groups in (re.split(r"[\s-]+", _bare(m)) for m in matches)
              for k in range(1 if any(len(g) > 1 for g in groups) else len(groups), len(groups) + 1)}
     numbers = sorted({n for n in parts if sum(ch.isdigit() for ch in n) >= 6}, key=lambda n: (-len(n), n))
-    if not numbers:
+    wider = {}
+    if numbers:
+        alone = "|".join("[ -]{0,3}".join(re.escape(ch) for ch in n) for n in numbers)
+        wider["pattern:account"] = re.compile(rf"{_ACCOUNT}{_ACCOUNT_NUMBER}|(?<![0-9])(?<![0-9]\.)(?:{alone})(?![0-9]|\.[0-9])", re.IGNORECASE)
+    for label, rx in matchers:
+        nine = {d for m in matches if m["matcher"] == label for d in [re.sub(r"\D", "", m["text"])] if len(d) == 9}
+        if label in ("pattern:ssn", "pattern:ein") and nine:
+            alone = "|".join(r"[\s.-]{0,3}".join(d) for d in sorted(nine))
+            wider[label] = re.compile(rf"{rx.pattern}|(?<![0-9])(?:{alone})(?![0-9])")
+    if not wider:
         return matches, matchers
-    alone = "|".join("[ -]?".join(re.escape(ch) for ch in n) for n in numbers)
-    wider = re.compile(rf"{_ACCOUNT}{_ACCOUNT_NUMBER}|(?<![0-9])(?<![0-9]\.)(?:{alone})(?![0-9]|\.[0-9])", re.IGNORECASE)
-    matchers = [(label, wider if label == "pattern:account" else rx) for label, rx in matchers]
+    matchers = [(label, wider.get(label, rx)) for label, rx in matchers]
     matches = _all_matches(data, digest, matchers, scanned)
     squeezed = picture_redaction.squeezed
 
@@ -1730,15 +1741,12 @@ def _every_match(
     return [m for m in matches if not twice(m)], matchers
 
 
-#: Six digits or more that are no amount, date, phone number or ZIP code.
-_LONG_NUMBER = re.compile(rf"(?<![\d$])(?<!\d[.-])(?!{picture_redaction.DATE}|(?:1-)?[2-9]\d\d-[2-9]\d\d-\d{{4}}(?!\d)|(?<=\)\s)\d{{3}}-\d{{4}}(?!\d)|(?<=\))\d{{3}}-\d{{4}}(?!\d)|(?<=[A-Z]{{2}} )\d{{5}}-\d{{4}}(?!\d))"
-                          r"(?:\d{6,}|\d(?:-?\d){5,}|(?<!\d,)\d{3,6}(?: \d{3,6}){1,4}(?!,\d)|\d(?: \d){5,})(?!\d|\.\d{1,2}(?!\d))")
-
-
 def _numbers_to_check(data: bytes, matches: list[dict[str, Any]], matchers: list[tuple[str, re.Pattern[str]]]) -> list[int]:
-    """Pages with a long number that an account search did not list. Nothing on the page calls it an account number,
-    so only a person can say whether it is one."""
-    if not any(label == "pattern:account" for label, _ in matchers):
+    """Pages with a number that the search did not list and that may be one: six digits or more in an account search,
+    nine in a search for SSNs or EINs, in whatever groups. Only a person can say what it is."""
+    labels = {label for label, _ in matchers}
+    least, most = (6, 99) if "pattern:account" in labels else (9, 9)
+    if not labels & {"pattern:account", "pattern:ssn", "pattern:ein"}:
         return []
     out = []
     with pdfium.PdfDocument(data) as doc:
@@ -1746,7 +1754,7 @@ def _numbers_to_check(data: bytes, matches: list[dict[str, Any]], matchers: list
         for page in range(len(doc)):
             listed = [b for m in matches if m["pageIndex"] == page for b in m["boxesPdfPt"]]
             lines = picture_redaction.lines_seen(doc[page], [(m["letters"] or m["values"][0], m["box"]) for m in marks if m["page"] == page])
-            if any(not all(_covered(b, listed) for b in boxes) for line in lines for _, boxes in picture_redaction.find_in_lines([line], [_LONG_NUMBER])):
+            if any(not all(_covered(b, listed) for b in boxes) for boxes in picture_redaction.long_numbers(lines, least, most)):
                 out.append(page + 1)
     return out
 
@@ -1849,6 +1857,41 @@ def _too_close() -> TextRedactionRefusal:
         "TOO_CLOSE",
         "Text you chose lies over text you left, so one cannot be taken out without the other. Choose both, or use Redact a copy to black out the area.",
     )
+
+
+def _quiet(pdf: pikepdf.Pdf, wanted: set[str]) -> None:
+    """Take out what stands in for print when it is read aloud or copied: it repeats the words of the page, whole or in
+    pieces. Descriptions of pictures stay unless they have digits or a piece of a removed word."""
+    words = [picture_redaction.squeezed(w) for w in wanted]
+
+    def drop(one: Any) -> bool:
+        before = len(one.keys())
+        for key in ("/ActualText", "/Alt", "/E"):
+            text = picture_redaction.squeezed(str(one[key])) if isinstance(one.get(key), pikepdf.String) else ""
+            if key in one and (key == "/ActualText" or any(ch.isdigit() for ch in text) or any(w and text and (w in text or text in w) for w in words)):
+                del one[key]
+        return len(one.keys()) < before
+
+    todo, seen = [*pdf.objects, *(page.obj for page in pdf.pages)], 0
+    while todo and seen < 2_000_000:
+        one = todo.pop()
+        seen += 1
+        if isinstance(one, (Dictionary, Stream)):
+            drop(one)
+            todo.extend(v for v in one.values() if isinstance(v, (Dictionary, Array)) and not v.is_indirect)
+        elif isinstance(one, Array):
+            todo.extend(v for v in one if isinstance(v, (Dictionary, Array)) and not v.is_indirect)
+    for drawing in [*pdf.pages, *(s for s in pdf.objects if isinstance(s, Stream) and s.get("/Subtype") == Name.Form)]:
+        if not _inline_words(drawing):
+            continue
+        steps = list(pikepdf.parse_content_stream(drawing))
+        # A list, not any(): every step counts.
+        if any([drop(o) for operands, operator in steps if str(operator) in ("BDC", "DP") for o in operands if isinstance(o, Dictionary)]):
+            fresh = pikepdf.unparse_content_stream(steps)
+            if isinstance(drawing, pikepdf.Page):
+                drawing.obj.Contents = pdf.make_stream(fresh)
+            else:
+                drawing.write(fresh)
 
 
 def _strip(pdf: pikepdf.Pdf) -> None:
@@ -2343,6 +2386,7 @@ def redact_sensitive_text(command: dict[str, Any], mode: str = "apply") -> dict[
         comments = sum(1 for page in pdf.pages for a in page.obj.get("/Annots") or []
                        if isinstance(a, Dictionary) and a.get("/Subtype") not in (Name.Widget, Name.Link, Name.Popup))
         _strip(pdf)
+        _quiet(pdf, target_strings)
         scrubbed_count = _scrub_metadata_and_tags(pdf, stored, [] if partial_selection else matchers)
         buf = BytesIO()
         # Full fresh rewrite removes any previous incremental revisions!
