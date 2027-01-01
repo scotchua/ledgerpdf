@@ -23,6 +23,7 @@ Key guarantees:
 from __future__ import annotations
 
 from base64 import a85decode
+from collections import Counter
 from hashlib import sha256
 from io import BytesIO
 import ctypes
@@ -37,6 +38,7 @@ import subprocess
 import tempfile
 import time
 from typing import Any
+from xml.etree import ElementTree
 import unicodedata
 import zlib
 
@@ -51,14 +53,16 @@ from .edit_copy_io import publish_new_pdf
 from .pdf_snapshot import read_pdf_snapshot
 
 _ACCOUNT = r"\b(?:ACCOUNT|ACCT|ACC|A/C)\.?\s*(?:NUMBER|NUM|NBR|NO)?[-.#:\s]*"
+#: The number itself: in one piece or with dashes, or in groups as on a statement. It may start with letters, as Z12-345678.
+_ACCOUNT_NUMBER = (r"(?:[A-Z]{1,3}-?(?=\d))?(?:(?=(?:-?\d){6,20}(?![\d-]|[.,]\d))\d+(?:-\d+)*|"
+                   r"(?=(?:[ -]?\d){6,20}(?!\d))\d{2,5}(?:[ -]\d{2,12})+(?![.,]?\d))")
 BUILTIN_PATTERNS: dict[str, re.Pattern[str]] = {
     # Also one digit to a box, as tax forms print them.
     # With both dashes it counts whatever letter or comma is beside it, as in an old Medicare number or a list. Without
     # them, a number after a comma or point is more likely the end of an amount.
     "ssn": re.compile(r"(?<![0-9])\d{3}\s?-\s?\d{2}\s?-\s?\d{4}(?![0-9])|(?<![0-9A-Za-z])(?<![0-9]\.)\d{9}(?![0-9A-Za-z])|(?<![0-9A-Za-z])(?:(?<![0-9][.,])|(?<=[0-9]{4},))(?:\d{3}(?:\s?[-.]\s?|\s)?\d{2}(?:\s?[-.]\s?|\s)?\d{4}|\d(?:\s\d){2}\s?-?\s?\d\s\d\s?-?\s?\d(?:\s\d){3})(?![0-9A-Za-z])"),
     "ein": re.compile(r"(?<![0-9])(?<![0-9][.])\d{2}\s?-\s?\d{7}(?![0-9])|(?<![0-9A-Za-z])(?<![0-9]\.)\d{9}(?![0-9A-Za-z])|(?<![0-9A-Za-z])(?:(?<![0-9][.,])|(?<=[0-9]{4},))(?:\d{2}(?:\s?-\s*|\s)?\d{7}|\d\s\d\s?-?\s?\d(?:\s\d){6})(?![0-9A-Za-z])"),
-    # In one piece, or in groups of two to five digits as on a statement.
-    "account": re.compile(_ACCOUNT + r"(?:\d{6,20}(?:-\d{1,6})*\b|(?=(?:[ -]?\d){6,20}(?!\d))\d{2,5}(?:[ -]\d{2,5})+(?![.,]?\d))", re.IGNORECASE),
+    "account": re.compile(_ACCOUNT + _ACCOUNT_NUMBER, re.IGNORECASE),
     "email": re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"),
 }
 #: What a scan reader makes of a digit it is unsure of, such as a slash for a 7. At least six of the nine must be digits.
@@ -70,6 +74,8 @@ MISREAD_PATTERNS = {
 }
 #: An account number split over form boxes.
 SPLIT_ACCOUNT = re.compile(_ACCOUNT + r"\d(?:[\s-]?\d){5,19}\b", re.IGNORECASE)
+#: The same without its label, in a column of a table.
+ACCOUNT_ALONE = re.compile(_ACCOUNT_NUMBER, re.IGNORECASE)
 #: How long to spend reading pages of typed text once more, as a last look for matches the search missed.
 LAST_LOOK_SECONDS = 40
 MAX_TERM_LEN = 200
@@ -406,13 +412,38 @@ def _inline_words(drawing: Any) -> list[tuple[str, str]] | None:
     return out
 
 
+def _in_pieces(texts: list[str], wanted: str) -> bool:
+    """Whether words for screen readers could hold a removed number in pieces. They may be stored in any order."""
+    if sum(ch.isdigit() for ch in wanted) < 6:
+        return False
+    parts = [part for part in map(picture_redaction.squeezed, texts) if any(ch.isdigit() for ch in part)]
+    if any(run.isdigit() and run in part for part in parts for run in (wanted[i:i + 4] for i in range(len(wanted) - 3))):
+        return True
+    return not Counter(ch for ch in wanted if ch.isdigit()) - Counter("".join(part for part in parts if part in wanted))
+
+
 def _spoken(words: list[tuple[str, str]]) -> list[str]:
     """Each piece, and the pieces of one kind end to end, as a screen reader says them."""
     return [text for _, text in words] + ["".join(text for kind, text in words if kind == one) for one in dict.fromkeys(kind for kind, _ in words)]
 
 
+def _all_text(one: Any) -> str:
+    out = one.text or ""
+    for kid in one:
+        name = kid.tag.rsplit("}", 1)[-1].lower() if isinstance(kid.tag, str) else ""
+        out += (" " if name in ("p", "div", "li", "br") and out else "") + (_all_text(kid) if name else "") + (kid.tail or "")
+    return out
+
+
 def _shown_words(text: str) -> str:
     """Formatted words without their formatting."""
+    text = re.sub(r"<!\[CDATA\[(.*?)\]\]>", lambda m: html.escape(m.group(1)), text, flags=re.DOTALL)
+    try:
+        # Read as a program that shows it would. One with its own definitions is only searched.
+        if "<!" not in re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL):
+            return _all_text(ElementTree.fromstring(text.strip()))
+    except (ElementTree.ParseError, ValueError):
+        pass
     return html.unescape(re.sub(r"<[^>]*>", "", re.sub(r"</(?:p|div|li)>|<br[^>]*>", " ", text, flags=re.IGNORECASE)))
 
 
@@ -1539,8 +1570,9 @@ def _seen_matches(
             # Each line, and then all of them for a number that runs on to the next line.
             for some in [*([line] for line in lines), lines]:
                 for label, rx in _in_lines(matchers):
-                    for text, boxes in picture_redaction.find_in_lines(some, [rx] if label != "pattern:account" else [rx, SPLIT_ACCOUNT]):
-                        if label == "pattern:account" and not rx.search(text) and not any(b in in_boxes for b in boxes):
+                    columns = picture_redaction.under_labels(lines, ACCOUNT_ALONE) if label == "pattern:account" and some is lines else []
+                    for text, boxes in picture_redaction.find_in_lines(some, [rx] if label != "pattern:account" else [rx, SPLIT_ACCOUNT]) + columns:
+                        if label == "pattern:account" and (text, boxes) not in columns and not rx.search(text) and not any(b in in_boxes for b in boxes):
                             continue
                         if some is lines and "-" not in text and not label.startswith("literal:") and label != "pattern:account":
                             continue
@@ -1625,10 +1657,44 @@ def _covered(box: list[float], boxes: list[list[float]]) -> bool:
     return any(max(0.0, min(b[2], box[2]) - max(b[0], box[0])) * max(0.0, min(b[3], box[3]) - max(b[1], box[1])) >= 0.95 * size for b in boxes)
 
 
+def _bare(match: dict[str, Any]) -> str:
+    """An account number without its label, or nothing when this is no account number."""
+    if match["matcher"] != "pattern:account":
+        return ""
+    number = re.sub(r"^" + _ACCOUNT, "", match["text"].translate(LOOKALIKES), flags=re.IGNORECASE).strip()
+    return number if sum(ch.isdigit() for ch in number) >= 6 else ""
+
+
+def _every_match(
+    data: bytes, digest: str, matchers: list[tuple[str, re.Pattern[str]]], scanned: list[int],
+) -> tuple[list[dict[str, Any]], list[tuple[str, re.Pattern[str]]]]:
+    """All matches, and the search that finds them. An account number is found by its label first, and then wherever
+    else it stands without one, such as in the title of the file or on the next page."""
+    matches = _all_matches(data, digest, matchers, scanned)
+    numbers = sorted({re.sub(r"[\s-]", "", n) for n in map(_bare, matches) if n}, key=lambda n: (-len(n), n))
+    if not numbers:
+        return matches, matchers
+    alone = "|".join("[ -]?".join(re.escape(ch) for ch in n) for n in numbers)
+    wider = re.compile(rf"{_ACCOUNT}{_ACCOUNT_NUMBER}|(?<![0-9])(?<![0-9][.,])(?:{alone})(?![0-9]|[.,][0-9])", re.IGNORECASE)
+    matchers = [(label, wider if label == "pattern:account" else rx) for label, rx in matchers]
+    matches = _all_matches(data, digest, matchers, scanned)
+    squeezed = picture_redaction.squeezed
+
+    def twice(m: dict[str, Any]) -> bool:
+        # The number of a match that is listed with its label.
+        return m["matcher"] == "pattern:account" and not m.get("noteOnly") and bool(m["boxesPdfPt"]) and any(
+            o is not m and o["pageIndex"] == m["pageIndex"] and len(o["text"]) > len(m["text"]) and squeezed(m["text"]) in squeezed(o["text"])
+            and all(_covered(b, o["boxesPdfPt"]) for b in m["boxesPdfPt"]) for o in matches if o["matcher"] == "pattern:account")
+
+    return [m for m in matches if not twice(m)], matchers
+
+
 def _all_matches(data: bytes, digest: str, matchers: list[tuple[str, re.Pattern[str]]], scanned: list[int]) -> list[dict[str, Any]]:
     columns: set[tuple[int, str]] = set()
     matches = _page_matches_pdfium(data, digest, matchers, scanned, columns)
     matches.extend(_stream_crossline_matches(data, digest, matchers, matches, columns))
+    # A search for the end of a page finds no words.
+    matches = [m for m in matches if m["text"].strip()]
     marks = _marks(data)
     matches.extend(_mark_matches(marks, digest, matchers))
     seen = _seen_matches(data, digest, matchers, marks, matches)
@@ -1664,9 +1730,9 @@ def search_sensitive_text(command: dict[str, Any]) -> dict[str, Any]:
             raise TextRedactionRefusal("ENCRYPTED_PDF", "Encrypted PDFs are refused.")
         if _is_signed(pdf):
             raise TextRedactionRefusal("SIGNED_PDF", "Signed PDFs cannot be redacted without breaking signatures.")
-        extra = _scan_non_stream_targets(pdf, matchers)
         scans = _scans(pdf, data)
-    matches = _all_matches(data, digest, matchers, scans["scannedPages"])
+        matches, matchers = _every_match(data, digest, matchers, scans["scannedPages"])
+        extra = _scan_non_stream_targets(pdf, matchers)
     return {
         "source_sha256": digest,
         "matchCount": len(matches),
@@ -1893,7 +1959,9 @@ def _kept_values(data: bytes, wanted: set[str], matchers: list[tuple[str, re.Pat
             words = _inline_words(drawing)
             if words is None or any(held(text, True) for text in _spoken(words)):
                 return True
-        if any(w in picture_redaction.squeezed(text) for text in _spoken(spoken) for w in long):
+            spoken += words
+        if any(w in picture_redaction.squeezed(text) for text in _spoken(spoken) for w in long) or any(
+                _in_pieces([text for _, text in spoken], w) for w in long):
             return True
         form = pdf.Root.get("/AcroForm")
         xfa = form.get("/XFA") if isinstance(form, Dictionary) else None
@@ -1935,7 +2003,13 @@ def _clean_note(note: Any, spans: list[tuple[int, int, int]]) -> bool:
         if text not in chosen:
             continue
         done.add(text)
-        for start, end in sorted(chosen[text], reverse=True):
+        joined: list[list[int]] = []
+        for start, end in sorted(chosen[text]):
+            if joined and start < joined[-1][1]:
+                joined[-1][1] = max(joined[-1][1], end)
+            else:
+                joined.append([start, end])
+        for start, end in reversed(joined):
             text = f"{text[:start]}[REDACTED]{text[end:]}"
         # Formatted words lose their formatting: the number may be in several pieces of it.
         note[key] = pikepdf.String(f'<body xmlns="http://www.w3.org/1999/xhtml"><p>{html.escape(text)}</p></body>' if key == "/RC" else text)
@@ -1956,12 +2030,17 @@ def _last_look(
         if lines is None:
             skipped.append(index + 1)
         staying = [squeezed(m["text"]) for m in unselected if m["pageIndex"] == index]
+        hits: list[tuple[str, list[list[float]]]] = []
         for line in lines or []:
-            for text, _ in picture_redaction.find_in_lines([[w for w in line if w[2]]], [rx for _, rx in matchers]):
-                if squeezed(text) in staying:
-                    staying.remove(squeezed(text))
-                elif index + 1 not in found:
-                    found.append(index + 1)
+            hits += picture_redaction.find_in_lines([[w for w in line if w[2]]], [rx for _, rx in matchers])
+        if any(label == "pattern:account" for label, _ in matchers):
+            hits += [hit for hit in picture_redaction.under_labels([[w for w in line if w[2]] for line in lines or []], ACCOUNT_ALONE) if hit not in hits]
+        for text, _ in hits:
+            own = next((s for s in staying if squeezed(text) in s), None)
+            if own is not None:
+                staying.remove(own)
+            elif index + 1 not in found:
+                found.append(index + 1)
     return found, sorted(skipped)
 
 
@@ -2039,13 +2118,13 @@ def redact_sensitive_text(command: dict[str, Any], mode: str = "apply") -> dict[
             raise TextRedactionRefusal("ENCRYPTED_PDF", "Encrypted PDFs are refused.")
         if _is_signed(pdf):
             raise TextRedactionRefusal("SIGNED_PDF", "Signed PDFs cannot be redacted without breaking signatures.")
-        extra = _scan_non_stream_targets(pdf, matchers)
         scans = _scans(pdf, data)
+        all_matches, matchers = _every_match(data, digest, matchers, scans["scannedPages"])
+        extra = _scan_non_stream_targets(pdf, matchers)
         page_count = len(pdf.pages)
         # Files attached to the PDF cannot be redacted here, so none go into the copy.
         attached = len(_attachment_stream_ids(pdf))
 
-    all_matches = _all_matches(data, digest, matchers, scans["scannedPages"])
     if approved_ids is not None:
         id_set = set(approved_ids)
         selected = [m for m in all_matches if m["matchId"] in id_set]
@@ -2115,6 +2194,9 @@ def redact_sensitive_text(command: dict[str, Any], mode: str = "apply") -> dict[
     scanned = {n - 1 for n in scans["scannedPages"]}
     # Only scrub non-stream metadata/tags when all occurrences of that text are approved for removal
     scrub_targets = {t for t in target_strings if t not in unselected_texts}
+    # An account number may be stored without its label. It stays only if it was left unchecked somewhere.
+    left = {picture_redaction.squeezed(_bare(m) or m["text"]) for m in unselected}
+    stored = scrub_targets | {n for n in map(_bare, selected) if n and picture_redaction.squeezed(n) not in left}
 
     # Scans keep the turn they were read with before.
     ways = picture_redaction.upright(data, [i for i in range(page_count) if i not in scanned])
@@ -2168,7 +2250,7 @@ def redact_sensitive_text(command: dict[str, Any], mode: str = "apply") -> dict[
         comments = sum(1 for page in pdf.pages for a in page.obj.get("/Annots") or []
                        if isinstance(a, Dictionary) and a.get("/Subtype") not in (Name.Widget, Name.Link, Name.Popup))
         _strip(pdf)
-        scrubbed_count = _scrub_metadata_and_tags(pdf, scrub_targets, [] if partial_selection else matchers)
+        scrubbed_count = _scrub_metadata_and_tags(pdf, stored, [] if partial_selection else matchers)
         buf = BytesIO()
         # Full fresh rewrite removes any previous incremental revisions!
         pdf.save(
@@ -2187,7 +2269,7 @@ def redact_sensitive_text(command: dict[str, Any], mode: str = "apply") -> dict[
     # Anything here that cannot be shown to be gone is left behind by building the copy from pictures.
     rebuild = bool(
         redraw or painted or in_marks or not notes_clean or any(m["picture"] or m["field"] or m["text"].strip() for m in over)
-        or any(_spells(m, scrub_targets) for m in marks) or _kept_values(candidate, scrub_targets, matchers, unselected_texts) or picture_redaction.holds(candidate, thumbs)
+        or any(_spells(m, scrub_targets) for m in marks) or _kept_values(candidate, stored, matchers, unselected_texts | {_bare(m) for m in unselected if _bare(m)}) or picture_redaction.holds(candidate, thumbs)
         or picture_redaction.leftovers(candidate))
     if not rebuild:
         verify: dict[str, Any] = _verify_removed_independent(candidate, scrub_targets if partial_selection else target_strings)

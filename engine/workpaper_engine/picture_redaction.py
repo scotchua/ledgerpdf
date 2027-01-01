@@ -48,7 +48,7 @@ JOINED = {"ffi": ("\ufb03", "\ufb00i", "f\ufb01"), "ffl": ("\ufb04", "\ufb00l", 
 COMPARE_SCALE = 1.5
 MAX_PICTURES_COMPARED = 500
 #: Shades of gray, of 255, that count as something to see in a picture.
-FAINT = 16
+FAINT = 4
 #: An amount, a date or a short number.
 PLAIN_NUMBER = re.compile(r"^(?:[($-]*\d{1,3}(?:,\d{3})*(?:\.\d\d)?\)?%?|\d{1,2}/\d{1,2}/\d{2,4}|\d{1,4})$")
 #: A word read with less confidence than this, out of 100, is not relied on.
@@ -290,7 +290,7 @@ def _drawn_alone(image: Any, ctm: tuple[float, ...], box: Box, masks: bool) -> A
         else:
             copy = sheet.copy_foreign(image)
             for key in ("/OC",) if masks else ("/SMask", "/Mask", "/OC"):
-                if key in copy and not isinstance(copy[key], Array):
+                if key in copy:
                     del copy[key]
         one.obj.Resources = Dictionary(XObject=Dictionary(I=copy))
         a, b, c, d, e, f = ctm
@@ -326,19 +326,31 @@ def _partly_hidden(image: Any, ctm: tuple[float, ...], page: Any, frame: Box) ->
         changed = np.pad(off, ((0, high * 8 - off.shape[0]), (0, wide * 8 - off.shape[1]))).reshape(high, 8, wide, 8).max(axis=(1, 3))
         if ((detail > FAINT) & (changed > 0.5 * detail)).sum() >= 2:
             return True
-        if isinstance(image, Stream) and (isinstance(image.get("/SMask"), Stream) or isinstance(image.get("/Mask"), Stream)):
-            shown = _spread(page.astype(np.int16), True)
-            under = [_drawn_alone(image, ctm, frame, False)]
+        if isinstance(image, Stream) and ("/SMask" in image or "/Mask" in image):
+            # What is under the mask may be leftover noise. The mask itself is exact.
+            under = [(_drawn_alone(image, ctm, frame, False), 16)]
             for key in ("/SMask", "/Mask"):
                 if isinstance(image.get(key), Stream):
-                    under.append(_drawn_alone(image.get(key), ctm, frame, False))
-            for layer in under:
-                detail = _spread(layer, False)
-                if ((detail > FAINT) & (shown < 0.25 * detail)).sum() >= 2:
+                    under.append((_drawn_alone(image.get(key), ctm, frame, False), FAINT))
+            for layer, least in under:
+                if ((_spread(layer, False) > least) & (_alike(layer, page) < 0.5)).sum() >= 2:
                     return True
     except Exception:  # the readers raise many kinds of errors; a picture that cannot be compared is not known to be shown
         return True
     return False
+
+
+def _alike(one: Any, two: Any) -> Any:
+    """How far each block of 8 by 8 dots shows the same shapes in both, lighter or darker: 0 for not at all, 1 for the same."""
+    high, wide = -(-one.shape[0] // 8), -(-one.shape[1] // 8)
+
+    def blocks(dots: Any) -> Any:
+        full = np.pad(dots.astype(np.float64), ((0, high * 8 - dots.shape[0]), (0, wide * 8 - dots.shape[1])), mode="edge").reshape(high, 8, wide, 8)
+        return full - full.mean(axis=(1, 3), keepdims=True)
+
+    a, b = blocks(one), blocks(two)
+    size = np.sqrt((a * a).sum(axis=(1, 3)) * (b * b).sum(axis=(1, 3)))
+    return np.abs((a * b).sum(axis=(1, 3))) / np.maximum(size, 1e-6)
 
 
 def _blocks(dots: Any) -> Any:
@@ -357,7 +369,7 @@ def _blank(image: Any) -> bool:
         spans = [part.convert("L").getextrema() for part in parts]
     except Exception:  # the reader raises many kinds of errors; a picture it cannot open is not known to be blank
         return False
-    return all(high - low <= 16 for low, high in spans)
+    return all(high - low <= FAINT for low, high in spans)
 
 
 def _longest(operands: Any) -> float:
@@ -717,6 +729,9 @@ def _lines_seen(letters: list[tuple[str, Box, Box]], marks: list[tuple[str, Box]
     out: list[list[tuple[Word, Box]]] = []
     for row in rows:
         row.sort(key=lambda w: w[1][0])
+        # How far apart the boxes of one number are. A box much farther on is something else.
+        gaps = sorted(max(0.0, b[1][0] - a[1][2]) for a, b in zip(row, row[1:]) if a[0].mark and b[0].mark and len(a[0]) == len(b[0]) == 1)
+        usual = gaps[len(gaps) // 2] if gaps else 0.0
         line: list[tuple[Word, Box]] = []
         end = 0.0
         for word, whole in row:
@@ -729,7 +744,8 @@ def _lines_seen(letters: list[tuple[str, Box, Box]], marks: list[tuple[str, Box]
                 word.single = len(word) == 1
             elif not word.mark and not last.mark and last.endswith(word) and abs(whole[2] - before[2]) < 0.15 * tall:
                 pass  # The same letter drawn twice, to look bold.
-            elif (not word.mark and not last.mark and -0.5 * tall < gap < 0.15 * tall) or (word.mark and last.mark and len(word) == 1 and last.single):
+            elif (not word.mark and not last.mark and -0.5 * tall < gap < 0.15 * tall) or (
+                    word.mark and last.mark and len(word) == 1 and last.single and gap < 2 * usual + 4):
                 # Letters of one word, or one letter to a form box.
                 joined = _word(last + word, [*last.places, *word.places], word.mark)
                 joined.single = last.single
@@ -1000,6 +1016,7 @@ def read_page(candidate: bytes, index: int, turned: int | None = None) -> list[l
     if not ocr.available():
         return None
     with pdfium.PdfDocument(candidate) as doc:
+        doc.init_forms()  # some form boxes are only drawn by the program that shows them
         page = doc[index]
         if turned is not None:
             page.set_rotation(turned)
@@ -1108,6 +1125,45 @@ def find_in_lines(lines: list[list[tuple[str, Box]]], patterns: list[re.Pattern[
     return out
 
 
+def under_labels(lines: list[list[tuple]], number: re.Pattern[str]) -> list[tuple[str, list[Box]]]:
+    """Account numbers below the heading of their column, as in a table: the lines between hold other columns."""
+    words = [(str(word).translate(LOOKALIKES), word, box) for line in lines for word, box, *_ in line]
+    out: list[tuple[str, list[Box]]] = []
+    for line in lines:
+        names = [(str(word).translate(LOOKALIKES), box) for word, box, *_ in line]
+        for i, (name, box) in enumerate(names):
+            head = re.fullmatch(r"\W*(?:ACCOUNT|ACCT|ACC|A/C)(S?)([.:#]*(?:NUMBERS?|NUM|NBR|NOS?)?)[.:#)]*", name, re.IGNORECASE)
+            if head is None:
+                continue
+            sure, end = bool(head[2].strip(".:")), i + 1
+            while end < len(names) and re.fullmatch(r"(?:NUMBERS?|NUM|NBR|NOS?|#)[.:#)]*", names[end][0], re.IGNORECASE):
+                box, sure, end = _union(box, names[end][1]), True, end + 1
+            tall = box[3] - box[1]
+            after = names[end] if end < len(names) else None
+            if after is not None and (after[0][:1].isdigit() or (not sure and after[1][0] - box[2] < 0.6 * tall)):
+                continue  # The number follows, or this is the start of other words, such as Account Balance.
+            low = box[1]
+            for middle in sorted({(b[1] + b[3]) / 2 for _, _, b in words if (b[1] + b[3]) / 2 < box[1]}, reverse=True):
+                row = sorted((w for w in words if w[2][1] < middle < w[2][3] and (w[2][1] + w[2][3]) / 2 < box[1]), key=lambda w: w[2][0])
+                inside = [k for k, w in enumerate(row) if w[2][0] < box[2] + tall and box[0] - tall < w[2][2]]
+                if not inside:
+                    continue
+                if low - max(row[k][2][3] for k in inside) > 3 * tall:
+                    break
+                first, last = inside[0], inside[-1]
+                while first > 0 and row[first - 1][0].isdigit() and row[first][2][0] - row[first - 1][2][2] < 0.6 * tall:
+                    first -= 1
+                while last + 1 < len(row) and row[last + 1][0].isdigit() and row[last + 1][2][0] - row[last][2][2] < 0.6 * tall:
+                    last += 1
+                some = row[first:last + 1]
+                text = " ".join(w[0] for w in some)
+                if number.fullmatch(text) and not re.fullmatch(r"\d{1,2}-\d{1,2}-\d{2,4}|\d{4}-\d{2}-\d{2}", text):
+                    found = (text, [piece for w in some for piece in _piece(w[1], w[2], 0, len(w[1]), 0, len(w[1]))])
+                    out += [found] if found not in out else []
+                    low = min(w[2][1] for w in some)
+    return out
+
+
 def _around(boxes: list[Box]) -> Box:
     return [min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes)]
 
@@ -1145,29 +1201,30 @@ def _held(text: str, at: list[tuple[int, int, Box]]) -> int:
                     for (_, _, a), (_, _, b) in zip(at, at[1:]))
     turned = [(s, [b[1], b[0], b[3], b[2]] if votes > 0 else b) for s, _, b in at]
     breaks = []
+    steps = [(a, b) for (_, a), (_, b) in zip(turned, turned[1:]) if min(a[3], b[3]) - max(a[1], b[1]) > 0.5 * min(a[3] - a[1], b[3] - b[1])]
+    back = sum(1 if b[0] > a[0] else -1 for a, b in steps) < 0
     for (_, a), (start, b) in zip(turned, turned[1:]):
         tall = max(a[3] - a[1], b[3] - b[1])
         same_line = min(a[3], b[3]) - max(a[1], b[1]) > 0.5 * min(a[3] - a[1], b[3] - b[1])
         gap = max(b[0] - a[2], a[0] - b[2])
         if label and start <= first:
             apart = not same_line and max(b[1] - a[3], a[1] - b[3]) > 2 * tall
-        elif dashed and not label:
-            apart = False
         elif same_line:
-            apart = gap > MAX_GAP
+            apart = gap > MAX_GAP * (2 if dashed else 1)
         else:
             breaks.append(start)
-            apart = max(b[1] - a[3], a[1] - b[3]) > 2 * tall
+            # It starts again at the other side, not farther along.
+            apart = max(b[1] - a[3], a[1] - b[3]) > 2 * tall or (b[2] < a[0] if back else b[0] > a[2])
         if apart:
             return start
     # A number may run on to the next line. Over three lines it is a column of numbers.
-    return breaks[0] if len(breaks) > 1 and not label else len(text)
+    return breaks[0] if len(breaks) > 1 and not label and not dashed else len(text)
 
 
 def held_matches(rx: re.Pattern[str], text: str, places: Any) -> Iterable[tuple[int, int, bool]]:
     """Matches as start and end, and whether each stands together. One that runs too far is cut where it parts."""
     at = 0
-    while (m := rx.search(text, at)) is not None:
+    while at <= len(text) and (m := rx.search(text, at)) is not None:
         start, end = m.span()
         if end == start:
             at = end + 1

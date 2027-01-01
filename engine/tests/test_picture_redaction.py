@@ -1736,3 +1736,135 @@ def test_a_letter_without_a_name_does_not_shift_the_blackout(tmp_path, reader):
                   for i, text in enumerate((f"x{SSN} end", f"\ufb03{SSN} end")))
     wide = lambda m: m["boxesPdfPt"][0][2] - m["boxesPdfPt"][0][0]  # noqa: E731
     assert len(odd) == 1 and len(odd[0]["boxesPdfPt"]) == 1 and abs(wide(plain[0]) - wide(odd[0])) < 0.1
+
+
+def test_a_box_farther_on_does_not_join_a_number_in_boxes(tmp_path, reader):
+    src = pdf(tmp_path / "near.pdf", typed((72, 92, SSN)))
+    digits = SSN.replace("-", "")
+    with_fields(src, lambda doc: [field(doc, d, (72 + 18 * i, 400, 88 + 18 * i, 418), V=d) for i, d in enumerate(digits)]
+                + [field(doc, "2", (72 + 18 * 8 + 16 + 44, 400, 72 + 18 * 8 + 76, 418), V="2")])
+    found = search_sensitive_text({"path": src, "patterns": ["ssn"]})["matches"]
+    assert sorted(picture_redaction.squeezed(m["text"]) for m in found) == [digits, digits]
+    redact(src, tmp_path / "out.pdf")
+    image = pictures(tmp_path / "out.pdf")[0]
+    assert dark(image, 73, HIGH - 417, 87, HIGH - 401) > 0.98 and dark(image, 217, HIGH - 417, 231, HIGH - 401) > 0.98
+
+
+@pytest.mark.parametrize("where", ["title", "link", "page", "field"])
+def test_an_account_number_without_its_label_elsewhere(tmp_path, reader, where):
+    more = [typed((72, 92, "Statement 123456789 continued"))] if where == "page" else []
+    src = pdf(tmp_path / "bare.pdf", typed((72, 92, "Account No. 123456789"), (72, 300, "Total")), *more)
+    with pikepdf.open(src, allow_overwriting_input=True) as doc:
+        if where == "title":
+            doc.docinfo[Name.Title] = "Statement for 123456789"
+        if where == "link":
+            doc.pages[0].Annots = pikepdf.Array([doc.make_indirect(pikepdf.Dictionary(
+                Type=Name.Annot, Subtype=Name.Link, Rect=[72, 400, 200, 420],
+                A=pikepdf.Dictionary(S=Name.URI, URI="https://example.com/123456789")))])
+        doc.save(src)
+    if where == "field":
+        with_fields(src, lambda doc: [field(doc, "123456789", (72, 400, 200, 420), V="123456789")])
+    result = redact(src, tmp_path / "out.pdf", patterns=["account"])
+    with pikepdf.open(tmp_path / "out.pdf") as doc:
+        kept = b"".join(o.read_bytes() if isinstance(o, pikepdf.Stream) and o.get("/Subtype") != Name.Image else o.unparse()
+                        for o in doc.objects) + str(doc.docinfo.get("/Title", "")).encode()
+    assert b"123456789" not in kept and "123456789" not in layer_text(tmp_path / "out.pdf")
+    assert result["redactedMatchCount"] == (2 if where in ("page", "field") else 1)
+
+
+def test_an_account_number_left_unchecked_elsewhere_stays(tmp_path, reader):
+    src = pdf(tmp_path / "stay.pdf", typed((72, 92, "Account No. 123456789"), (72, 300, "Ref 123456789 end")))
+    found = search_sensitive_text({"path": src, "patterns": ["account"]})["matches"]
+    assert [m["text"] for m in found] == ["Account No. 123456789", "123456789"]
+    redact(src, tmp_path / "out.pdf", patterns=["account"], approved_match_ids=[found[0]["matchId"]])
+    left = layer_text(tmp_path / "out.pdf")
+    assert "Ref 123456789 end" in left and "Account No." not in left
+
+
+@pytest.mark.parametrize("number", ["1234-567890", "12-3456-7890123", "Z12-345678", "1234 5678 9012"])
+def test_account_numbers_in_groups(tmp_path, reader, number):
+    src = pdf(tmp_path / "groups.pdf", typed((72, 92, "ACCT 888888"), (72, 120, f"Account No. {number}"), (72, 300, "Total")))
+    result = redact(src, tmp_path / "out.pdf", patterns=["account"])
+    assert result["redactedMatchCount"] == 2 and number[-4:] not in layer_text(tmp_path / "out.pdf")
+
+
+def test_account_numbers_below_their_heading(tmp_path, reader):
+    src = pdf(tmp_path / "table.pdf", typed(
+        (72, 60, "ACCT 888888"), (72, 92, "Account No."), (200, 92, "Balance"), (300, 92, "Date"),
+        (72, 108, "12345678"), (200, 108, "$900.00"), (300, 108, "12-31-2026"),
+        (72, 124, "2345-678901"), (200, 124, "1234567"), (300, 124, "01-31-2026"), (72, 300, "7654321 units")))
+    result = redact(src, tmp_path / "out.pdf", patterns=["account"])
+    left = layer_text(tmp_path / "out.pdf")
+    assert result["redactedMatchCount"] == 3 and "12345678" not in left and "678901" not in left
+    assert all(w in left for w in ("Balance", "$900.00", "1234567", "12-31-2026", "7654321 units"))
+
+
+@pytest.mark.parametrize("heading", ["Account Balance", "Accounts payable"])
+def test_other_headings_with_the_word_account(tmp_path, reader, heading):
+    found = search_sensitive_text({"path": pdf(tmp_path / "other.pdf", typed((72, 92, heading), (72, 108, "1234567"))), "patterns": ["account"]})
+    assert found["matchCount"] == 0
+
+
+def test_words_for_screen_readers_in_pieces_in_any_order(tmp_path, reader):
+    src = pdf(tmp_path / "order.pdf", typed((72, 92, SSN)))
+    with pikepdf.open(src, allow_overwriting_input=True) as doc:
+        last = doc.make_indirect(pikepdf.Dictionary(S=Name.Span, ActualText=SSN[7:], Lang="en-US"))
+        first = doc.make_indirect(pikepdf.Dictionary(S=Name.Span, ActualText=SSN[:7], Lang="en-US"))
+        doc.Root.StructTreeRoot = doc.make_indirect(pikepdf.Dictionary(Type=Name.StructTreeRoot, K=pikepdf.Array([first, last])))
+        doc.save(src)
+    assert redact(src, tmp_path / "out.pdf")["rebuilt"] is True
+
+
+def test_a_few_digits_for_screen_readers_keep_real_text():
+    assert not text_redaction._in_pieces(["1", "3", "Page 12", "fi", "2026"], SSN)
+    assert text_redaction._in_pieces(["3456", "900-", "12-"], picture_redaction.squeezed(SSN))
+
+
+def test_a_number_in_a_marked_section_of_a_comment(tmp_path, reader):
+    src = pdf(tmp_path / "cdata.pdf", typed((72, 92, SSN)))
+    one_comment(src, RC=f"<body><p>SSN {SSN[:4]}<span><![CDATA[{SSN[4:7]}]]></span>{SSN[7:]}</p></body>")
+    assert redact(src, tmp_path / "out.pdf")["redactedMatchCount"] == 2
+    with pikepdf.open(tmp_path / "out.pdf") as doc:
+        assert SSN[7:] not in str(doc.pages[0].Annots[0].RC)
+
+
+def test_overlapping_choices_in_a_comment_leave_the_rest(tmp_path, reader):
+    src = pdf(tmp_path / "overlap.pdf", typed((72, 92, "Nothing here")))
+    one_comment(src, Contents=f"Account No. 1234567890123456, {OTHER}")
+    terms = ["1234567890123456", OTHER]
+    found = search_sensitive_text({"path": src, "patterns": ["account"], "terms": terms})["matches"]
+    chosen = [m["matchId"] for m in found if OTHER not in m["text"]]
+    redact(src, tmp_path / "out.pdf", patterns=["account"], terms=terms, approved_match_ids=chosen)
+    with pikepdf.open(tmp_path / "out.pdf") as doc:
+        assert str(doc.pages[0].Annots[0].Contents) == f"[REDACTED], {OTHER}"
+
+
+@pytest.mark.parametrize("how", ["shade", "stripes over a mask"])
+def test_a_faint_or_masked_number_under_other_things(tmp_path, reader, how):
+    src = pdf(tmp_path / "faint.pdf", typed((72, 60, SSN)))
+    sheet = scan([])
+    pen = ImageDraw.Draw(sheet)
+    if how == "shade":
+        pen.text((72 * DOT, 300 * DOT), SSN, font=ImageFont.truetype(str(FONT), round(14 * DOT)), fill=(242,) * 3)
+    else:
+        for y in range(0, sheet.height, 24):
+            pen.rectangle((0, y, sheet.width, y + 10), fill=(60,) * 3)
+    with pikepdf.open(src, allow_overwriting_input=True) as doc:
+        masks = {} if how == "shade" else {"SMask": image_stream(doc, scan([(72, 300, SSN)]).convert("L").point(lambda v: 255 - (255 - v) // 3))}
+        doc.pages[0].Resources.XObject = pikepdf.Dictionary(I=image_stream(doc, sheet.convert("L"), **masks))
+        doc.pages[0].contents_add(b"q 300 0 0 300 150 100 cm /I Do Q" + (b" q 1 g 150 100 300 300 re f Q" if how == "shade" else b""))
+        doc.save(src)
+    assert redact(src, tmp_path / "out.pdf")["rebuilt"] is True
+
+
+@pytest.mark.parametrize("parts", [((72, 92, "ACCT 1234 5678"), (400, 107, "2026 Total")), ((72, 142, f"Part {SSN[:7]}"), (400, 692, "3456 units"))])
+def test_numbers_far_apart_are_not_one(tmp_path, reader, parts):
+    src = pdf(tmp_path / "apart.pdf", typed(*parts, (72, 400, OTHER)))
+    redact(src, tmp_path / "out.pdf", patterns=["ssn", "account"])
+    left = layer_text(tmp_path / "out.pdf")
+    assert parts[1][2] in left and OTHER not in left
+
+
+def test_a_search_for_the_end_of_a_page_ends(tmp_path, reader):
+    src = pdf(tmp_path / "end.pdf", typed((72, 92, "Nothing here")))
+    assert search_sensitive_text({"path": src, "regexes": ["$", r"\b"]})["matchCount"] == 0

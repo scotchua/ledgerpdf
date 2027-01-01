@@ -15,10 +15,12 @@ Versioning once a stable compatibility promise is published.
   picture or cannot be shown to be gone, the whole copy is rebuilt as new page
   pictures with the words blacked out. Nothing from the old file is carried over,
   so that copy has no links, bookmarks or attached files, and no searchable text
-  until you run OCR on it. When OCR is available, pages with a match are read
-  before and after, and a number that can still be read stops the save. The report
-  names pages to look at yourself, including pictures that were never searched
-  and scans where some print could not be read. Other files keep their real text.
+  until you run OCR on it. When OCR is available, scanned pages with a match are
+  read before the words are blacked out, and every page with a match is read
+  afterwards. If a chosen number can still be read there, no copy is saved. If
+  another match turns up, the copy is saved but not reported as clean, and the
+  report names the page. It also names pictures that were never searched and scans
+  where some print could not be read. Other files keep their real text.
   **Redact a PDF copy**, where you draw the areas, was not affected.
 - **Redacting text now searches form boxes, stamps and notes.** Before, a number
   that was only typed in a form box was not found, stayed in the copy, and the
@@ -36,8 +38,9 @@ Versioning once a stable compatibility promise is published.
 - When OCR is available, pages that keep their real text are also read the way a
   person sees them after the words are removed, and searched once more, for up to
   40 seconds. The report names the pages this did not reach.
-- Account numbers printed in groups, or after words such as **Account No.**, are
-  found. So are SSNs and EINs in a list with commas and no spaces.
+- Account numbers printed in groups, after words such as **Account No.**, or below
+  that heading in a table are found, and so is the same number wherever else it
+  stands without a label. So are SSNs and EINs in a list with commas and no spaces.
 - Names are found with straight or curly apostrophes, with or without accents, with
   letters a font joins, hyphenated at the end of a line, or spaced out.
 - A file with a picture that is partly cropped or covered is rebuilt, because the
