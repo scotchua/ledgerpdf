@@ -23,7 +23,8 @@ Versioning once a stable compatibility promise is published.
 - **The copy is checked before it is saved.** If the chosen words can still be read
   on a page, no copy is saved. If another match turns up, such as the same account
   number without its label, the copy is saved but not reported as clean, and the
-  report names the page. It also names pages that could not be read or searched.
+  report names the page. It also names pages that could not be read or searched,
+  pages where OCR found no words, and words you can see but not search.
 - **Look over the pages** shows the saved copy in the same window and lists the
   pages worth a look first. It is optional.
 - Redacting text now searches form boxes, stamps and notes. A form box with a match
@@ -40,7 +41,8 @@ Versioning once a stable compatibility promise is published.
   label, and then that number wherever else it stands.
 - After a search for account numbers, SSNs or EINs, the window names pages with
   other long numbers that may be one, and, after any search, pages with stamps that
-  are pictures, so that you can look at them.
+  are pictures, so that you can look at them. The saved copy is checked for such
+  numbers too, including ones that only its pictures show.
 - Names are found with straight or curly apostrophes, with or without accents, with
   letters a font joins, hyphenated at the end of a line, or spaced out.
 

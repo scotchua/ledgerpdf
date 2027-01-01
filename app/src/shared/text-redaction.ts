@@ -52,5 +52,9 @@ export interface TextRedactionApplyResult {
     pagesNotSearched?: number[]
     /** Pages of the copy that were not read, so a search does not find their words. */
     notSearchable?: number[]
+    /** Pages of the copy that were read and have no words to search, such as blank ones. */
+    noWords?: number[]
+    /** Pages of the copy with words that could not be made searchable. */
+    wordsLeftOut?: number[]
   }
 }

@@ -624,38 +624,41 @@ def _hide(kinds: re.Pattern[str], text: str) -> str:
     return kinds.sub(lambda m: m[0] if m["day"] and not is_date(m["day"]) else "x" * len(m[0]), text)
 
 
-def odd_numbers(text: str, least: int, most: int, label: re.Pattern[str]) -> list[tuple[int, int]]:
+def odd_numbers(text: str, least: int, most: int, label: re.Pattern[str]) -> list[tuple[int, int, bool]]:
     """Where a text has a number of this many digits, in whatever groups, that is none of the kinds everyone knows, or
-    any number right after one of these labels."""
+    any number right after one of these labels. Also says whether it stands by itself. If not, these are some of the
+    groups in a longer row of digits, such as a number and the year in the next column."""
     out = []
     for m in re.finditer(r"\d(?:(?: ?[-.] ?| )?\d)+", _hide(_KNOWN_KINDS, text)):
-        groups = re.split(r"[ .-]+", m[0])
-        if least <= sum(map(len, groups)) <= most and (len(groups) == 1 or not all(re.fullmatch(r"(?:19|20)\d\d", g) for g in groups)):
-            out.append(m.span())
-            continue
-        # Groups joined by dashes are one number, whatever stands in the next column.
-        out += [(m.start() + part.start(), m.start() + part.end()) for part in re.finditer(r"\d+(?:[-.]\d+)+", m[0])
-                if least <= sum(ch.isdigit() for ch in part[0]) <= most]
+        groups = list(re.finditer(r"\d+", m[0]))
+        # The whole row first, and then any of its groups that stand side by side.
+        for first, last in [(0, len(groups))] + [(i, j) for i in range(len(groups)) for j in range(i + 1, len(groups) + 1)]:
+            some = groups[first:last]
+            if least <= sum(len(g[0]) for g in some) <= most and (len(some) == 1 or not all(re.fullmatch(r"(?:19|20)\d\d", g[0]) for g in some)):
+                whole = last - first == len(groups)
+                out.append((m.start() + some[0].start(), m.start() + some[-1].end(), whole))
+                if whole:
+                    break
     for m in label.finditer(_hide(_AMOUNTS, text)):
         if sum(ch.isdigit() for ch in m["number"]) >= 5:
-            out.append(m.span("number"))
+            out.append((*m.span("number"), True))
     return out
 
 
-def long_numbers(lines: list[list[tuple[Word, Box]]], least: int, most: int, label: re.Pattern[str]) -> list[list[Box]]:
-    """The places of such numbers on a page. Groups may be as far apart as words are, and boxes of one digit farther."""
+def long_numbers(lines: list[list[tuple[Word, Box]]], least: int, most: int, label: re.Pattern[str]) -> list[tuple[str, list[Box], bool]]:
+    """Such numbers on a page, with their places and whether each stands by itself. Groups may be as far apart as words are, and boxes of one digit farther."""
     text, spans, last = "", [], None
     for line in lines:
         text, last = text + "\n" if text else "", None
-        for word, box in line:
+        for word, box, *_ in line:
             if last is not None:
                 single = len(word) == 1 and len(last[0]) == 1
-                text += " " if box[0] - last[1][2] <= (MAX_GAP if single or word.mark else 1.2 * (box[3] - box[1])) else "\n"
+                text += " " if box[0] - last[1][2] <= (MAX_GAP if single or getattr(word, "mark", False) else 1.2 * (box[3] - box[1])) else "\n"
             spans.append((len(text), len(text) + len(word), box, word))
             text += word.translate(LOOKALIKES)
             last = (word, box)
-    return [[piece for a, b, box, word in spans if a < end and start < b for piece in _piece(word, box, a, b, start, end)]
-            for start, end in odd_numbers(text, least, most, label)]
+    return [(text[start:end], [piece for a, b, box, word in spans if a < end and start < b for piece in _piece(word, box, a, b, start, end)], whole)
+            for start, end, whole in odd_numbers(text, least, most, label)]
 
 
 def _union(a: Box, b: Box) -> Box:
@@ -879,48 +882,148 @@ def _confirm(candidate: bytes, digests: list[str], black: dict[int, list[tuple[i
                 raise CannotRebuild
 
 
-def _word_steps(lines: list[list[tuple]], black: list[Box], turn: int) -> tuple[bytes, int]:
-    """Drawing steps for words nobody sees, each on top of its place in the picture, and how many there are. What the
-    reader made of a black area is left out."""
-    steps, count = [], 0
+def blanked(candidate: bytes, black: dict[int, list[Box]]) -> bytes:
+    """The same pages for a second reading, with white instead of black: beside solid black a scan reader may skip
+    words. The white goes half a point past the edge, which would look like a stroke. Anything of a number that stands out
+    farther stays in view."""
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        for index, boxes in black.items():
+            contents = pdf.pages[index].obj.Contents
+            contents.write(contents.read_bytes() + "".join(
+                f"\nq 1 g {x0 - 0.5:.4f} {y0 - 0.5:.4f} {x1 - x0 + 1:.4f} {y1 - y0 + 1:.4f} re f Q" for x0, y0, x1, y1 in boxes).encode())
+        out = BytesIO()
+        pdf.save(out)
+    return out.getvalue()
+
+
+def also_read(first: list[list[tuple]] | None, second: list[list[tuple]] | None, black: list[Box]) -> list[list[tuple]] | None:
+    """What was read first, and the words that only the second reading has, each in its place on its line."""
+    if first is None or second is None:
+        return second if first is None else first
+    taken = [word[1] for line in first for word in line] + black
+
+    def new(box: Box) -> bool:
+        size = (box[2] - box[0]) * (box[3] - box[1])
+        return not any(max(0.0, min(b[2], box[2]) - max(b[0], box[0])) * max(0.0, min(b[3], box[3]) - max(b[1], box[1])) > 0.2 * size for b in taken)
+
+    def far(a: Box, b: Box) -> float:
+        return math.hypot(a[0] + a[2] - b[0] - b[2], a[1] + a[3] - b[1] - b[3])
+
+    lines, alone = [list(line) for line in first], []
+    for more in second:
+        others = []
+        for word in (word for word in more if new(word[1])):
+            box = word[1]
+            for line in lines:
+                whole = _around([w[1] for w in line])
+                low, high = (1, 3) if whole[2] - whole[0] >= whole[3] - whole[1] else (0, 2)
+                if min(box[high], whole[high]) - max(box[low], whole[low]) > 0.5 * (box[high] - box[low]):
+                    # Between the two words where it makes the line least longer, whichever way the line runs.
+                    at = [w[1] for w in line]
+                    line.insert(min(range(len(at) + 1), key=lambda i: (far(at[i - 1], box) if i else 0) + (far(box, at[i]) if i < len(at) else 0)
+                                    - (far(at[i - 1], at[i]) if 0 < i < len(at) else 0)), word)
+                    break
+            else:
+                others.append(word)
+        alone += [others] if others else []
+    return lines + alone
+
+
+class _Letters:
+    """Fonts for words with letters that the usual one lacks. Nobody sees these words, so a font only has to say which
+    letter each of its codes stands for."""
+
+    def __init__(self) -> None:
+        self.fonts: list[dict[str, int]] = []
+
+    def coded(self, text: str) -> tuple[int, bytes] | None:
+        wanted = list(dict.fromkeys(text))
+        if len(wanted) > 94:
+            return None
+        for k, codes in enumerate(self.fonts):
+            if len(codes) + sum(ch not in codes for ch in wanted) <= 94:
+                break
+        else:
+            k, codes = len(self.fonts), {}
+            self.fonts.append(codes)
+        for ch in wanted:
+            codes.setdefault(ch, 33 + len(codes))
+        return k, bytes(codes[ch] for ch in text)
+
+    def meaning(self, k: int) -> bytes:
+        rows = [("20", " "), *((f"{code:02X}", ch) for ch, code in self.fonts[k].items())]
+        return "\n".join([
+            "/CIDInit /ProcSet findresource begin", "12 dict begin", "begincmap", "/CMapName /Words def", "/CMapType 2 def",
+            "1 begincodespacerange", "<00> <FF>", "endcodespacerange", f"{len(rows)} beginbfchar",
+            *(f"<{code}> <{ch.encode('utf-16-be').hex().upper()}>" for code, ch in rows),
+            "endbfchar", "endcmap", "CMapName currentdict /CMap defineresource pop", "end", "end"]).encode()
+
+
+def _word_steps(lines: list[list[tuple]], black: list[Box], turn: int, letters: _Letters) -> tuple[bytes, int, int]:
+    """Drawing steps for words nobody sees, each on top of its place in the picture, how many there are, and how many
+    could not be written. What the reader made of a black area is left out."""
+    steps, count, missed = [], 0, 0
     for word, box, *_ in (item for line in lines for item in line):
         x0, y0, x1, y1 = box
         wide, high = (y1 - y0, x1 - x0) if turn in (90, 270) else (x1 - x0, y1 - y0)
-        text = str(word)
-        if not (wide > 0 and high > 0 and 0 < len(text) <= 160 and text.isprintable()) or any(
+        text = "".join(ch for ch in str(word) if ch.isprintable())
+        if not text.strip():
+            continue
+        if not (wide > 0 and high > 0 and len(text) <= 160):
+            missed += 1
+            continue
+        if any(
                 max(0.0, min(x1, b[2]) - max(x0, b[0])) * max(0.0, min(y1, b[3]) - max(y0, b[1])) >= 0.5 * wide * high for b in black):
             continue
-        try:
-            coded = text.encode("cp1252")
-        except UnicodeEncodeError:
-            continue
         size = min(max(high / 0.75, 0.5), 1000.0)
-        stretch = max(1.0, min(10000.0, 100 * wide / pdfmetrics.stringWidth(text, "Helvetica", size)))
+        try:
+            font, coded, length = WORDS_FONT, text.encode("cp1252"), pdfmetrics.stringWidth(text, "Helvetica", size)
+        except UnicodeEncodeError:
+            found = letters.coded(text)
+            if found is None:
+                missed += 1
+                continue
+            font, coded, length = f"{WORDS_FONT}{found[0] + 2}", found[1], 0.5 * size * len(text)
+        stretch = max(1.0, min(10000.0, 100 * wide / length))
         way, x, y = {0: ("1 0 0 1", x0, y0), 90: ("0 1 -1 0", x1, y0), 180: ("-1 0 0 -1", x1, y1), 270: ("0 -1 1 0", x0, y1)}[turn]
         # The space at the end keeps this word apart from the next one.
-        steps.append(f"BT {WORDS_FONT} {size:.4f} Tf 3 Tr {stretch:.4f} Tz {way} {x:.4f} {y:.4f} Tm <{coded.hex()}20> Tj ET")
+        steps.append(f"BT {font} {size:.4f} Tf 3 Tr {stretch:.4f} Tz {way} {x:.4f} {y:.4f} Tm <{coded.hex()}20> Tj ET")
         count += 1
-    return "\n".join(["", "q", *steps, "Q"]).encode() if steps else b"", count
+    return "\n".join(["", "q", *steps, "Q"]).encode() if steps else b"", count, missed
 
 
-def add_words(candidate: bytes, lines_by_page: dict[int, list[list[tuple]]], black: dict[int, list[Box]], ways: dict[int, int], engine: str) -> bytes:
+def add_words(candidate: bytes, lines_by_page: dict[int, list[list[tuple]]], black: dict[int, list[Box]], ways: dict[int, int], engine: str) -> tuple[bytes, list[int], list[int]]:
     """Make a file of page pictures searchable with what a scan reader read in those same pictures. Nothing comes from
-    the old file, and the result is checked to hold only the pictures and these words."""
+    the old file, and the result is checked to hold only the pictures and these words. Also gives the pages that were
+    read and got no words, and those where a word could not be written."""
     wanted: dict[int, bytes] = {}
+    letters, used, empty, short = _Letters(), {}, [], []
     with pikepdf.open(BytesIO(candidate)) as pdf:
         font = None
         for index, page in enumerate(pdf.pages):
             turn = ways.get(index, int(page.obj.get("/Rotate") or 0) % 360)
-            steps, count = _word_steps(lines_by_page.get(index) or [], black.get(index, []), turn)
+            steps, count, missed = _word_steps(lines_by_page.get(index) or [], black.get(index, []), turn, letters)
+            if missed:
+                short.append(index)
+            if not count and index in lines_by_page:
+                empty.append(index)
             wanted[index] = page.obj.Contents.read_bytes() + steps
             if not count:
                 continue
             font = font or pdf.make_indirect(Dictionary(
                 Type=Name.Font, Subtype=Name.Type1, BaseFont=Name.Helvetica, Encoding=Name.WinAnsiEncoding))
-            page.obj.Resources.Font = Dictionary({WORDS_FONT: font})
+            used[index] = {name.decode() for name in re.findall(rb"^BT (\S+)", steps, re.MULTILINE)}
             page.obj.Contents.write(wanted[index])
             # Says that these words are an estimate.
             page.obj[PAGE_MARKER] = Dictionary(Version=1, Backend=String(engine), WordCount=count)
+        fonts = {WORDS_FONT: font}
+        meanings = {f"{WORDS_FONT}{k + 2}": letters.meaning(k) for k in range(len(letters.fonts))}
+        for name, meaning in meanings.items():
+            fonts[name] = pdf.make_indirect(Dictionary(
+                Type=Name.Font, Subtype=Name.Type1, BaseFont=Name.Helvetica, Encoding=Name.WinAnsiEncoding,
+                FirstChar=32, LastChar=126, Widths=Array([500] * 95), ToUnicode=pdf.make_stream(meaning)))
+        for index, names in used.items():
+            pdf.pages[index].obj.Resources.Font = Dictionary({name: fonts[name] for name in sorted(names)})
         out = BytesIO()
         pdf.save(out, object_stream_mode=pikepdf.ObjectStreamMode.disable, deterministic_id=True)
     done = out.getvalue()
@@ -929,15 +1032,18 @@ def add_words(candidate: bytes, lines_by_page: dict[int, list[list[tuple]]], bla
         fine = len(old.pages) == len(new.pages) and set(new.Root.keys()) == {"/Type", "/Pages"} and "/Info" not in new.trailer
         for index, (before, page) in enumerate(zip(old.pages, new.pages)):
             image, fonts = page.obj.Resources.XObject.Page, page.obj.Resources.get("/Font") or {}
-            allowed |= {page.obj.objgen, page.obj.Contents.objgen, image.objgen, *(f.objgen for f in fonts.values())}
+            allowed |= {page.obj.objgen, page.obj.Contents.objgen, image.objgen, *(f.objgen for f in fonts.values()),
+                        *(f.ToUnicode.objgen for name, f in fonts.items() if name in meanings)}
             fine = (fine and set(page.obj.keys()) - {PAGE_MARKER} == set(before.obj.keys())
                     and set(page.obj.Resources.keys()) <= {"/XObject", "/Font"} and set(page.obj.Resources.XObject.keys()) == {"/Page"}
-                    and all(set(f.keys()) == {"/Type", "/Subtype", "/BaseFont", "/Encoding"} for f in fonts.values())
+                    and set(fonts.keys()) == used.get(index, set())
+                    and all(set(f.keys()) == {"/Type", "/Subtype", "/BaseFont", "/Encoding"} if name == WORDS_FONT else
+                            f.ToUnicode.read_bytes() == meanings[name] for name, f in fonts.items())
                     and page.obj.Contents.read_bytes() == wanted[index]
                     and image.read_raw_bytes() == before.obj.Resources.XObject.Page.read_raw_bytes())
         if not fine or {item.objgen for item in new.objects} != allowed:
             raise CannotRebuild
-    return done
+    return done, empty, short
 
 
 def upright(data: bytes, pages: Iterable[int]) -> dict[int, int]:
@@ -1071,6 +1177,10 @@ def find_in_lines(lines: list[list[tuple[str, Box]]], patterns: list[re.Pattern[
     return out
 
 
+#: Right below Account No. a number with one point is an account number, not an amount.
+POINTED = re.compile(r"(?=(?:\.?\d){6,20}$)\d{2,12}\.\d{1,12}")
+
+
 def under_labels(lines: list[list[tuple]], number: re.Pattern[str]) -> list[tuple[str, list[Box]]]:
     """Account numbers below the heading of their column, as in a table: the lines between hold other columns."""
     words: list[tuple[str, str, Box]] = []
@@ -1109,7 +1219,8 @@ def under_labels(lines: list[list[tuple]], number: re.Pattern[str]) -> list[tupl
                     else:
                         cells.append([w])
                 fitting = [(min(c[-1][2][2], box[2]) - max(c[0][2][0], box[0]), k) for k, c in enumerate(cells)
-                           if number.fullmatch(" ".join(w[0] for w in c))]
+                           if number.fullmatch(" ".join(w[0] for w in c)) or (
+                               sure and c[0][2][0] < box[2] and box[0] < c[-1][2][2] and POINTED.fullmatch(" ".join(w[0] for w in c)))]
                 overlap, best = max(fitting, default=(-math.inf, 0))
                 if overlap <= -tall:
                     continue
@@ -1171,7 +1282,18 @@ def _held(text: str, at: list[tuple[int, int, Box]], before: list[tuple[int, int
         same_line = min(a[3], b[3]) - max(a[1], b[1]) > 0.5 * min(a[3] - a[1], b[3] - b[1])
         gap = max(b[0] - a[2], a[0] - b[2])
         if label and start <= first:
+            # A number on another line stands below its label, or where the line of the label starts.
             apart = not same_line and max(b[1] - a[3], a[1] - b[3]) > 2 * tall
+            if not same_line and not apart:
+                beside = [p for s, p in turned if s < start]
+                left, right = min(p[0] for p in beside), max(p[2] for p in beside)
+                near = b[0] < right + 3 * tall and left - 3 * tall < b[2]
+                edge, far = left, right
+                for p in reversed(row):
+                    if min(a[3], p[3]) > max(a[1], p[1]):
+                        edge = min(edge, p[0]) if edge - p[2] < MAX_GAP else edge
+                        far = max(far, p[2]) if p[0] - far < MAX_GAP else far
+                apart = not near and abs(far - b[2] if back else edge - b[0]) > 72
         elif same_line:
             apart = gap > (max(24.0, 3 * tall) if label and groups else MAX_GAP * (2 if dashed else 1))
         else:

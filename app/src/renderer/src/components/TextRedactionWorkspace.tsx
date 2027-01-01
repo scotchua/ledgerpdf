@@ -338,9 +338,11 @@ export function TextRedactionWorkspace({
               </p>
               <p>
                 {result.redactedMatchCount === 1 ? 'One match was' : `${result.redactedMatchCount} matches were`} blacked out.
-                {result.verification.verified
-                  ? ' Every page that had one was read again, and nothing you chose was found.'
-                  : ' Some of the copy could not be checked. See below.'}
+                {!result.verification.verified
+                  ? ' Some of the copy could not be checked. See below.'
+                  : result.verification.notSearchable?.length
+                    ? ' OCR could not read some pages again to check them. See below.'
+                    : ' Every page was read again, and nothing you chose was found.'}
               </p>
               <p>
                 Every page is a new picture. Links, bookmarks, form boxes, comments and attached files are not in the copy.
@@ -351,6 +353,17 @@ export function TextRedactionWorkspace({
                   OCR did not read {pageList(result.verification.notSearchable)} of the copy, so a search will not find
                   the words there, and the last check for anything left did not cover{' '}
                   {result.verification.notSearchable.length === 1 ? 'it' : 'them'}.
+                </Warning>
+              )}
+              {!!result.verification.noWords?.length && (
+                <p>
+                  OCR found no words on {pageList(result.verification.noWords)} of the copy, so a search finds nothing
+                  there. That is normal for a blank page.
+                </p>
+              )}
+              {!!result.verification.wordsLeftOut?.length && (
+                <Warning>
+                  Some words on {pageList(result.verification.wordsLeftOut)} of the copy can be seen but not searched.
                 </Warning>
               )}
               {!!result.verification.pictureMoreFound?.length && (

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import re
 from io import BytesIO
 from pathlib import Path
 
 import pikepdf
 from pikepdf import Name
 from PIL import Image, ImageDraw, ImageFont
+from pypdf import PdfReader
 import pypdfium2 as pdfium
 import pytest
 from reportlab.lib.utils import ImageReader
@@ -132,7 +134,8 @@ def only_pictures(path) -> None:
             steps = [str(op) for _, op in pikepdf.parse_content_stream(one)]
             assert steps.count("Do") == 1 and set(steps) <= {"q", "Q", "cm", "Do", "BT", "ET", "Tf", "Tr", "Tz", "Tm", "Tj"}
             assert all(int(v[0]) == 3 for v, op in pikepdf.parse_content_stream(one) if str(op) == "Tr")
-            known |= {one.obj.objgen, one.Contents.objgen, one.Resources.XObject.Page.objgen, *(f.objgen for f in (one.Resources.get("/Font") or {}).values())}
+            known |= {one.obj.objgen, one.Contents.objgen, one.Resources.XObject.Page.objgen, *(f.objgen for f in (one.Resources.get("/Font") or {}).values()),
+                      *(f.ToUnicode.objgen for f in (one.Resources.get("/Font") or {}).values() if "/ToUnicode" in f)}
         assert {o.objgen for o in doc.objects} == known
 
 
@@ -1453,7 +1456,8 @@ def test_a_number_in_groups_on_a_scan_is_blacked_out_where_it_is_seen(tmp_path, 
         with pdfium.PdfDocument(data) as doc:
             image = doc[0].render(scale=200 / 72).to_pil().convert("RGB")
         for x, part in words:
-            if dark(image, x, top - 4, x + 9, top) < 0.9:
+            # The reader gets the page with white where it is black.
+            if 0 < dark(image, x, top - 4, x + 9, top) < 0.9:
                 out.append((part, [x, 500 - below, x + 3.4 * len(part), 504.5 - below], True))
         return [out]
     picture_redaction.read_page = read
@@ -2346,3 +2350,138 @@ def test_a_copy_can_be_searched_and_redacted_again(tmp_path):
     with pdfium.PdfDocument(tmp_path / "two.pdf") as doc:
         words = doc[0].get_textpage().get_text_range()
     assert "wages" in words and "Spouse" in words and "7654" not in words and "3456" not in words
+
+
+def read_as(monkeypatch, *pages):
+    """A scan reader that finds these words: text, left, top and how sure it is."""
+    def read(data, index, turned=None):
+        said = pages[index] if index < len(pages) else []
+        if said is None:
+            return None
+        return [[(word, [x + 7 * at, HIGH - y - 12, x + 7 * (at + len(word)), HIGH - y], sure)
+                 for word, at in ((m[0], m.start()) for m in re.finditer(r"\S+", text))] for text, x, y, sure in said]
+    monkeypatch.setattr(picture_redaction, "read_page", read)
+    monkeypatch.setattr(picture_redaction, "skipped_print", lambda *_: False)
+
+
+def test_an_account_number_with_a_point_below_its_heading_is_found(tmp_path, reader):
+    src = pdf(tmp_path / "a.pdf", typed((72, 92, "ACCT 888888")),
+              typed((72, 92, "Account No."), (200, 92, "Balance"), (72, 108, "123456.78"), (200, 108, "$200")))
+    redact(src, tmp_path / "out.pdf", patterns=["account"])
+    assert left(tmp_path / "out.pdf", 1).split() == ["Account", "No.", "Balance", "$200"]
+
+
+def test_an_account_number_with_a_point_below_a_vague_heading_is_named(tmp_path, reader):
+    src = pdf(tmp_path / "a.pdf", typed((72, 92, "ACCT 888888")),
+              typed((72, 92, "Account"), (200, 92, "Balance"), (72, 108, "123456.78"), (200, 108, "$200")))
+    assert search_sensitive_text({"path": src, "patterns": ["account"]})["numbersToCheck"] == [2]
+
+
+@pytest.mark.parametrize("row", ["90 - 09 - 87 - 65 - 4   2026", "90 09 87 65 4 2026", "2026 90 09 87 65 4", "17 90-09-87-65-4 2026"])
+def test_an_odd_number_beside_another_column_is_named(tmp_path, reader, row):
+    src = pdf(tmp_path / "a.pdf", typed((72, 92, SSN)), typed((72, 92, "Employee SSN Federal Tax Withheld Year"), (72, 108, row)))
+    assert search_sensitive_text({"path": src, "patterns": ["ssn"]})["numbersToCheck"] == [2]
+
+
+def test_a_listed_number_beside_another_column_is_not_named(tmp_path, reader):
+    src = pdf(tmp_path / "a.pdf", typed((72, 92, f"{SSN} 12345 2026")))
+    assert search_sensitive_text({"path": src, "patterns": ["ssn"]})["numbersToCheck"] == []
+
+
+@pytest.mark.parametrize("sure", [True, False])
+def test_a_number_only_the_reader_sees_is_reported_however_sure_it_was(tmp_path, monkeypatch, sure):
+    read_as(monkeypatch, [], [(OTHER, 72, 92, sure)])
+    src = pdf(tmp_path / "a.pdf", typed((72, 92, SSN)), typed((72, 300, "wages")))
+    verification = redact(src, tmp_path / "out.pdf")["verification"]
+    assert verification["pictureMoreFound"] == [2] and verification["verified"] is False
+
+
+@pytest.mark.parametrize("text", ["SSN 90 09 87 65 4", "Social Security number 90-09-87-65-4"])
+def test_a_labeled_number_only_the_reader_sees_is_reported(tmp_path, monkeypatch, text):
+    read_as(monkeypatch, [], [(text, 72, 92, True)])
+    src = pdf(tmp_path / "a.pdf", typed((72, 92, SSN)), typed((72, 300, "wages")))
+    assert redact(src, tmp_path / "out.pdf")["verification"]["pictureMoreFound"] == [2]
+
+
+def test_an_odd_number_only_the_reader_sees_is_named(tmp_path, monkeypatch):
+    read_as(monkeypatch, [], [("90 09 87 65 4 2026", 72, 92, True)])
+    src = pdf(tmp_path / "a.pdf", typed((72, 92, SSN)), typed((72, 300, "wages")))
+    assert redact(src, tmp_path / "out.pdf")["numbersToCheck"] == [2]
+
+
+def test_a_number_that_stays_is_not_reported_by_the_last_checks(tmp_path, monkeypatch):
+    read_as(monkeypatch, [(f"SSN {OTHER}", 72, 300, True)])
+    src = pdf(tmp_path / "a.pdf", typed((72, 92, SSN), (72, 300, f"SSN {OTHER}")))
+    chosen = [m["matchId"] for m in search_sensitive_text({"path": src, "patterns": ["ssn"]})["matches"] if m["text"] == SSN]
+    result = redact(src, tmp_path / "out.pdf", approved_match_ids=chosen)
+    assert result["verification"]["verified"] is True and result["numbersToCheck"] == []
+
+
+@pytest.mark.parametrize("head, number, gone", [
+    ((72, 92), (480, 108), False), ((480, 92), (72, 108), False), ((72, 92), (72, 108), True), ((72, 92), (110, 108), True)])
+def test_a_number_far_from_an_account_heading_stays_and_is_named(tmp_path, reader, head, number, gone):
+    src = pdf(tmp_path / "a.pdf", typed((*head, "Account No."), (72, 300, "ACCT 888888"), (*number, "7654321")))
+    result = redact(src, tmp_path / "out.pdf", patterns=["account"])
+    assert ("7654321" in left(tmp_path / "out.pdf")) is not gone
+    assert result["numbersToCheck"] == ([] if gone else [1])
+
+
+def test_an_account_number_that_runs_on_to_the_next_line_is_found(tmp_path, reader):
+    src = pdf(tmp_path / "a.pdf", typed((72, 92, "Please send all of the money to this Account No."), (72, 108, "7654321 today")))
+    redact(src, tmp_path / "out.pdf", patterns=["account"])
+    assert "7654321" not in left(tmp_path / "out.pdf")
+
+
+def test_pages_without_words_are_named(tmp_path, monkeypatch):
+    read_as(monkeypatch, [("######", 72, 82, True)], [], [("wages", 72, 92, True)], None)
+    src = pdf(tmp_path / "a.pdf", typed((72, 92, SSN)), typed(), typed((72, 92, "wages")), typed((72, 92, "tips")))
+    verification = redact(src, tmp_path / "out.pdf")["verification"]
+    assert verification["noWords"] == [1, 2] and verification["notSearchable"] == [4] and verification["wordsLeftOut"] == []
+
+
+def test_words_with_letters_of_any_kind_can_be_searched(tmp_path, monkeypatch):
+    many = "".join(chr(0x4E00 + i) for i in range(90))
+    read_as(monkeypatch, [("Wages Łukasz Ελένη Иван 王小明", 72, 300, True), (many, 72, 330, True), ("x" * 161, 72, 360, True)])
+    src = pdf(tmp_path / "a.pdf", typed((72, 92, SSN)))
+    verification = redact(src, tmp_path / "out.pdf")["verification"]
+    with pdfium.PdfDocument(tmp_path / "out.pdf") as doc:
+        text = doc[0].get_textpage()
+        words = text.get_text_range()
+        assert words.split() == ["Wages", "Łukasz", "Ελένη", "Иван", "王小明", many]
+        box = text.get_charbox(words.index("Ł"))
+    assert abs(box[0] - (72 + 7 * 6)) < 2
+    assert PdfReader(str(tmp_path / "out.pdf")).pages[0].extract_text().split() == words.split()
+    assert verification["wordsLeftOut"] == [1]
+
+
+@pytest.mark.skipif(not ocr.available(), reason="no scan reader on this computer")
+def test_the_words_beside_a_black_area_can_be_searched(tmp_path):
+    src = pdf(tmp_path / "a.pdf", typed((72, 72, f"First SSN: {SSN} is hers"), (72, 102, f"Second SSN: {OTHER}")))
+    first = search_sensitive_text({"path": src, "patterns": ["ssn"]})["matches"]
+    result = redact(src, tmp_path / "out.pdf", approved_match_ids=[m["matchId"] for m in first if m["text"] == SSN])
+    with pdfium.PdfDocument(tmp_path / "out.pdf") as doc:
+        words = doc[0].get_textpage().get_text_range().split()
+    # The edge of the black may be read as one more letter.
+    assert words[1].startswith("SSN:") and [words[0], *words[2:]] == ["First", "is", "hers", "Second", "SSN:", OTHER]
+    assert result["verification"]["verified"] is True, result["verification"]
+
+
+def test_a_digit_that_stands_out_past_the_black_stays_in_view_of_the_reader(tmp_path):
+    src = pdf(tmp_path / "a.pdf", typed((72, 92, SSN)))
+    data = Path(src).read_bytes()
+    with pdfium.PdfDocument(picture_redaction.blanked(data, {0: [[72, HIGH - 95, 138, HIGH - 78]]})) as doc:
+        image = doc[0].render(scale=2).to_pil().convert("RGB")
+    assert dark(image, 72, 78, 138, 95) == 0 and dark(image, 139, 78, 150, 95) > 0.05
+
+
+@pytest.mark.parametrize("turn", [0, 90, 180, 270])
+def test_a_word_only_the_second_reading_has_goes_in_its_place(turn):
+    def at(x):
+        box = [x, 10, x + 20, 20]
+        return {0: box, 90: [10, x, 20, x + 20], 180: [-x - 20, 10, -x, 20], 270: [10, -x - 20, 20, -x]}[turn]
+    words = [(text, at(30 * i), True) for i, text in enumerate(["First", "SSN:", "000", "is", "hers"])]
+    below = [("Next", [b + 40 if turn % 180 == (90 if i % 2 == 0 else 0) else b for i, b in enumerate(at(0))], True)]
+    first = [[words[0], words[3]], below]
+    read = picture_redaction.also_read(first, [words[:2] + words[2:], below], [words[2][1]])
+    assert [[w[0] for w in line] for line in read] == [["First", "SSN:", "is", "hers"], ["Next"]]
+    assert picture_redaction.also_read(None, first, []) == first and picture_redaction.also_read(first, None, []) == first

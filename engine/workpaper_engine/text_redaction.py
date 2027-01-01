@@ -90,6 +90,8 @@ MISREAD_PATTERNS = {
 SPLIT_ACCOUNT = re.compile(_ACCOUNT + rf"\d(?:[\s-]?(?!{picture_redaction.DATE})\d){{5,19}}\b(?![.,/]\d)", re.IGNORECASE)
 #: The same without its label, in a column of a table.
 ACCOUNT_ALONE = re.compile(_ACCOUNT_NUMBER, re.IGNORECASE)
+#: Any long number below such a heading, with points too. What the search did not list is named for a person to check.
+_BELOW_ACCOUNT = re.compile(r"(?:[A-Z]{1,3}-?)?\d(?:[ ./-]{0,3}\d){5,}", re.IGNORECASE)
 MAX_TERM_LEN = 200
 MAX_PATTERN_LEN = 200
 #: More than this is refused: stopping early would leave the rest in place without a word.
@@ -1478,14 +1480,36 @@ def _every_match(
     return [m for m in matches if not twice(m)], matchers
 
 
+def _unlisted(lines: list[list[tuple]], labels: set[str], listed: list[list[float]], staying: list[str] | None = None) -> bool:
+    """Whether these lines hold a number that is not listed and may be one: six digits or more in an account search,
+    nine in a search for SSNs or EINs, in whatever groups. A scan reader's places are not exact, so there the numbers
+    that are staying are known by their digits."""
+    if not labels:
+        return False
+    digits = [re.sub(r"\D", "", text.translate(LOOKALIKES)) for text in staying or []]
+
+    def known(text: str) -> bool:
+        return any(re.sub(r"\D", "", text) in one for one in digits)
+
+    least, most = (6, 99) if "pattern:account" in labels else (9, 9)
+    named = re.compile(rf"(?:{'|'.join(_LABELS[one] for one in sorted(labels))})[^\d]{{0,25}}(?P<number>\d(?:[\s./-]{{0,3}}\d)*)", re.IGNORECASE)
+    for text, boxes, whole in picture_redaction.long_numbers(lines, least, most, named):
+        if known(text):
+            continue
+        there = [_covered(b, listed) for b in boxes]
+        # Some groups of a longer row, next to one that is listed, are not one number.
+        if not (all(there) if whole else any(there)):
+            return True
+    return "pattern:account" in labels and any(
+        not known(text) and not all(_covered(b, listed) for b in boxes) for text, boxes in picture_redaction.under_labels(lines, _BELOW_ACCOUNT))
+
+
 def _numbers_to_check(data: bytes, matches: list[dict[str, Any]], matchers: list[tuple[str, re.Pattern[str]]]) -> list[int]:
     """Pages with a number that the search did not list and that may be one: six digits or more in an account search,
     nine in a search for SSNs or EINs, in whatever groups. Only a person can say what it is."""
     labels = {label for label, _ in matchers} & set(_LABELS)
-    least, most = (6, 99) if "pattern:account" in labels else (9, 9)
     if not labels:
         return []
-    named = re.compile(rf"(?:{'|'.join(_LABELS[one] for one in sorted(labels))})[^\d]{{0,25}}(?P<number>\d(?:[\s./-]{{0,3}}\d)*)", re.IGNORECASE)
     # Comments and the values forms store are not in the copy. What a form box shows is.
     marks = [m for m in _marks(data) if m["field"] and m["values"] and not m["hidden"]]
     out = []
@@ -1493,8 +1517,8 @@ def _numbers_to_check(data: bytes, matches: list[dict[str, Any]], matchers: list
         for page in range(len(doc)):
             listed = [b for m in matches if m["pageIndex"] == page for b in m["boxesPdfPt"]]
             lines = picture_redaction.lines_seen(doc[page], [(m["letters"] or m["values"][0], m["box"]) for m in marks if m["page"] == page])
-            places = picture_redaction.long_numbers(lines, least, most, named) + [boxes for _, boxes in picture_redaction.crowded(lines, 99, picture_redaction.MAX_GAP, typed=True)]
-            if any(not all(_covered(b, listed) for b in boxes) for boxes in places):
+            if _unlisted(lines, labels, listed) or any(
+                    not all(_covered(b, listed) for b in boxes) for _, boxes in picture_redaction.crowded(lines, 99, picture_redaction.MAX_GAP, typed=True)):
                 out.append(page + 1)
     return out
 
@@ -1734,19 +1758,32 @@ def _known(matchers: list[tuple[str, re.Pattern[str]]]) -> list[re.Pattern[str]]
     return [re.compile(rf"(?<![0-9]){found[0]}(?![0-9])", re.IGNORECASE) for _, rx in matchers if (found := re.search(r"\(\?P<known>[^)]*\)", rx.pattern))]
 
 
+def _labeled(lines: list[list[tuple]], asked: list[tuple[str, re.Pattern[str]]], known: list[str]) -> bool:
+    """Whether an SSN or EIN with its label is left, in whatever groups. Once one was found, the search that looks for
+    it everywhere no longer looks for labels."""
+    rxs = [rx for label, rx in asked if label in _PLAIN]
+    digits = {re.sub(r"\D", "", text.translate(LOOKALIKES)) for text in known}
+    return any(re.sub(r"\D", "", text) not in digits for some in [*([line] for line in lines), lines] if rxs
+               for text, _ in picture_redaction.find_in_lines(some, rxs) if re.match(r"[^\W\d]", text))
+
+
 def _last_look(
     read: Any, pages: list[int], unselected: list[dict[str, Any]], matchers: list[tuple[str, re.Pattern[str]]],
+    asked: list[tuple[str, re.Pattern[str]]],
 ) -> list[int]:
     """Read pages of typed text the way a person would, and search again. It finds what the search could not, such as
     letters the file calls something else."""
     found = []
     squeezed, known = picture_redaction.squeezed, _known(matchers)
     for index in pages:
-        lines = [[w for w in line if w[2]] for line in read(index) or []]
+        every = read(index) or []
+        # A word the reader was unsure of is in the copy too. It may also stand between two that belong together.
+        lines = [[w for w in line if w[2]] for line in every]
         staying = [squeezed(m["text"]) for m in unselected if m["pageIndex"] == index]
         hits: list[tuple[str, list[list[float]]]] = []
-        for line in lines:
-            hits += picture_redaction.find_in_lines([line], [rx for _, rx in matchers])
+        for line in lines + (every if lines != every else []):
+            hits += [hit for hit in picture_redaction.find_in_lines([line], [rx for _, rx in matchers])
+                     if not any(squeezed(hit[0]) == squeezed(text) and all(_covered(b, boxes) for b in hit[1]) for text, boxes in hits)]
         hits += _in_columns(lines, matchers, hits)
         # A number that was found elsewhere may run on to the next line here.
         hits += [hit for hit in picture_redaction.find_in_lines(lines, known) if _on_two_lines(hit[1]) and not any(
@@ -1757,13 +1794,15 @@ def _last_look(
                 staying.remove(own)
             elif index + 1 not in found:
                 found.append(index + 1)
+        if index + 1 not in found and _labeled(every, asked, [text for text, _ in hits] + [m["text"] for m in unselected if m["pageIndex"] == index]):
+            found.append(index + 1)
     return found
 
 
 def _check_pictures(
     candidate: bytes, read: Any, selected_by_page: dict[int, list[dict[str, Any]]], unselected: list[dict[str, Any]],
     matchers: list[tuple[str, re.Pattern[str]]], black: dict[int, list[list[float]]], seen: dict[str, list[list[float]]],
-    estimated: set[int],
+    estimated: set[int], asked: list[tuple[str, re.Pattern[str]]],
 ) -> dict[str, list[int]]:
     """Read each page that had a match and each scan. Refuse if a removed word can still be read where it was,
     and report a page with another match, or with print the reader skipped.
@@ -1799,7 +1838,7 @@ def _check_pictures(
                 "VERIFY_FAILED",
                 f"The text could still be read on page {index + 1} of the redacted copy, so no copy was saved. Use Redact a copy to black out the area instead.",
             )
-        if left_over:
+        if left_over or _labeled(lines, asked, [text for text, _ in hits] + [m["text"] for m in staying]):
             more.append(index + 1)
         if picture_redaction.scraps(lines, black.get(index, []), list(removed), index in estimated) or (index in estimated and any(
                 not word[2] and picture_redaction._garbled(word[0]) and not _covered(word[1], black.get(index, [])) for line in lines for word in line)) or (
@@ -1817,6 +1856,7 @@ def redact_sensitive_text(command: dict[str, Any], mode: str = "apply") -> dict[
     patterns = command.get("patterns") or []
     regexes = command.get("regexes") or []
     matchers = _compile_matchers(literals, patterns, regexes)
+    asked = matchers
     approved_ids = command.get("approved_match_ids")
 
     try:
@@ -1998,26 +2038,35 @@ def redact_sensitive_text(command: dict[str, Any], mode: str = "apply") -> dict[
     for m in in_marks:
         selected_by_page.setdefault(m["pageIndex"], []).append(m)
 
-    # Every page is read once: to look for anything left, and to make the copy searchable. Those that matter most go first.
+    # Every page is read, and one with black areas twice: to look for anything left, and to make the copy searchable. Those that matter most go first.
     pages: dict[int, Any] = {}
+    white = picture_redaction.blanked(candidate, black)
 
     def read(index: int) -> Any:
         if index not in pages:
             turned = {"turned": ways[index]} if index in ways else {}
             pages[index] = picture_redaction.read_page(candidate, index, **turned) if time.monotonic() < started + CHECK_SECONDS else None
+            if black.get(index) and time.monotonic() < started + CHECK_SECONDS:
+                pages[index] = picture_redaction.also_read(pages[index], picture_redaction.read_page(white, index, **turned), black[index])
         return pages[index]
 
-    verify: dict[str, Any] = _check_pictures(candidate, read, selected_by_page, unselected, matchers, black, places, redraw | scanned)
+    verify: dict[str, Any] = _check_pictures(candidate, read, selected_by_page, unselected, matchers, black, places, redraw | scanned, asked)
     verify["pictureNotRead"] = sorted({*verify["pictureNotRead"], *(i + 1 for i in unclear), *unseen})
-    verify["pictureMoreFound"] = sorted({*verify["pictureMoreFound"], *_last_look(read, [i for i in range(page_count) if i not in pages], unselected, matchers)})
+    verify["pictureMoreFound"] = sorted({*verify["pictureMoreFound"], *_last_look(read, [i for i in range(page_count) if i not in pages], unselected, matchers, asked)})
     verify["notSearchable"] = [i + 1 for i in range(page_count) if pages[i] is None]
     verify["stampsNotChecked"] = _marks_to_look_at(marks, matchers)
     verify["pagesNotSearched"] = scans["pagesNotSearched"]
     verify["verified"] = not any(verify[k] for k in ("pictureNotRead", "pictureMoreFound", "pagesNotSearched", "stampsNotChecked"))
+    # A long number that only the picture shows, such as one drawn as lines, is named as well.
+    labels = {label for label, _ in matchers} & set(_LABELS)
+    numbers = {*scans["numbersToCheck"], *(i + 1 for i, lines in pages.items() if lines and _unlisted(
+        lines, labels, black.get(i, []), [m["text"] for m in unselected if m["pageIndex"] == i]))}
     try:
-        candidate = picture_redaction.add_words(candidate, {i: lines for i, lines in pages.items() if lines}, black, ways, ocr.engine_name() or "")
+        candidate, empty, short = picture_redaction.add_words(candidate, {i: lines for i, lines in pages.items() if lines is not None}, black, ways, ocr.engine_name() or "")
     except picture_redaction.CannotRebuild:
         raise TextRedactionRefusal("REBUILD_FAILED", "The finished copy did not pass its own check, so it was not saved.") from None
+    verify["noWords"] = [i + 1 for i in empty]
+    verify["wordsLeftOut"] = [i + 1 for i in short]
 
     def _recheck() -> None:
         _, cur = read_pdf_snapshot(path, operation="Vector text redaction recheck")
@@ -2041,7 +2090,7 @@ def redact_sensitive_text(command: dict[str, Any], mode: str = "apply") -> dict[
         "rasterizedPages": page_count,
         "scannedPages": scans["scannedPages"],
         "smallPicturesNotSearched": scans["smallPicturesNotSearched"],
-        "numbersToCheck": scans["numbersToCheck"],
+        "numbersToCheck": sorted(numbers),
         "attachmentsRemoved": attached,
         "commentsRemoved": comments,
         "verification": verify,
