@@ -28,7 +28,7 @@ ROOT = Path(__file__).resolve().parents[2]
 LIBERATION_TTF = ROOT / "tools" / "document-intelligence" / "assets" / "fonts" / "LiberationSans-Regular.ttf"
 
 
-def _make_sensitive_pdf(path: Path) -> None:
+def _make_sensitive_pdf(path: Path, wrapped: bool = True) -> None:
     name = "LibSansRedact"
     if name not in pdfmetrics.getRegisteredFontNames():
         pdfmetrics.registerFont(TTFont(name, str(LIBERATION_TTF)))
@@ -41,8 +41,9 @@ def _make_sensitive_pdf(path: Path) -> None:
     c.showPage()
 
     c.drawString(72, 700, "Rotated page SSN: 900-12-3456")
-    c.drawString(72, 676, "Cross-line EIN: 12-")
-    c.drawString(72, 662, "3456789 end")
+    if wrapped:
+        c.drawString(72, 676, "Cross-line EIN: 12-")
+        c.drawString(72, 662, "3456789 end")
     c.drawString(72, 640, "Unrelated accounting note: Prior year $45,000.00")
     c.showPage()
     c.save()
@@ -77,7 +78,7 @@ def _make_sensitive_pdf(path: Path) -> None:
 def test_vector_redact_ssn_ein_preserves_near_match_and_vectors(tmp_path: Path):
     src = tmp_path / "sensitive.pdf"
     out = tmp_path / "redacted.pdf"
-    _make_sensitive_pdf(src)
+    _make_sensitive_pdf(src, wrapped=False)
     src_bytes = src.read_bytes()
 
     found = search_sensitive_text({"path": str(src), "patterns": ["ssn", "ein"]})
@@ -360,7 +361,7 @@ def test_partial_selection_maps_by_geometry_not_stream_ordinal(tmp_path: Path):
 
 
 def test_stream_only_match_reaches_excision(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """LPDF-DP-3: Stream-only matches with boxesPdfPt=[] must still reach page excision."""
+    """LPDF-DP-3: Matches found only in the drawing order must still reach page excision."""
     import workpaper_engine.text_redaction as tr
 
     src = tmp_path / "stream_only.pdf"
@@ -376,7 +377,8 @@ def test_stream_only_match_reaches_excision(tmp_path: Path, monkeypatch: pytest.
     monkeypatch.setattr(tr, "_page_matches_pdfium", lambda *a, **kw: [])
     found = search_sensitive_text({"path": str(src), "patterns": ["ein"]})
     assert found["matchCount"] == 1
-    assert found["matches"][0]["boxesPdfPt"] == []
+    # Its place still comes from the letters on the page.
+    assert len(found["matches"][0]["boxesPdfPt"]) == 2
 
     res = redact_sensitive_text({
         "path": str(src),
@@ -486,3 +488,17 @@ def test_a_short_term_is_removed_by_rebuilding(tmp_path: Path):
         pdf.save(src)
     result = redact_sensitive_text({"path": str(src), "output_path": str(tmp_path / "o.pdf"), "terms": ["12-"]}, mode="apply")
     assert result["rebuilt"] is True
+
+
+def test_a_number_that_wraps_on_a_turned_page_is_removed(tmp_path: Path):
+    src, out = tmp_path / "sensitive.pdf", tmp_path / "redacted.pdf"
+    _make_sensitive_pdf(src)
+    found = search_sensitive_text({"path": str(src), "patterns": ["ein"]})
+    [wrapped] = [m for m in found["matches"] if m["pageIndex"] == 1]
+    assert wrapped["text"] == "12-3456789" and len(wrapped["boxesPdfPt"]) == 2
+    applied = redact_sensitive_text({"path": str(src), "output_path": str(out), "patterns": ["ein"], "approved_match_ids": [wrapped["matchId"]]})
+    assert applied["rebuilt"] is True and applied["redactedMatchCount"] == 1
+    with pdfium.PdfDocument(str(out)) as doc:
+        page = doc[1]
+        page.set_rotation(0)
+        assert page.get_textpage().count_chars() <= 0

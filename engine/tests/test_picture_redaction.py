@@ -1130,3 +1130,251 @@ def test_letters_a_file_does_not_explain_are_named(tmp_path, reader):
         doc.pages[1].Resources = pikepdf.Dictionary(Font=pikepdf.Dictionary({k: font for k in fonts.keys()}))
         doc.save(src)
     assert redact(src, tmp_path / "out.pdf")["verification"]["pagesNotSearched"] == [2]
+
+
+A, B, C = SSN.split("-")
+
+
+def test_a_wide_right_aligned_form_box_is_blacked_out_whole(tmp_path, reader):
+    src = pdf(tmp_path / "wide.pdf", typed((30, 92, "ACCT")))
+    with_fields(src, lambda doc: [field(doc, "987654321 (checking)", (72, 695, 412, 712), V="987654321 (checking)")])
+    result = redact(src, tmp_path / "out.pdf", patterns=["account"])
+    [image] = pictures(tmp_path / "out.pdf")
+    assert result["redactedMatchCount"] == 1 and dark(image, 74, 82, 410, 95) > 0.98
+
+
+@pytest.mark.parametrize("terms, patterns, printed, values", [
+    ([SSN], [], SSN, (A, B, C)),
+    ([], ["account"], "ACCT", tuple("987654321")),
+    ([], ["account"], "ACCT", ("987", "654", "321")),
+    ([], ["ssn"], "SSN", tuple(SSN.replace("-", ""))),
+])
+def test_a_number_split_over_boxes_is_found_however_it_is_searched(tmp_path, reader, terms, patterns, printed, values):
+    src = pdf(tmp_path / "split.pdf", typed((72, 192, printed), (72, 292, "Other")))
+    with_fields(src, lambda doc: [field(doc, v, (118 + 34 * i, 595, 146 + 34 * i, 612), V=v) for i, v in enumerate(values)])
+    if printed == SSN:
+        with pikepdf.open(src, allow_overwriting_input=True) as doc:
+            for i, note in enumerate(doc.pages[0].Annots):
+                note.Rect = [72 + 34 * i, 400, 100 + 34 * i, 417]
+            doc.save(src)
+    redact(src, tmp_path / "out.pdf", patterns=patterns, terms=terms)
+    [image] = pictures(tmp_path / "out.pdf")
+    left, top = (72, 375) if printed == SSN else (118, 180)
+    assert all(dark(image, left + 34 * i + 1, top + 1, left + 34 * i + 27, top + 16) > 0.98 for i in range(len(values)))
+
+
+@pytest.mark.parametrize("turn", [90, 180, 270])
+def test_boxes_on_a_turned_page(tmp_path, reader, turn):
+    src = pdf(tmp_path / "turn.pdf", typed((72, 192, SSN)))
+    at = {90: lambda i: (300, 300 + 34 * i, 317, 328 + 34 * i), 180: lambda i: (300 - 34 * i, 300, 328 - 34 * i, 317),
+          270: lambda i: (300, 300 - 34 * i, 317, 328 - 34 * i)}[turn]
+    with_fields(src, lambda doc: [field(doc, v, at(i), V=v) for i, v in enumerate((A, B, C))])
+    with pikepdf.open(src, allow_overwriting_input=True) as doc:
+        doc.pages[0].Rotate = turn
+        doc.save(src)
+    result = redact(src, tmp_path / "out.pdf")
+    assert result["redactedMatchCount"] == 2 and result["rebuilt"] is True
+
+
+def test_numbers_in_three_columns_are_left(tmp_path, reader):
+    src = pdf(tmp_path / "columns.pdf", typed((72, 92, "125"), (285, 92, "10"), (505, 92, "2026"), (72, 192, SSN)))
+    result = redact(src, tmp_path / "out.pdf")
+    assert result["redactedMatchCount"] == 1
+    assert "125" in layer_text(tmp_path / "out.pdf") and "2026" in layer_text(tmp_path / "out.pdf")
+
+
+@pytest.mark.parametrize("gap", [10, 28, 45])
+def test_a_number_printed_in_spaced_boxes_is_found(tmp_path, reader, gap):
+    src = pdf(tmp_path / "boxes.pdf", typed((72, 92, A), (96 + gap, 92, B), (112 + 2 * gap, 92, C)))
+    assert redact(src, tmp_path / "out.pdf")["redactedMatchCount"] == 1
+    assert not any(part in layer_text(tmp_path / "out.pdf") for part in (A, B, C))
+
+
+def layer_text(path) -> str:
+    with pdfium.PdfDocument(str(path)) as doc:
+        return doc[0].get_textpage().get_text_range()
+
+
+def split_print(doc, text: bytes) -> None:
+    doc.pages[0].contents_add(b"BT /" + str(next(iter(doc.pages[0].Resources.Font.keys())))[1:].encode() + b" 14 Tf 72 400 Td " + text + b" TJ ET")
+
+
+def test_a_flattened_form_beside_a_number_in_pieces(tmp_path, reader):
+    def make(c):
+        c.beginForm("sheet")
+        c.setFont("Helvetica", 12)
+        c.drawString(72, 700, f"Number {SSN} wages")
+        c.endForm()
+        c.doForm("sheet")
+        typed((72, 192, "Total"))(c)
+    src = pdf(tmp_path / "flat.pdf", make)
+    with pikepdf.open(src, allow_overwriting_input=True) as doc:
+        split_print(doc, b"[(800-7) -500 (6-54) -500 (32)]")
+        doc.save(src)
+    result = redact(src, tmp_path / "out.pdf")
+    [image] = pictures(tmp_path / "out.pdf")
+    assert result["redactedMatchCount"] == 2 and all(dark(image, x, 383, x + 15, 391) > 0.98 for x in (75, 118, 150))
+
+
+def test_a_match_in_pieces_does_not_hide_that_other_words_went(tmp_path, reader):
+    src = pdf(tmp_path / "pat.pdf", typed((72, 92, "PAT EXAMPLE"), (72, 192, "Reference PATEXAMPLE")))
+    with pikepdf.open(src, allow_overwriting_input=True) as doc:
+        split_print(doc, b"[(900-9) -500 (8-76) -500 (54)]")
+        doc.save(src)
+    redact(src, tmp_path / "out.pdf", terms=["pat example"])
+    with pdfium.PdfDocument(str(tmp_path / "out.pdf")) as doc:
+        assert dark(doc[0].render(scale=2).to_pil().convert("RGB"), 150, 181, 250, 194) > 0.05
+
+
+def comments(doc, *texts):
+    return pikepdf.Array([doc.make_indirect(pikepdf.Dictionary(
+        Type=Name.Annot, Subtype=Name.Text, Rect=[300, 300 + 40 * i, 320, 320 + 40 * i], Contents=text)) for i, text in enumerate(texts)])
+
+
+@pytest.mark.parametrize("chosen", [0, 1])
+def test_one_of_two_equal_comments(tmp_path, reader, chosen):
+    src = pdf(tmp_path / "notes.pdf", typed((72, 92, "Nothing here")))
+    with pikepdf.open(src, allow_overwriting_input=True) as doc:
+        doc.pages[0].Annots = comments(doc, f"One {SSN}", f"Two {SSN}")
+        doc.save(src)
+    found = search_sensitive_text({"path": src, "patterns": ["ssn"]})["matches"]
+    result = redact(src, tmp_path / "out.pdf", approved_match_ids=[found[chosen]["matchId"]])
+    with pikepdf.open(tmp_path / "out.pdf") as doc:
+        said = [str(n.Contents) for n in doc.pages[0].Annots]
+    assert result["rebuilt"] is False and said[1 - chosen].endswith(SSN) and said[chosen].endswith("[REDACTED]")
+
+
+def hide_picture(doc, how):
+    shown = image_stream(doc, scan(LINES).convert("L"))
+    white = Image.new("L", (scan(LINES).width, scan(LINES).height), 255)
+    one = doc.pages[0]
+    if how == "mask of a white picture":
+        one.Resources.XObject = pikepdf.Dictionary(I=image_stream(doc, white, SMask=shown))
+        one.contents_add(b"q 200 0 0 100 300 100 cm /I Do Q")
+    elif how == "unused pattern":
+        tile = doc.make_indirect(pikepdf.Stream(
+            doc, b"0 0 5 5 re f", PatternType=1, PaintType=1, TilingType=1, BBox=[0, 0, 9, 9], XStep=9, YStep=9,
+            Resources=pikepdf.Dictionary(XObject=pikepdf.Dictionary(I=shown))))
+        one.Resources.Pattern = pikepdf.Dictionary(P=tile)
+    elif how == "inline picture under white":
+        raw = Image.new("L", (60, 20), 255)
+        for x in range(10, 50):
+            raw.putpixel((x, 10), 0)
+        one.contents_add(b"q 200 0 0 100 300 100 cm BI /W 60 /H 20 /CS /G /BPC 8 ID " + raw.tobytes() + b" EI Q 1 g 300 100 200 100 re f")
+    elif how == "attached file behind a link":
+        file = doc.make_indirect(pikepdf.Stream(doc, SSN.encode(), Type=Name.EmbeddedFile))
+        spec = doc.make_indirect(pikepdf.Dictionary(
+            Type=Name.Filespec, F="a.txt", EF=pikepdf.Dictionary(F=file), RF=pikepdf.Dictionary(F=pikepdf.Array(["a.txt", file]))))
+        one.Annots = pikepdf.Array([doc.make_indirect(pikepdf.Dictionary(
+            Type=Name.Annot, Subtype=Name.Link, Rect=[1, 1, 9, 9], A=pikepdf.Dictionary(S=Name.GoToR, F=spec)))])
+    elif how == "words for screen readers in pieces":
+        one.contents_add(f"/Span <</ActualText ({A}-{B}-)>> BDC EMC /Span <</ActualText ({C})>> BDC EMC".encode())
+    else:
+        one.Extra = doc.make_stream(b"some other data")
+
+
+@pytest.mark.parametrize("how", ["mask of a white picture", "unused pattern", "inline picture under white", "attached file behind a link",
+                                 "words for screen readers in pieces", "data of an unknown kind"])
+def test_anything_out_of_sight_is_not_in_the_copy(tmp_path, reader, how):
+    src = pdf(tmp_path / "kept.pdf", typed((72, 113, SSN)))
+    with pikepdf.open(src, allow_overwriting_input=True) as doc:
+        hide_picture(doc, how)
+        doc.save(src)
+    result = redact(src, tmp_path / "out.pdf")
+    with pikepdf.open(tmp_path / "out.pdf") as doc:
+        kept = b"".join(o.read_raw_bytes() for o in doc.objects if isinstance(o, pikepdf.Stream))
+    assert SSN.encode() not in kept and (result["rebuilt"] is True or how == "attached file behind a link")
+
+
+def test_a_letter_table_that_lies_beside_other_changes(tmp_path, reader):
+    src = pdf(tmp_path / "lie.pdf", typed((72, 92, SSN)), typed((72, 92, "800-76-5432")))
+    with pikepdf.open(src, allow_overwriting_input=True) as doc:
+        font = doc.make_indirect(pikepdf.Dictionary(
+            Type=Name.Font, Subtype=Name.Type1, BaseFont=Name.Helvetica,
+            Encoding=pikepdf.Dictionary(BaseEncoding=Name.WinAnsiEncoding, Differences=pikepdf.Array([65, Name.A])),
+            ToUnicode=doc.make_stream(b"1 beginbfrange <30> <39> <0041> endbfrange")))
+        doc.pages[1].Resources = pikepdf.Dictionary(Font=pikepdf.Dictionary({k: font for k in doc.pages[1].Resources.Font.keys()}))
+        doc.save(src)
+    assert redact(src, tmp_path / "out.pdf")["verification"]["pagesNotSearched"] == [2]
+
+
+@pytest.mark.parametrize("where", ["title", "tag"])
+def test_the_search_says_when_only_the_properties_match(tmp_path, reader, where):
+    src = pdf(tmp_path / "title.pdf", typed((72, 92, "Nothing here")))
+    with pikepdf.open(src, allow_overwriting_input=True) as doc:
+        if where == "title":
+            doc.docinfo["/Title"] = pikepdf.String("Return " + SSN.replace("-", "\u2013"))
+        else:
+            doc.pages[0].contents_add(f"/Span <</ActualText ({SSN})>> BDC EMC".encode())
+        doc.save(src)
+    found = search_sensitive_text({"path": src, "patterns": ["ssn"]})
+    assert found["matches"] == [] and found["nonStreamHits"]["metadata" if where == "title" else "tags"]
+
+
+def test_the_last_look_finds_what_the_file_calls_something_else(tmp_path, reader):
+    src = pdf(tmp_path / "look.pdf", typed((72, 92, SSN)), typed((72, 92, "ABC")))
+    real = picture_redaction.read_page
+    picture_redaction.read_page = lambda d, i: [[(OTHER, [72, 690, 155, 712], True)]] if i else real(d, i)
+    try:
+        check = redact(src, tmp_path / "out.pdf")["verification"]
+    finally:
+        picture_redaction.read_page = real
+    assert check["pictureMoreFound"] == [2] and check["verified"] is False
+
+
+def test_a_small_doubtful_number_is_pointed_out(tmp_path, reader):
+    src = pdf(tmp_path / "tiny.pdf", lambda c: page(c, LINES))
+    real = picture_redaction.read_page
+    picture_redaction.read_page = lambda d, i: [*real(d, i), [("800?76?5432", [72, 300, 100, 305], False)]]
+    try:
+        check = redact(src, tmp_path / "out.pdf")["verification"]
+    finally:
+        picture_redaction.read_page = real
+    assert check["pictureNotRead"] == [1]
+
+
+@pytest.mark.parametrize("turn", [0, 90])
+def test_a_blackout_does_not_show_how_wide_each_digit_was(tmp_path, reader, turn):
+    def make(c):
+        c.setFont("Helvetica", 14)
+        c.translate(300, 300)
+        c.rotate(turn)
+        for i, ch in enumerate("911984111"):
+            c.drawString(16 * i, 0, ch)
+        c.showPage()
+    [match] = search_sensitive_text({"path": pdf(tmp_path / "ones.pdf", make), "patterns": ["ssn"]})["matches"]
+    assert len(match["boxesPdfPt"]) == 1
+
+
+@pytest.mark.parametrize("turn", [0, 90, 180, 270])
+def test_pieces_drawn_out_of_order(tmp_path, reader, turn):
+    def make(c):
+        c.setFont("Helvetica", 14)
+        wide = c.stringWidth(SSN[:5])
+        c.drawString(72 + wide, 400, SSN[5:])
+        c.drawString(72, 400, SSN[:5])
+        c.drawString(72, 300, f"His number is {SSN[:7]}")
+        c.drawString(72, 284, f"{SSN[7:]} he said")
+        c.showPage()
+    src = pdf(tmp_path / "pieces.pdf", make)
+    with pikepdf.open(src, allow_overwriting_input=True) as doc:
+        doc.pages[0].Rotate = turn
+        doc.save(src)
+    redact(src, tmp_path / "out.pdf")
+    if pictures(tmp_path / "out.pdf"):
+        image = pictures(tmp_path / "out.pdf")[0]
+    else:
+        with pdfium.PdfDocument(str(tmp_path / "out.pdf")) as doc:
+            doc[0].set_rotation(0)
+            image = doc[0].render(scale=200 / 72).to_pil().convert("RGB")
+    assert dark(image, 74, 384, 140, 391) > 0.95 and dark(image, 74, 500, 98, 507) > 0.95
+
+
+def test_a_small_number_that_ends_in_a_tall_form_box(tmp_path, reader):
+    def make(c):
+        c.setFont("Helvetica", 6)
+        c.drawString(72, 304, f"{A}-{B}-")
+        c.showPage()
+    src = pdf(tmp_path / "tall.pdf", make)
+    with_fields(src, lambda doc: [field(doc, C, (95, 300, 145, 322), V=C)])
+    assert redact(src, tmp_path / "out.pdf")["redactedMatchCount"] == 1

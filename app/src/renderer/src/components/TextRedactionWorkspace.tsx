@@ -30,7 +30,7 @@ function ScanWarnings({ scanned, notSearched, small }: Record<'scanned' | 'notSe
     <>
       {notSearched.length > 0 && (
         <Warning>
-          Pictures here were not searched: <strong>{pageList(notSearched)}</strong>. If a page is only a
+          Pictures or unusual lettering here could not be searched: <strong>{pageList(notSearched)}</strong>. If a page is only a
           picture, run OCR first and search again. If a picture sits beside typed text, look at it, and use Redact a copy
           to black out anything in it.
         </Warning>
@@ -326,8 +326,8 @@ export function TextRedactionWorkspace({
               {result.rebuilt && (
                 <p>
                   Some of the text was part of a picture, or could not be shown to be gone any other way, so every page of
-                  this copy is a new picture. Searchable text, links, bookmarks, form boxes and attached files are not in
-                  it. Run OCR on the copy to search it.
+                  this copy is a new picture. Searchable text, links, bookmarks, form boxes, comments and attached files
+                  are not in it. Run OCR on the copy to search it.
                 </p>
               )}
               {!!result.verification.pictureMoreFound?.length && (

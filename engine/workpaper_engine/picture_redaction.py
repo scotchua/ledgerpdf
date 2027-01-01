@@ -32,8 +32,9 @@ MAX_DEPTH = 8
 #: Word and other programs print dashes and spaces that look ordinary and are not.
 LOOKALIKES = str.maketrans({**dict.fromkeys("\u2010\u2011\u2012\u2013\u2014\u2015\u2212\xad\ufe58\ufe63\uff0d\x02", "-"),
                             **dict.fromkeys("\xa0\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u202f\u3000\t", " ")})
-#: Words further apart than this, in points, are not read as one number.
-MAX_GAP = 20.0
+#: Words further apart than this, in points, are not read as one number. Forms print an SSN in boxes up to half an
+#: inch apart, and missing one is worse than listing three amounts that a person can leave out.
+MAX_GAP = 60.0
 #: An amount, a date or a short number.
 PLAIN_NUMBER = re.compile(r"^(?:[($-]*\d{1,3}(?:,\d{3})*(?:\.\d\d)?\)?%?|\d{1,2}/\d{1,2}/\d{2,4}|\d{1,4})$")
 #: A word read with less confidence than this, out of 100, is not relied on.
@@ -153,7 +154,7 @@ class PageArt:
                     # A picture laid down as tiles can be anywhere on the page.
                     self._add(list(self.box))
             elif op == "INLINE IMAGE":
-                self._add(self._bounds(ctm))
+                self._add(self._bounds(ctm), operands[0] if operands else None)
             elif op == "Do" and operands and isinstance(xobjects, Dictionary):
                 target = xobjects.get(str(operands[0]))
                 if not isinstance(target, Stream):
@@ -219,6 +220,20 @@ class PageArt:
                 bare.append(pic)
         return read, bare
 
+    def conceals(self, page: Any) -> bool:
+        """Whether a picture that looks blank here holds something all the same."""
+        if not self.pictures:
+            return False
+        frame = _frame(page)
+        page.set_rotation(0)
+        image = _draw(page, 1.0).convert("L")
+        for pic, drawn in zip(self.pictures, self.images):
+            area = _region(pic, frame, 1.0, image.size)
+            low, high = image.crop(area).getextrema() if area[0] < area[2] and area[1] < area[3] else (0, 0)
+            if high - low <= 16 and (drawn is None or not _blank(drawn)):
+                return True
+        return False
+
     def large_picture(self) -> bool:
         area = max(1.0, (self.box[2] - self.box[0]) * (self.box[3] - self.box[1]))
         shown = 0.0
@@ -230,11 +245,16 @@ class PageArt:
 
 
 def _blank(image: Any) -> bool:
+    """Whether a picture has nothing in it, and nothing in its masks."""
     try:
-        low, high = pikepdf.PdfImage(image).as_pil_image().convert("L").getextrema()
+        if isinstance(image, pikepdf.PdfInlineImage):
+            parts = [image.as_pil_image()]
+        else:
+            parts = [pikepdf.PdfImage(one).as_pil_image() for one in (image, image.get("/SMask"), image.get("/Mask")) if isinstance(one, Stream)]
+        spans = [part.convert("L").getextrema() for part in parts]
     except Exception:  # the reader raises many kinds of errors; a picture it cannot open is not known to be blank
         return False
-    return high - low <= 16
+    return all(high - low <= 16 for low, high in spans)
 
 
 def _longest(operands: Any) -> float:
@@ -361,8 +381,12 @@ def _names_disagree(font: Any) -> bool:
     base = encoding.get("/BaseEncoding") if isinstance(encoding, Dictionary) else encoding
     about = font.get("/FontDescriptor")
     own = isinstance(about, Dictionary) and any(k in about for k in ("/FontFile", "/FontFile2", "/FontFile3"))
-    if font.get("/Subtype") in (Name.Type1, Name.TrueType, Name.MMType1) and (base is not None or not own) and not names:
-        return any(meant.get(code, chr(code)) != chr(code) for code in range(0x30, 0x3A))
+    if font.get("/Subtype") in (Name.Type1, Name.TrueType, Name.MMType1) and (base is not None or not own):
+        named, code = set(), 0
+        for item in names:
+            named |= {code} if isinstance(item, Name) else set()
+            code = code + 1 if isinstance(item, Name) else int(item)
+        return any(meant.get(code, chr(code)) != chr(code) for code in range(0x30, 0x3A) if code not in named)
     return False
 
 
@@ -392,39 +416,84 @@ def _odd_names(font: Any) -> bool:
     return any(isinstance(n, Name) and re.fullmatch(r"/(?!uni[0-9A-Fa-f]{4})[A-Za-z_.]*\d+", str(n)) for n in names)
 
 
+def _dictionaries(pdf: pikepdf.Pdf) -> list[Any]:
+    """Every dictionary and stream in the file, also those written inside another."""
+    out, todo = [], [*pdf.objects, pdf.trailer]
+    while todo:
+        one = todo.pop()
+        if isinstance(one, (Dictionary, Stream)):
+            out.append(one)
+            todo.extend(v for v in one.values() if isinstance(v, (Dictionary, Array)) and not v.is_indirect)
+        elif isinstance(one, Array):
+            todo.extend(v for v in one if isinstance(v, (Dictionary, Array)) and not v.is_indirect)
+    return out
+
+
 def leftovers(candidate: bytes) -> bool:
-    """Whether the file holds a picture no page or mark draws, or a mask that may show words."""
-    with pikepdf.open(BytesIO(candidate)) as pdf:
-        drawn: set[tuple[int, int]] = set()
+    """Whether the file holds anything besides what its pages and marks draw and what draws it: a picture nobody
+    sees, a file, a script, a mask that may show words, or data of a kind that is not known here."""
+    with pikepdf.open(BytesIO(candidate)) as pdf, pdfium.PdfDocument(candidate) as doc:
+        known: set[tuple[int, int]] = set()
 
-        def note(item: Any, depth: int) -> None:
-            if not isinstance(item, Stream) or item.objgen in drawn or depth > MAX_DEPTH:
-                return
-            drawn.add(item.objgen)
-            for key in ("/SMask", "/Mask"):
-                if isinstance(item.get(key), Stream):
-                    drawn.add(item.get(key).objgen)
-            for inner in _listed(item.get("/Resources")):
-                note(inner, depth + 1)
+        def draws(content: Any, resources: Any, depth: int) -> bool:
+            """Note what these drawing steps use. False when that cannot be told."""
+            if depth > MAX_DEPTH:
+                return False
+            if isinstance(content, Stream):
+                if content.objgen in known:
+                    return True
+                known.add(content.objgen)
+            held = lambda kind, name: (resources.get(kind) or {}).get(str(name)) if isinstance(resources, Dictionary) else None  # noqa: E731
+            try:
+                steps = pikepdf.parse_content_stream(content, "Do scn SCN")
+            except (pikepdf.PdfError, ValueError, RuntimeError, TypeError):
+                return False
+            for operands, operator in steps:
+                name = operands[-1] if operands else None
+                if not isinstance(name, Name):
+                    continue
+                item = held("/XObject" if str(operator) == "Do" else "/Pattern", name)
+                if not isinstance(item, Stream):
+                    continue
+                if item.get("/Subtype") == Name.Image:
+                    known.update(one.objgen for one in (item, item.get("/SMask"), item.get("/Mask")) if isinstance(one, Stream))
+                elif not draws(item, item.get("/Resources") or resources, depth + 1):
+                    return False
+            return True
 
-        for page in pdf.pages:
-            for item in _listed(page.obj.get("/Resources") or _inherited(page.obj, "/Resources")):
-                note(item, 0)
+        for index, page in enumerate(pdf.pages):
+            content = page.obj.get("/Contents")
+            known.update(one.objgen for one in (content if isinstance(content, Array) else [content]) if isinstance(one, Stream))
+            if not draws(page, page.obj.get("/Resources") or _inherited(page.obj, "/Resources"), 0):
+                return True
             for mark in page.obj.get("/Annots") or []:
                 for look in looks(mark) if isinstance(mark, Dictionary) else []:
-                    note(look, 0)
-        for item in pdf.objects:
-            if isinstance(item, Stream) and item.get("/Subtype") == Name.Image and item.objgen not in drawn:
+                    if not draws(look, look.get("/Resources"), 0):
+                        return True
+            if PageArt(page).conceals(doc[index]):
                 return True
-            states = [item] if isinstance(item, Dictionary) else []
-            if isinstance(item, (Dictionary, Stream)) and isinstance(item.get("/Resources"), Dictionary):
-                states += [item.get("/Resources")]
-            for state in states:
-                states += list((state.get("/ExtGState") or {}).values()) if isinstance(state.get("/ExtGState"), Dictionary) else []
-            for state in states:
-                mask = state.get("/SMask") if isinstance(state, Dictionary) else None
-                if isinstance(mask, Dictionary) and isinstance(mask.get("/G"), Stream) and _shows_words(mask.get("/G"), None, 0):
+        every = _dictionaries(pdf)
+        for item in every:
+            mask = item.get("/SMask")
+            if isinstance(mask, Dictionary) and not isinstance(mask, Stream):
+                group = mask.get("/G")
+                if not isinstance(group, Stream) or _shows_words(group, None, 0) or not draws(group, group.get("/Resources"), 0):
                     return True
+            if item.get("/Type") == Name.Font or "/BaseFont" in item or "/FontDescriptor" in item or "/FontBBox" in item:
+                parts = [item.get(k) for k in ("/ToUnicode", "/Encoding", "/CIDToGIDMap", "/CIDSet", "/FontFile", "/FontFile2", "/FontFile3")]
+                known.update(one.objgen for one in parts if isinstance(one, Stream))
+                for shape in (item.get("/CharProcs") or {}).values():
+                    if not draws(shape, item.get("/Resources"), 0):
+                        return True
+        for item in every:
+            if not isinstance(item, Stream) or item.objgen in known:
+                continue
+            if "/FunctionType" in item or "/ShadingType" in item or item.get("/Subtype") == Name.XML or item.get("/Type") in (Name.XRef, Name.ObjStm):
+                continue
+            # A color profile says so itself.
+            if "/N" in item and item.read_bytes()[36:40] == b"acsp":
+                continue
+            return True
     return False
 
 
@@ -436,16 +505,21 @@ def untouched(before: bytes, after: bytes, boxes_by_page: dict[int, list[Box]]) 
                 == [one for one in _letters(new[i]) if _overlap(_middle(one[1]), boxes)]}
 
 
-def disturbed(before: bytes, after: bytes, boxes_by_page: dict[int, list[Box]]) -> set[int]:
-    """Pages where taking the words out moved or removed other letters, or left some of the chosen ones."""
+def disturbed(before: bytes, after: bytes, boxes_by_page: dict[int, list[Box]], unplaced: dict[int, str]) -> set[int]:
+    """Pages where taking the words out moved or removed other letters, or left some of the chosen ones.
+    `unplaced` has the letters of chosen words whose place is not known."""
     out: set[int] = set()
     with pdfium.PdfDocument(before) as old, pdfium.PdfDocument(after) as new:
-        for index, boxes in boxes_by_page.items():
-            first, second = _letters(old[index]), _letters(new[index])
-            stay = [one for one in first if not _overlap(_middle(one[1]), boxes)]
-            if len(stay) != len(second) or any(
-                    a[0] != b[0] or abs(a[1][0] - b[1][0]) > 1 or abs(a[1][1] - b[1][1]) > 1
-                    for a, b in zip(sorted(stay, key=_place), sorted(second, key=_place))):
+        for index in {*boxes_by_page, *unplaced}:
+            stay = sorted((one for one in _letters(old[index]) if not _overlap(_middle(one[1]), boxes_by_page.get(index, []))), key=_place)
+            left = sorted(_letters(new[index]), key=_place)
+            gone, at = [], 0
+            for one in stay:
+                if at < len(left) and one[0] == left[at][0] and abs(one[1][0] - left[at][1][0]) <= 1 and abs(one[1][1] - left[at][1][1]) <= 1:
+                    at += 1
+                else:
+                    gone.append(one[0])
+            if at < len(left) or sorted(gone) != sorted("".join(unplaced.get(index, "").split())):
                 out.add(index)
     return out
 
@@ -471,45 +545,89 @@ def _place(letter: tuple[str, Box]) -> tuple:
     return round(letter[1][1] / 2), round(letter[1][0]), letter[0]
 
 
-def lines_seen(page: Any, marks: list[tuple[str, Box]]) -> list[list[tuple[str, Box]]]:
+class Word(str):
+    """A word with the place of each of its letters."""
+    places: list[Box]
+    mark = False
+    #: Whether it is one letter, or was put together from form boxes of one letter.
+    single = False
+
+
+def _word(text: str, places: list[Box], mark: bool = False) -> Word:
+    word = Word(text)
+    word.places, word.mark = places, mark
+    return word
+
+
+def lines_seen(page: Any, marks: list[tuple[str, Box]]) -> list[list[tuple[Word, Box]]]:
     """Words of a page and of its marks, in the lines a person sees, whatever order the file draws them in.
-    A wide gap, such as between columns, starts a new line."""
+    A wide gap, such as between columns, starts a new line. Letters are read the way they are turned, and marks
+    also the way the page is."""
+    letters: dict[int, list[tuple[str, Box, Box]]] = {page.get_rotation() % 360: []}
     text = page.get_textpage()
-    words: list[tuple[str, Box, Box]] = []
-    fresh = True
     for i in range(text.count_chars()):
         code = pdfium_c.FPDFText_GetUnicode(text, i)
         tight = list(text.get_charbox(i))
-        full = list(text.get_charbox(i, loose=True))
         if code <= 32 or code == 0xA0 or tight[2] <= tight[0]:
-            fresh = True
             continue
-        high = max(1.0, full[3] - full[1])
-        if not fresh and abs(full[1] - words[-1][2][1]) < 0.3 * high and -0.5 * high < full[0] - words[-1][2][2] < 0.25 * high:
-            word, box, whole = words[-1]
-            words[-1] = (word + chr(code), _union(box, tight), _union(whole, full))
-        else:
-            words.append((chr(code), tight, full))
-        fresh = False
+        way = _way(text, i)
+        letters.setdefault(way, []).append((chr(code), tight, list(text.get_charbox(i, loose=True))))
     text.close()
-    words += [(word, box, box) for word, box in marks]
-    rows: list[list[tuple[str, Box, Box]]] = []
-    for one in sorted(words, key=lambda w: -(w[2][1] + w[2][3])):
-        middle = (one[2][1] + one[2][3]) / 2
-        row = next((r for r in rows[-3:] if abs(middle - (r[0][2][1] + r[0][2][3]) / 2) < 0.45 * min(one[2][3] - one[2][1], r[0][2][3] - r[0][2][1])), None)
+    if marks:
+        letters.setdefault(0, [])
+    # The boxes are also read by themselves: they may lie over print.
+    return [line for way, some in letters.items() for these in ([some, []] if some and marks else [some]) for line in _lines_seen(these, marks, way)]
+
+
+def _way(text: Any, index: int) -> int:
+    """How far a letter is turned to the left: 0, 90, 180 or 270."""
+    return round(-math.degrees(pdfium_c.FPDFText_GetCharAngle(text, index)) / 90) * 90 % 360
+
+
+def sideways(text: Any, index: int) -> bool:
+    return _way(text, index) in (90, 270)
+
+
+def _lines_seen(letters: list[tuple[str, Box, Box]], marks: list[tuple[str, Box]], way: int) -> list[list[tuple[Word, Box]]]:
+    def seen(box: Box) -> Box:
+        x0, y0, x1, y1 = box
+        return {90: [y0, -x1, y1, -x0], 180: [-x1, -y1, -x0, -y0], 270: [-y1, x0, -y0, x1]}.get(way, [x0, y0, x1, y1])
+
+    items = [(_word(ch, [tight]), seen(whole)) for ch, tight, whole in letters]
+    # A form box is blacked out whole, wherever in it the letters are.
+    items += [(_word(word, [box] * len(word), True), seen(box)) for word, box in marks]
+    rows: list[list[tuple[Word, Box]]] = []
+    for one in sorted(items, key=lambda w: -(w[1][1] + w[1][3])):
+        low, high = one[1][1], one[1][3]
+        row = next((r for r in reversed(rows[-6:]) if min(high, r[0][1][3]) - max(low, r[0][1][1]) > 0.6 * min(high - low, r[0][1][3] - r[0][1][1])), None)
         if row is None:
             rows.append([one])
         else:
             row.append(one)
-    out: list[list[tuple[str, Box]]] = []
+    out: list[list[tuple[Word, Box]]] = []
     for row in rows:
-        row.sort(key=lambda w: w[2][0])
-        end = None
-        for word, box, whole in row:
-            if end is None or whole[0] - end > MAX_GAP:
-                out.append([])
-            out[-1].append((word, box))
-            end = max(end or whole[2], whole[2])
+        row.sort(key=lambda w: w[1][0])
+        line: list[tuple[Word, Box]] = []
+        end = 0.0
+        for word, whole in row:
+            tall = whole[3] - whole[1]
+            last, before = line[-1] if line else (None, whole)
+            gap = whole[0] - before[2]
+            if last is None or whole[0] - end > MAX_GAP:
+                line = [(word, whole)]
+                out.append(line)
+                word.single = len(word) == 1
+            elif not word.mark and not last.mark and last.endswith(word) and abs(whole[2] - before[2]) < 0.15 * tall:
+                pass  # The same letter drawn twice, to look bold.
+            elif (not word.mark and not last.mark and -0.5 * tall < gap < 0.15 * tall) or (word.mark and last.mark and len(word) == 1 and last.single):
+                # Letters of one word, or one letter to a form box.
+                joined = _word(last + word, [*last.places, *word.places], word.mark)
+                joined.single = last.single
+                line[-1] = (joined, _union(before, whole))
+            else:
+                word.single = len(word) == 1
+                line.append((word, whole))
+            end = max(end, whole[2]) if last is not None and line[0][0] is not word else whole[2]
     return out
 
 
@@ -841,7 +959,7 @@ def find_in_lines(lines: list[list[tuple[str, Box]]], patterns: list[re.Pattern[
     text, spans = "", []
     for word, box, *_ in (item for line in lines for item in line):
         text += " " if text and not text.endswith("-") and not word.startswith("-") else ""
-        spans.append((len(text), len(text) + len(word), box))
+        spans.append((len(text), len(text) + len(word), box, word))
         text += word.translate(LOOKALIKES)
     out: list[tuple[str, list[Box]]] = []
     seen: list[tuple[int, int]] = []
@@ -849,21 +967,40 @@ def find_in_lines(lines: list[list[tuple[str, Box]]], patterns: list[re.Pattern[
     for start, end in every:
         if any(start < b and a < end for a, b in seen):
             continue
+        boxes = [piece for a, b, box, word in spans if a < end and start < b for piece in _piece(word, box, a, b, start, end)]
+        if wide_gap(text[start:end], boxes):
+            continue
         seen.append((start, end))
-        out.append((text[start:end], [_piece(box, a, b, start, end) for a, b, box in spans if a < end and start < b]))
+        out.append((text[start:end], boxes))
     return out
 
 
-def _piece(box: Box, a: int, b: int, start: int, end: int) -> Box:
-    """The part of a word's box that a match takes up, a little generously."""
+def _piece(word: str, box: Box, a: int, b: int, start: int, end: int) -> list[Box]:
+    """The part of a word's box that a match takes up, a little generously, or exactly where the letters' places are known."""
+    if isinstance(word, Word):
+        out: list[Box] = []
+        for place in word.places[max(start, a) - a:min(end, b) - a]:
+            if out and place != out[-1] and not word.mark:
+                out[-1] = _union(out[-1], place)
+            elif not out or place != out[-1]:
+                out.append(list(place))
+        return out
     if start <= a and b <= end:
-        return box
+        return [box]
     # Read sideways, a word is taller than it is wide: leave its box whole.
     if box[3] - box[1] > box[2] - box[0]:
-        return box
+        return [box]
     step = (box[2] - box[0]) / (b - a)
-    return [max(box[0], box[0] + (max(start, a) - a - 0.5) * step), box[1],
-            min(box[2], box[0] + (min(end, b) - a + 0.5) * step), box[3]]
+    return [[max(box[0], box[0] + (max(start, a) - a - 0.5) * step), box[1],
+             min(box[2], box[0] + (min(end, b) - a + 0.5) * step), box[3]]]
+
+
+def wide_gap(text: str, boxes: list[Box]) -> bool:
+    """Whether a match without dashes jumps over a gap as wide as the ones between columns: 125 | 10 | 2026."""
+    if "-" in text.translate(LOOKALIKES):
+        return False
+    return any(min(a[3], b[3]) - max(a[1], b[1]) > 0.5 * min(a[3] - a[1], b[3] - b[1]) and b[0] - a[2] > MAX_GAP
+               for a, b in zip(boxes, boxes[1:]))
 
 
 def place(lines: list[list[tuple]], matches: list[dict[str, Any]]) -> tuple[dict[str, list[Box]], set[str]]:
