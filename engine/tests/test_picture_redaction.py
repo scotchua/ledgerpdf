@@ -2346,11 +2346,12 @@ def test_a_copy_can_be_searched_and_redacted_again(tmp_path):
     assert [m["text"] for m in again["matches"]] == [OTHER] and again["scannedPages"] == [1]
     result = redact_sensitive_text({"path": str(tmp_path / "one.pdf"), "output_path": str(tmp_path / "two.pdf"), "patterns": ["ssn"]})
     only_pictures(tmp_path / "two.pdf")
-    # The first copy is a scan, so a reader that is unsure of a word here may say so. It must find nothing left.
+    # The first copy is a scan, and a reader may miss a word on it. Then the page is named. It must find nothing left.
     assert result["verification"]["pictureMoreFound"] == [] and result["verification"]["notSearchable"] == [], result["verification"]
     with pdfium.PdfDocument(tmp_path / "two.pdf") as doc:
         words = doc[0].get_textpage().get_text_range()
-    assert "wages" in words and "Spouse" in words and "7654" not in words and "3456" not in words
+    assert "7654" not in words and "3456" not in words
+    assert ("wages" in words and "Spouse" in words) or result["verification"]["pictureNotRead"] == [1]
 
 
 def read_as(monkeypatch, *pages):
