@@ -17,9 +17,9 @@ Versioning once a stable compatibility promise is published.
   so that copy has no links, bookmarks or attached files, and no searchable text
   until you run OCR on it. When OCR is available, scanned pages with a match are
   read before the words are blacked out, and every page with a match is read
-  afterwards. If a chosen number can still be read there, no copy is saved. If
-  another match turns up, the copy is saved but not reported as clean, and the
-  report names the page. It also names pictures that were never searched and scans
+  afterwards. If the chosen words can still be read there, no copy is saved. If
+  another match turns up, such as the same account number without its label, the
+  copy is saved but not reported as clean, and the report names the page. It also names pictures that were never searched and scans
   where some print could not be read. Other files keep their real text.
   **Redact a PDF copy**, where you draw the areas, was not affected.
 - **Redacting text now searches form boxes, stamps and notes.** Before, a number
@@ -41,6 +41,9 @@ Versioning once a stable compatibility promise is published.
 - Account numbers printed in groups, after words such as **Account No.**, or below
   that heading in a table are found, and so is the same number wherever else it
   stands without a label. So are SSNs and EINs in a list with commas and no spaces.
+- After a search for account numbers, the window names pages with other long
+  numbers that nothing calls an account number, and, after any search, pages with
+  stamps that are pictures, so that you can look at them.
 - Names are found with straight or curly apostrophes, with or without accents, with
   letters a font joins, hyphenated at the end of a line, or spaced out.
 - A file with a picture that is partly cropped or covered is rebuilt, because the

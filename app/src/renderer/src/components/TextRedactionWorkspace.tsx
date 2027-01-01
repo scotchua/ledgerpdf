@@ -25,7 +25,7 @@ function Warning({ children }: { children: ReactNode }): React.JSX.Element {
   )
 }
 
-function ScanWarnings({ scanned, notSearched, small }: Record<'scanned' | 'notSearched' | 'small', number[]>): React.JSX.Element {
+function ScanWarnings({ scanned, notSearched, small, stamps, numbers }: Record<'scanned' | 'notSearched' | 'small' | 'stamps' | 'numbers', number[]>): React.JSX.Element {
   return (
     <>
       {notSearched.length > 0 && (
@@ -33,6 +33,18 @@ function ScanWarnings({ scanned, notSearched, small }: Record<'scanned' | 'notSe
           Pictures or unusual lettering here could not be searched: <strong>{pageList(notSearched)}</strong>. If a page is only a
           picture, run OCR first and search again. If a picture sits beside typed text, look at it, and use Redact a copy
           to black out anything in it.
+        </Warning>
+      )}
+      {stamps.length > 0 && (
+        <Warning>
+          Stamps or marks here are pictures and were not searched: <strong>{pageList(stamps)}</strong>. Look at them, and use
+          Redact a copy to black out anything in them.
+        </Warning>
+      )}
+      {numbers.length > 0 && (
+        <Warning>
+          Long numbers here are not listed, because nothing says they are account numbers:{' '}
+          <strong>{pageList(numbers)}</strong>. If one should go, add it to the words to find and search again.
         </Warning>
       )}
       {small.length > 0 && (
@@ -73,7 +85,7 @@ export function TextRedactionWorkspace({
   const [matches, setMatches] = useState<TextRedactionMatch[]>([])
   const [selectedIds, setSelectedIds] = useState<string[]>([])
   const [result, setResult] = useState<TextRedactionApplyResult | null>(null)
-  const [scans, setScans] = useState<Record<'scanned' | 'notSearched' | 'small', number[]>>({ scanned: [], notSearched: [], small: [] })
+  const [scans, setScans] = useState<Record<'scanned' | 'notSearched' | 'small' | 'stamps' | 'numbers', number[]>>({ scanned: [], notSearched: [], small: [], stamps: [], numbers: [] })
   const [recheckNotSearched, setRecheckNotSearched] = useState<number[]>([])
   const [offPage, setOffPage] = useState(false)
   const [recheckMatches, setRecheckMatches] = useState<number | null>(null)
@@ -125,7 +137,9 @@ export function TextRedactionWorkspace({
       setScans({
         scanned: preview.scannedPages ?? [],
         notSearched: preview.pagesNotSearched ?? [],
-        small: preview.smallPicturesNotSearched ?? []
+        small: preview.smallPicturesNotSearched ?? [],
+        stamps: preview.stampsNotSearched ?? [],
+        numbers: preview.numbersToCheck ?? []
       })
       setOffPage(Object.entries(preview.nonStreamHits).some(([kind, hits]) => kind !== 'attachmentsNotChecked' && hits.length > 0))
       setSelectedIds(preview.matches.map((m) => m.matchId))
@@ -283,7 +297,7 @@ export function TextRedactionWorkspace({
                   copy, which leaves all of those out.
                 </Warning>
               )}
-              <ScanWarnings scanned={scans.scanned} notSearched={scans.notSearched} small={scans.small} />
+              <ScanWarnings scanned={scans.scanned} notSearched={scans.notSearched} small={scans.small} stamps={scans.stamps} numbers={scans.numbers} />
               {matches.length === 0 ? (
                 <p>No matching sensitive text found.</p>
               ) : (
@@ -353,6 +367,8 @@ export function TextRedactionWorkspace({
                 scanned={result.scannedPages ?? []}
                 notSearched={result.verification.pagesNotSearched ?? []}
                 small={result.smallPicturesNotSearched ?? []}
+                stamps={[]}
+                numbers={result.numbersToCheck ?? []}
               />
               {!!result.verification.secondLookSkipped?.length && (
                 <p>

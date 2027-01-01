@@ -375,6 +375,8 @@ const api = {
     scannedPages?: number[]
     pagesNotSearched?: number[]
     smallPicturesNotSearched?: number[]
+    stampsNotSearched?: number[]
+    numbersToCheck?: number[]
   }> => ipcRenderer.invoke('redact:preview_text', req),
   textRedactSave: (req: {
     path: string

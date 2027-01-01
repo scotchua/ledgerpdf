@@ -1868,3 +1868,127 @@ def test_numbers_far_apart_are_not_one(tmp_path, reader, parts):
 def test_a_search_for_the_end_of_a_page_ends(tmp_path, reader):
     src = pdf(tmp_path / "end.pdf", typed((72, 92, "Nothing here")))
     assert search_sensitive_text({"path": src, "regexes": ["$", r"\b"]})["matchCount"] == 0
+
+
+@pytest.mark.parametrize("line", ["Refs 987654321,123456789", "Refs 123456789,987654321", "123456789."])
+def test_a_known_account_number_in_a_list(tmp_path, reader, line):
+    src = pdf(tmp_path / "list.pdf", typed((72, 92, "Account No. 123456789"), (72, 300, line)))
+    result = redact(src, tmp_path / "out.pdf", patterns=["account"])
+    assert result["redactedMatchCount"] == 2 and "123456789" not in layer_text(tmp_path / "out.pdf")
+
+
+@pytest.mark.parametrize("beside", [120, 132, 200])
+@pytest.mark.parametrize("rows", [("12345678", "98765432"), ("123456 7890", "2345 678901")])
+def test_account_columns_beside_a_balance(tmp_path, reader, beside, rows):
+    words = [(50, 92, "Account No."), (beside + 10, 92, "Balance")]
+    for i, number in enumerate(rows):
+        words += [(50, 108 + 16 * i, number), (beside + 10, 108 + 16 * i, f"${200 + i}")]
+    src = pdf(tmp_path / "beside.pdf", typed((72, 40, "ACCT 888888"), *words))
+    result = redact(src, tmp_path / "out.pdf", patterns=["account"])
+    left = layer_text(tmp_path / "out.pdf")
+    assert result["redactedMatchCount"] == 3 and "$200" in left and "$201" in left and not any(n[-4:] in left for n in rows)
+
+
+def test_a_longer_first_group_in_a_comment(tmp_path, reader):
+    src = pdf(tmp_path / "group.pdf", typed((72, 92, "Nothing here")))
+    one_comment(src, Contents="Account No. 123456 7890, due 2026")
+    redact(src, tmp_path / "out.pdf", patterns=["account"])
+    with pikepdf.open(tmp_path / "out.pdf") as doc:
+        assert str(doc.pages[0].Annots[0].Contents) == "[REDACTED], due 2026"
+
+
+def test_account_numbers_in_form_boxes_below_a_heading(tmp_path, reader):
+    src = pdf(tmp_path / "boxes.pdf", typed((72, 40, "ACCT 888888"), (72, 92, "Account No."), (220, 92, "Balance"), (220, 112, "$200"), (220, 136, "$500")))
+    with_fields(src, lambda doc: [field(doc, v, (72, HIGH - y, 180, HIGH - y + 16), V=v) for v, y in (("12345678", 114), ("98765432", 138))])
+    found = search_sensitive_text({"path": src, "patterns": ["account"]})["matches"]
+    assert {"12345678", "98765432"} <= {m["text"] for m in found}
+
+
+def test_a_status_box_as_near_as_the_groups(tmp_path, reader):
+    digits = OTHER.replace("-", "")
+    src = pdf(tmp_path / "status.pdf", typed((72, 92, SSN)))
+    with_fields(src, lambda doc: [field(doc, d, (72 + 20 * i, 400, 86 + 20 * i, 418), V=d) for i, d in enumerate(digits)]
+                + [field(doc, "1", (72 + 160 + 28, 400, 72 + 160 + 42, 418), V="1")])
+    found = search_sensitive_text({"path": src, "patterns": ["ssn"]})["matches"]
+    assert digits in [picture_redaction.squeezed(m["text"]) for m in found]
+
+
+def test_an_account_table_on_a_scan_read_only_afterwards(tmp_path, monkeypatch):
+    table = [(50, 92, "Account No."), (200, 92, "Balance"), (50, 108, "12345678"), (200, 108, "$900")]
+    words = [[("Account", [50, 696, 92, 706], True), ("No.", [95, 696, 112, 706], True), ("Balance", [200, 696, 240, 706], True)],
+             [("12345678", [50, 680, 100, 690], True), ("$900", [200, 680, 225, 690], True)]]
+    monkeypatch.setattr(picture_redaction, "read_page", lambda data, index, turned=None: words if index == 1 else [])
+    sheet = scan(table)
+
+    def make(c):
+        c.drawImage(ImageReader(sheet), 0, 0, 612, 792)
+        text = c.beginText(50, 696)
+        text.setTextRenderMode(3)
+        text.textLine("Statement")
+        c.drawText(text)
+        c.showPage()
+    src = pdf(tmp_path / "late.pdf", typed((72, 92, "Account No. 888888")), make)
+    result = redact(src, tmp_path / "out.pdf", patterns=["account"])
+    assert result["verification"]["pictureMoreFound"] == [2] and result["verification"]["verified"] is False
+
+
+def test_short_pieces_for_screen_readers():
+    assert text_redaction._in_pieces(["56", "12-", "SSN 900-", "34"], picture_redaction.squeezed(SSN))
+
+
+def test_an_unchecked_comment_keeps_the_number_chosen_on_the_page(tmp_path, reader):
+    src = pdf(tmp_path / "keep.pdf", typed((72, 92, "Ref 123456789 end")))
+    one_comment(src, Contents="Account No. 123456789")
+    found = search_sensitive_text({"path": src, "patterns": ["account"]})["matches"]
+    result = redact(src, tmp_path / "out.pdf", patterns=["account"], approved_match_ids=[m["matchId"] for m in found if not m.get("noteOnly")])
+    with pikepdf.open(tmp_path / "out.pdf") as doc:
+        assert result["rebuilt"] is False and str(doc.pages[0].Annots[0].Contents) == "Account No. 123456789"
+    assert "123456789" not in layer_text(tmp_path / "out.pdf")
+
+
+def test_the_next_line_of_another_column_stays(tmp_path, reader):
+    src = pdf(tmp_path / "column2.pdf", typed((400, 92, "ACCT 1234 5678"), (50, 106, "2026 Total")))
+    redact(src, tmp_path / "out.pdf", patterns=["account"])
+    assert "2026 Total" in layer_text(tmp_path / "out.pdf")
+
+
+def test_a_number_that_runs_on_to_the_next_line_of_its_paragraph(tmp_path, reader):
+    src = pdf(tmp_path / "wraps.pdf", typed((72, 92, "Please pay from the account we have on file, which is ACCT 1234 5678"), (72, 106, "9012 before May")))
+    redact(src, tmp_path / "out.pdf", patterns=["account"])
+    left = layer_text(tmp_path / "out.pdf")
+    assert "9012" not in left and "before May" in left
+
+
+def test_an_empty_match_does_not_black_out_a_form_box(tmp_path, reader):
+    src = pdf(tmp_path / "empty.pdf", typed((72, 92, SSN)))
+    with_fields(src, lambda doc: [field(doc, "200.00", (72, 400, 200, 420), V="200.00")])
+    found = search_sensitive_text({"path": src, "patterns": ["ssn"], "regexes": ["$"]})["matches"]
+    assert [m["text"] for m in found] == [SSN]
+
+
+def test_pages_a_person_should_look_at_are_named(tmp_path, reader):
+    src = pdf(tmp_path / "look.pdf", typed((72, 92, "ACCT 888888")), typed((72, 92, "Ref 55512345")),
+              typed((72, 92, "Paid 1,234,567.89 on 12-31-2026, call 907-555-0100, ZIP 99901-1234")))
+    found = search_sensitive_text({"path": src, "patterns": ["account"]})
+    assert found["numbersToCheck"] == [2] and found["stampsNotSearched"] == []
+    assert redact(src, tmp_path / "out.pdf", patterns=["account"])["numbersToCheck"] == [2]
+    assert search_sensitive_text({"path": src, "patterns": ["ssn"]})["numbersToCheck"] == []
+
+
+def test_a_picture_stamp_is_named_without_any_match(tmp_path, reader):
+    src = pdf(tmp_path / "stamp.pdf", typed((72, 92, "Nothing here")))
+    with pikepdf.open(src, allow_overwriting_input=True) as doc:
+        look = doc.make_stream(b"q 200 0 0 40 0 0 cm /I Do Q", Type=Name.XObject, Subtype=Name.Form, BBox=[0, 0, 200, 40],
+                               Resources=pikepdf.Dictionary(XObject=pikepdf.Dictionary(I=image_stream(doc, scan([(72, 92, SSN)]).convert("L")))))
+        doc.pages[0].Annots = pikepdf.Array([doc.make_indirect(pikepdf.Dictionary(
+            Type=Name.Annot, Subtype=Name.Stamp, Rect=[72, 400, 272, 440], F=4, AP=pikepdf.Dictionary(N=look)))])
+        doc.save(src)
+    found = search_sensitive_text({"path": src, "patterns": ["ssn"]})
+    assert found["matchCount"] == 0 and found["stampsNotSearched"] == [1]
+
+
+def test_a_year_below_an_account_number_in_groups(tmp_path, reader):
+    src = pdf(tmp_path / "year.pdf", typed((72, 92, "Acct # 7572 5289"), (72, 106, "2026 Total"), (72, 300, "Ref 75725289 end")))
+    result = redact(src, tmp_path / "out.pdf", patterns=["account"])
+    left = layer_text(tmp_path / "out.pdf")
+    assert result["redactedMatchCount"] == 2 and "2026 Total" in left and "5289" not in left

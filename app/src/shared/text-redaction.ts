@@ -19,6 +19,10 @@ export interface TextRedactionSearchResult {
   smallPicturesNotSearched?: number[]
   /** Pages with a picture whose words were not read, so it was not searched. */
   pagesNotSearched?: number[]
+  /** Pages with a stamp or form box that is a picture. It was not searched. */
+  stampsNotSearched?: number[]
+  /** Pages with a long number that an account search did not list, because nothing calls it an account number. */
+  numbersToCheck?: number[]
 }
 
 export interface TextRedactionApplyResult {
@@ -34,6 +38,7 @@ export interface TextRedactionApplyResult {
   rebuilt?: boolean
   smallPicturesNotSearched?: number[]
   scannedPages?: number[]
+  numbersToCheck?: number[]
   /** Files attached to the source. None of them go into the copy. */
   attachmentsRemoved?: number
   /** Comments and marks in the source that a rebuilt copy does not have as comments. */

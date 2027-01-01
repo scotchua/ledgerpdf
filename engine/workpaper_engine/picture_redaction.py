@@ -48,7 +48,7 @@ JOINED = {"ffi": ("\ufb03", "\ufb00i", "f\ufb01"), "ffl": ("\ufb04", "\ufb00l", 
 COMPARE_SCALE = 1.5
 MAX_PICTURES_COMPARED = 500
 #: Shades of gray, of 255, that count as something to see in a picture.
-FAINT = 4
+FAINT = 0.5
 #: An amount, a date or a short number.
 PLAIN_NUMBER = re.compile(r"^(?:[($-]*\d{1,3}(?:,\d{3})*(?:\.\d\d)?\)?%?|\d{1,2}/\d{1,2}/\d{2,4}|\d{1,4})$")
 #: A word read with less confidence than this, out of 100, is not relied on.
@@ -327,8 +327,7 @@ def _partly_hidden(image: Any, ctm: tuple[float, ...], page: Any, frame: Box) ->
         if ((detail > FAINT) & (changed > 0.5 * detail)).sum() >= 2:
             return True
         if isinstance(image, Stream) and ("/SMask" in image or "/Mask" in image):
-            # What is under the mask may be leftover noise. The mask itself is exact.
-            under = [(_drawn_alone(image, ctm, frame, False), 16)]
+            under = [(_drawn_alone(image, ctm, frame, False), FAINT)]
             for key in ("/SMask", "/Mask"):
                 if isinstance(image.get(key), Stream):
                     under.append((_drawn_alone(image.get(key), ctm, frame, False), FAINT))
@@ -744,7 +743,7 @@ def _lines_seen(letters: list[tuple[str, Box, Box]], marks: list[tuple[str, Box]
                 word.single = len(word) == 1
             elif not word.mark and not last.mark and last.endswith(word) and abs(whole[2] - before[2]) < 0.15 * tall:
                 pass  # The same letter drawn twice, to look bold.
-            elif (not word.mark and not last.mark and -0.5 * tall < gap < 0.15 * tall) or (
+            elif (not word.mark and not last.mark and -0.5 * tall < gap < 0.15 * tall and word != "$") or (
                     word.mark and last.mark and len(word) == 1 and last.single and gap < 2 * usual + 4):
                 # Letters of one word, or one letter to a form box.
                 joined = _word(last + word, [*last.places, *word.places], word.mark)
@@ -754,6 +753,19 @@ def _lines_seen(letters: list[tuple[str, Box, Box]], marks: list[tuple[str, Box]
                 word.single = len(word) == 1
                 line.append((word, whole))
             end = max(end, whole[2]) if last is not None and line[0][0] is not word else whole[2]
+    return out
+
+
+def box_parts(lines: list[list[tuple[Word, Box]]]) -> list[list[tuple[Word, Box]]]:
+    """Numbers over form boxes, taken apart at each gap wider than the rest. A box that stands beside a number, such as
+    a count of dependents, is not part of it, but may be as near as its own groups are."""
+    out = []
+    for word, box in (item for line in lines for item in line):
+        if not word.mark or not word.single or len(word) < 7:
+            continue
+        gaps = [max(b[0] - a[2], a[0] - b[2], b[1] - a[3], a[1] - b[3]) for a, b in zip(word.places, word.places[1:])]
+        for at in (i + 1 for i, gap in enumerate(gaps) if gap > min(gaps) + 1):
+            out += [[(_word(word[a:b], word.places[a:b], True), _around(word.places[a:b]))] for a, b in ((0, at), (at, len(word)))]
     return out
 
 
@@ -1127,7 +1139,11 @@ def find_in_lines(lines: list[list[tuple[str, Box]]], patterns: list[re.Pattern[
 
 def under_labels(lines: list[list[tuple]], number: re.Pattern[str]) -> list[tuple[str, list[Box]]]:
     """Account numbers below the heading of their column, as in a table: the lines between hold other columns."""
-    words = [(str(word).translate(LOOKALIKES), word, box) for line in lines for word, box, *_ in line]
+    words: list[tuple[str, str, Box]] = []
+    for word, box, *_ in (item for line in lines for item in line):
+        # Form boxes are read with the print around them and once more by themselves.
+        if not getattr(word, "mark", False) or not any(w[1] == word and w[2] == box for w in words):
+            words.append((str(word).translate(LOOKALIKES), word, box))
     out: list[tuple[str, list[Box]]] = []
     for line in lines:
         names = [(str(word).translate(LOOKALIKES), box) for word, box, *_ in line]
@@ -1145,19 +1161,27 @@ def under_labels(lines: list[list[tuple]], number: re.Pattern[str]) -> list[tupl
             low = box[1]
             for middle in sorted({(b[1] + b[3]) / 2 for _, _, b in words if (b[1] + b[3]) / 2 < box[1]}, reverse=True):
                 row = sorted((w for w in words if w[2][1] < middle < w[2][3] and (w[2][1] + w[2][3]) / 2 < box[1]), key=lambda w: w[2][0])
-                inside = [k for k, w in enumerate(row) if w[2][0] < box[2] + tall and box[0] - tall < w[2][2]]
+                inside = [w for w in row if w[2][0] < box[2] + tall and box[0] - tall < w[2][2]]
                 if not inside:
                     continue
-                if low - max(row[k][2][3] for k in inside) > 3 * tall:
+                if low - max(w[2][3] for w in inside) > 3 * tall:
                     break
-                first, last = inside[0], inside[-1]
-                while first > 0 and row[first - 1][0].isdigit() and row[first][2][0] - row[first - 1][2][2] < 0.6 * tall:
-                    first -= 1
-                while last + 1 < len(row) and row[last + 1][0].isdigit() and row[last + 1][2][0] - row[last][2][2] < 0.6 * tall:
-                    last += 1
-                some = row[first:last + 1]
+                # The cells of the row: numbers in groups stay together, and anything else or a gap starts another.
+                cells: list[list[tuple[str, str, Box]]] = []
+                for w in row:
+                    near = cells and w[2][0] - cells[-1][-1][2][2] < 0.6 * tall and all(re.fullmatch(r"[A-Z]{0,3}-?[\d-]+", v[0], re.IGNORECASE) for v in (cells[-1][-1], w))
+                    if near:
+                        cells[-1].append(w)
+                    else:
+                        cells.append([w])
+                fitting = [(min(c[-1][2][2], box[2]) - max(c[0][2][0], box[0]), k) for k, c in enumerate(cells)
+                           if number.fullmatch(" ".join(w[0] for w in c))]
+                overlap, best = max(fitting, default=(-math.inf, 0))
+                if overlap <= -tall:
+                    continue
+                some = cells[best]
                 text = " ".join(w[0] for w in some)
-                if number.fullmatch(text) and not re.fullmatch(r"\d{1,2}-\d{1,2}-\d{2,4}|\d{4}-\d{2}-\d{2}", text):
+                if not re.fullmatch(r"\d{1,2}-\d{1,2}-\d{2,4}|\d{4}-\d{2}-\d{2}", text):
                     found = (text, [piece for w in some for piece in _piece(w[1], w[2], 0, len(w[1]), 0, len(w[1]))])
                     out += [found] if found not in out else []
                     low = min(w[2][1] for w in some)
@@ -1188,10 +1212,10 @@ def _piece(word: str, box: Box, a: int, b: int, start: int, end: int) -> list[Bo
              min(box[2], box[0] + (min(end, b) - a + 0.5) * step), box[3]]]
 
 
-def _held(text: str, at: list[tuple[int, int, Box]]) -> int:
+def _held(text: str, at: list[tuple[int, int, Box]], before: list[tuple[int, int, Box]]) -> int:
     """How much of a match stands together on the page. Numbers of three columns, or far down the page, are not one
     number: 125 | 10 | 2026. Each piece has its start, its length and its place. A label such as Account No. may stand
-    well to the left of its number."""
+    well to the left of its number. What stands before the match says where its line starts."""
     dashed = "-" in text.translate(LOOKALIKES)
     label = re.match(r"[^\W\d]", text) is not None
     first = next((i for i, ch in enumerate(text) if ch.isdigit()), 0)
@@ -1201,6 +1225,9 @@ def _held(text: str, at: list[tuple[int, int, Box]]) -> int:
                     for (_, _, a), (_, _, b) in zip(at, at[1:]))
     turned = [(s, [b[1], b[0], b[3], b[2]] if votes > 0 else b) for s, _, b in at]
     breaks = []
+    # Groups of digits stand near each other. Single digits may be in boxes.
+    groups = max((len(run) for run in re.findall(r"\d+", text)), default=0) > 1
+    row = [[b[1], b[0], b[3], b[2]] if votes > 0 else b for _, _, b in before]
     steps = [(a, b) for (_, a), (_, b) in zip(turned, turned[1:]) if min(a[3], b[3]) - max(a[1], b[1]) > 0.5 * min(a[3] - a[1], b[3] - b[1])]
     back = sum(1 if b[0] > a[0] else -1 for a, b in steps) < 0
     for (_, a), (start, b) in zip(turned, turned[1:]):
@@ -1210,11 +1237,19 @@ def _held(text: str, at: list[tuple[int, int, Box]]) -> int:
         if label and start <= first:
             apart = not same_line and max(b[1] - a[3], a[1] - b[3]) > 2 * tall
         elif same_line:
-            apart = gap > MAX_GAP * (2 if dashed else 1)
+            apart = gap > (max(24.0, 3 * tall) if label and groups else MAX_GAP * (2 if dashed else 1))
         else:
             breaks.append(start)
             # It starts again at the other side, not farther along.
             apart = max(b[1] - a[3], a[1] - b[3]) > 2 * tall or (b[2] < a[0] if back else b[0] > a[2])
+            if not apart and not back and not text[:start].rstrip().translate(LOOKALIKES).endswith("-"):
+                # A line that runs on starts near where the line above it started.
+                left = min(p[0] for _, p in turned if min(a[3], p[3]) > max(a[1], p[1]))
+                for p in reversed(row):
+                    if min(a[3], p[3]) > max(a[1], p[1]) and p[0] < left and left - p[2] < MAX_GAP:
+                        left = p[0]
+                # A year at the start of the next line is a year.
+                apart = left - b[0] > 72 or (label and sum(ch.isdigit() for ch in text[:start]) >= 6 and re.match(r"(?:19|20)\d\d(?!\d)", text[start:]) is not None)
         if apart:
             return start
     # A number may run on to the next line. Over three lines it is a column of numbers.
@@ -1229,7 +1264,7 @@ def held_matches(rx: re.Pattern[str], text: str, places: Any) -> Iterable[tuple[
         if end == start:
             at = end + 1
             continue
-        cut = start + _held(text[start:end], places(start, end))
+        cut = start + _held(text[start:end], places(start, end), places(max(0, start - 200), start))
         if cut < end:
             yield start, end, False
             shorter = rx.match(text, start, cut)

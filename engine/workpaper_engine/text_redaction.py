@@ -54,7 +54,8 @@ from .pdf_snapshot import read_pdf_snapshot
 
 _ACCOUNT = r"\b(?:ACCOUNT|ACCT|ACC|A/C)\.?\s*(?:NUMBER|NUM|NBR|NO)?[-.#:\s]*"
 #: The number itself: in one piece or with dashes, or in groups as on a statement. It may start with letters, as Z12-345678.
-_ACCOUNT_NUMBER = (r"(?:[A-Z]{1,3}-?(?=\d))?(?:(?=(?:-?\d){6,20}(?![\d-]|[.,]\d))\d+(?:-\d+)*|"
+_ACCOUNT_NUMBER = (r"(?:[A-Z]{1,3}-?(?=\d))?(?:(?=(?:[ -]?\d){8,20}(?!\d))\d{6,12}(?:[ -](?!(?:19|20)\d\d(?!\d))\d{2,8})+(?![.,/]?\d)|"
+                   r"(?=(?:-?\d){6,20}(?!\d|-\d|\.\d|,\d{1,3}(?!\d)))\d+(?:-\d+)*|"
                    r"(?=(?:[ -]?\d){6,20}(?!\d))\d{2,5}(?:[ -]\d{2,12})+(?![.,]?\d))")
 BUILTIN_PATTERNS: dict[str, re.Pattern[str]] = {
     # Also one digit to a box, as tax forms print them.
@@ -414,12 +415,13 @@ def _inline_words(drawing: Any) -> list[tuple[str, str]] | None:
 
 def _in_pieces(texts: list[str], wanted: str) -> bool:
     """Whether words for screen readers could hold a removed number in pieces. They may be stored in any order."""
-    if sum(ch.isdigit() for ch in wanted) < 6:
+    digits = "".join(ch for ch in wanted if ch.isdigit())
+    if len(digits) < 6:
         return False
-    parts = [part for part in map(picture_redaction.squeezed, texts) if any(ch.isdigit() for ch in part)]
-    if any(run.isdigit() and run in part for part in parts for run in (wanted[i:i + 4] for i in range(len(wanted) - 3))):
+    parts = [run for text in texts for run in re.findall(r"\d+", picture_redaction.squeezed(text))]
+    if any(digits[i:i + 4] in part for part in parts for i in range(len(digits) - 3)):
         return True
-    return not Counter(ch for ch in wanted if ch.isdigit()) - Counter("".join(part for part in parts if part in wanted))
+    return not Counter(digits) - Counter("".join(part for part in parts if part in digits))
 
 
 def _spoken(words: list[tuple[str, str]]) -> list[str]:
@@ -1422,8 +1424,9 @@ def _verify_partial_occurrences(
         second_name = "pypdf"
 
     for t in dup_texts:
+        # Also where the same account number stays with its label.
         expected_remaining = sum(
-            1 for m in all_matches if m["text"] == t and m["matchId"] not in all_selected_ids
+            1 for m in all_matches if (m["text"] == t or t in m["text"]) and m["matchId"] not in all_selected_ids
         )
         t_norm = " ".join(t.split())
         c1 = pdfium_joined.count(t_norm)
@@ -1546,7 +1549,7 @@ def _mark_matches(marks: list[dict[str, Any]], source_sha: str, matchers: list[t
     for mark in shown:
         for which, text in enumerate((*mark["values"], mark["letters"], mark["text"], re.sub(r"\s+", "", mark["letters"] or mark["text"]))):
             for label, rx in matchers:
-                for m in rx.finditer(text.translate(LOOKALIKES)):
+                for m in (m for m in rx.finditer(text.translate(LOOKALIKES)) if m.group(0).strip()):
                     add(label, m.group(0), [mark], (which, m.start(), m.end()) if which < len(mark["values"]) else None)
     return out
 
@@ -1568,7 +1571,7 @@ def _seen_matches(
             in_boxes = [box for _, box in typed]
             lines = picture_redaction.lines_seen(doc[page], typed)
             # Each line, and then all of them for a number that runs on to the next line.
-            for some in [*([line] for line in lines), lines]:
+            for some in [*([line] for line in lines + picture_redaction.box_parts(lines)), lines]:
                 for label, rx in _in_lines(matchers):
                     columns = picture_redaction.under_labels(lines, ACCOUNT_ALONE) if label == "pattern:account" and some is lines else []
                     for text, boxes in picture_redaction.find_in_lines(some, [rx] if label != "pattern:account" else [rx, SPLIT_ACCOUNT]) + columns:
@@ -1671,11 +1674,13 @@ def _every_match(
     """All matches, and the search that finds them. An account number is found by its label first, and then wherever
     else it stands without one, such as in the title of the file or on the next page."""
     matches = _all_matches(data, digest, matchers, scanned)
-    numbers = sorted({re.sub(r"[\s-]", "", n) for n in map(_bare, matches) if n}, key=lambda n: (-len(n), n))
+    # Without its last groups too: those may be another number on the next line.
+    parts = {"".join(re.split(r"[\s-]+", n)[:k]) for n in map(_bare, matches) for k in range(1, len(re.split(r"[\s-]+", n)) + 1)}
+    numbers = sorted({n for n in parts if sum(ch.isdigit() for ch in n) >= 6}, key=lambda n: (-len(n), n))
     if not numbers:
         return matches, matchers
     alone = "|".join("[ -]?".join(re.escape(ch) for ch in n) for n in numbers)
-    wider = re.compile(rf"{_ACCOUNT}{_ACCOUNT_NUMBER}|(?<![0-9])(?<![0-9][.,])(?:{alone})(?![0-9]|[.,][0-9])", re.IGNORECASE)
+    wider = re.compile(rf"{_ACCOUNT}{_ACCOUNT_NUMBER}|(?<![0-9])(?<![0-9]\.)(?:{alone})(?![0-9]|\.[0-9])", re.IGNORECASE)
     matchers = [(label, wider if label == "pattern:account" else rx) for label, rx in matchers]
     matches = _all_matches(data, digest, matchers, scanned)
     squeezed = picture_redaction.squeezed
@@ -1687,6 +1692,33 @@ def _every_match(
             and all(_covered(b, o["boxesPdfPt"]) for b in m["boxesPdfPt"]) for o in matches if o["matcher"] == "pattern:account")
 
     return [m for m in matches if not twice(m)], matchers
+
+
+#: Six digits or more that are no amount, date, phone number or ZIP code.
+_LONG_NUMBER = re.compile(r"(?<![\d$])(?<!\d[.,/-])(?!\d{1,2}-\d{1,2}-\d{2,4}(?!\d)|\d{4}-\d\d-\d\d(?!\d)|(?:1-)?\d{3}-\d{3}-\d{4}(?!\d)|\d{5}-\d{4}(?!\d))"
+                          r"(?:\d{6,20}|\d(?:-?\d){5,19}|\d{3,6}(?: \d{3,6}){1,4})(?![\d/]|[.,-]\d)")
+
+
+def _numbers_to_check(data: bytes, matches: list[dict[str, Any]], matchers: list[tuple[str, re.Pattern[str]]]) -> list[int]:
+    """Pages with a long number that an account search did not list. Nothing on the page calls it an account number,
+    so only a person can say whether it is one."""
+    if not any(label == "pattern:account" for label, _ in matchers):
+        return []
+    out = []
+    with pdfium.PdfDocument(data) as doc:
+        marks = [m for m in _marks(data) if m["field"] and m["values"] and not m["hidden"]]
+        for page in range(len(doc)):
+            listed = [b for m in matches if m["pageIndex"] == page for b in m["boxesPdfPt"]]
+            lines = picture_redaction.lines_seen(doc[page], [(m["letters"] or m["values"][0], m["box"]) for m in marks if m["page"] == page])
+            if any(not all(_covered(b, listed) for b in boxes) for line in lines for _, boxes in picture_redaction.find_in_lines([line], [_LONG_NUMBER])):
+                out.append(page + 1)
+    return out
+
+
+def _to_look_at(data: bytes, matches: list[dict[str, Any]], matchers: list[tuple[str, re.Pattern[str]]]) -> dict[str, list[int]]:
+    """Pages with something the search could not decide about, for a person to look at."""
+    return {"stampsNotSearched": sorted({m["page"] + 1 for m in _marks(data) if m["picture"] and not m["hidden"]}),
+            "numbersToCheck": _numbers_to_check(data, matches, matchers)}
 
 
 def _all_matches(data: bytes, digest: str, matchers: list[tuple[str, re.Pattern[str]]], scanned: list[int]) -> list[dict[str, Any]]:
@@ -1732,6 +1764,7 @@ def search_sensitive_text(command: dict[str, Any]) -> dict[str, Any]:
             raise TextRedactionRefusal("SIGNED_PDF", "Signed PDFs cannot be redacted without breaking signatures.")
         scans = _scans(pdf, data)
         matches, matchers = _every_match(data, digest, matchers, scans["scannedPages"])
+        scans |= _to_look_at(data, matches, matchers)
         extra = _scan_non_stream_targets(pdf, matchers)
     return {
         "source_sha256": digest,
@@ -2016,6 +2049,14 @@ def _clean_note(note: Any, spans: list[tuple[int, int, int]]) -> bool:
     return done == set(chosen)
 
 
+def _in_columns(lines: list[list[tuple]], matchers: list[tuple[str, re.Pattern[str]]], hits: list[tuple[str, list[list[float]]]]) -> list[tuple[str, list[list[float]]]]:
+    """Account numbers below a heading that are not among these matches."""
+    if not any(label == "pattern:account" for label, _ in matchers):
+        return []
+    return [(text, boxes) for text, boxes in picture_redaction.under_labels(lines, ACCOUNT_ALONE)
+            if not any(picture_redaction.squeezed(text) in picture_redaction.squeezed(t) and all(_covered(b, bs) for b in boxes) for t, bs in hits)]
+
+
 def _last_look(
     candidate: bytes, pages: list[int], unselected: list[dict[str, Any]], matchers: list[tuple[str, re.Pattern[str]]], deadline: float,
     ways: dict[int, int],
@@ -2033,8 +2074,7 @@ def _last_look(
         hits: list[tuple[str, list[list[float]]]] = []
         for line in lines or []:
             hits += picture_redaction.find_in_lines([[w for w in line if w[2]]], [rx for _, rx in matchers])
-        if any(label == "pattern:account" for label, _ in matchers):
-            hits += [hit for hit in picture_redaction.under_labels([[w for w in line if w[2]] for line in lines or []], ACCOUNT_ALONE) if hit not in hits]
+        hits += _in_columns([[w for w in line if w[2]] for line in lines or []], matchers, hits)
         for text, _ in hits:
             own = next((s for s in staying if squeezed(text) in s), None)
             if own is not None:
@@ -2070,9 +2110,10 @@ def _check_pictures(
         removed = {squeezed(m["text"]): m["text"] for m in selected_by_page.get(index, []) if squeezed(m["text"])}
         staying = [m for m in unselected if m["pageIndex"] == index]
         left_over = []
-        for text, boxes in picture_redaction.find_in_lines(
-                # Where the file gives the exact place, only the search itself counts: other words may be spelled alike.
-                lines, ([picture_redaction.loose(t) for t in removed.values()] if index in estimated else []) + [rx for _, rx in matchers + _misread(matchers)]):
+        hits = picture_redaction.find_in_lines(
+            # Where the file gives the exact place, only the search itself counts: other words may be spelled alike.
+            lines, ([picture_redaction.loose(t) for t in removed.values()] if index in estimated else []) + [rx for _, rx in matchers + _misread(matchers)])
+        for text, boxes in hits + _in_columns(lines, matchers, hits):
             near = [[b[0], b[1] - (b[3] - b[1]) / 2, b[2], b[3] + (b[3] - b[1]) / 2] for b in boxes]
             own = next((m for m in staying if squeezed(m["text"]) == squeezed(text)
                         and all(picture_redaction._overlap(b, seen.get(m["matchId"], m["boxesPdfPt"])) for b in near)), None)
@@ -2120,6 +2161,7 @@ def redact_sensitive_text(command: dict[str, Any], mode: str = "apply") -> dict[
             raise TextRedactionRefusal("SIGNED_PDF", "Signed PDFs cannot be redacted without breaking signatures.")
         scans = _scans(pdf, data)
         all_matches, matchers = _every_match(data, digest, matchers, scans["scannedPages"])
+        scans |= _to_look_at(data, all_matches, matchers)
         extra = _scan_non_stream_targets(pdf, matchers)
         page_count = len(pdf.pages)
         # Files attached to the PDF cannot be redacted here, so none go into the copy.
@@ -2193,10 +2235,11 @@ def redact_sensitive_text(command: dict[str, Any], mode: str = "apply") -> dict[
     started = time.monotonic()
     scanned = {n - 1 for n in scans["scannedPages"]}
     # Only scrub non-stream metadata/tags when all occurrences of that text are approved for removal
-    scrub_targets = {t for t in target_strings if t not in unselected_texts}
-    # An account number may be stored without its label. It stays only if it was left unchecked somewhere.
+    # An account number counts as the same with and without its label.
     left = {picture_redaction.squeezed(_bare(m) or m["text"]) for m in unselected}
-    stored = scrub_targets | {n for n in map(_bare, selected) if n and picture_redaction.squeezed(n) not in left}
+    staying = {m["matchId"] for m in selected if m["text"] in unselected_texts or picture_redaction.squeezed(_bare(m) or m["text"]) in left}
+    scrub_targets = {m["text"] for m in selected if m["matchId"] not in staying}
+    stored = scrub_targets | {_bare(m) for m in selected if _bare(m) and m["matchId"] not in staying}
 
     # Scans keep the turn they were read with before.
     ways = picture_redaction.upright(data, [i for i in range(page_count) if i not in scanned])
@@ -2273,7 +2316,7 @@ def redact_sensitive_text(command: dict[str, Any], mode: str = "apply") -> dict[
         or picture_redaction.leftovers(candidate))
     if not rebuild:
         verify: dict[str, Any] = _verify_removed_independent(candidate, scrub_targets if partial_selection else target_strings)
-        partial_dup_selected = [m for m in selected if m["text"] in unselected_texts] if partial_selection else []
+        partial_dup_selected = [m for m in selected if m["matchId"] in staying] if partial_selection else []
         if partial_dup_selected:
             partial_verify = _verify_partial_occurrences(candidate, partial_dup_selected, selected_ids, all_matches)
             verify["partialLocations"] = partial_verify
@@ -2359,6 +2402,7 @@ def redact_sensitive_text(command: dict[str, Any], mode: str = "apply") -> dict[
         "rebuilt": rebuild,
         "scannedPages": scans["scannedPages"],
         "smallPicturesNotSearched": scans["smallPicturesNotSearched"],
+        "numbersToCheck": scans["numbersToCheck"],
         "attachmentsRemoved": attached,
         "commentsRemoved": comments if rebuild else 0,
         "verification": verify,
