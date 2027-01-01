@@ -2047,7 +2047,8 @@ def redact_sensitive_text(command: dict[str, Any], mode: str = "apply") -> dict[
             turned = {"turned": ways[index]} if index in ways else {}
             pages[index] = picture_redaction.read_page(candidate, index, **turned) if time.monotonic() < started + CHECK_SECONDS else None
             if black.get(index) and time.monotonic() < started + CHECK_SECONDS:
-                pages[index] = picture_redaction.also_read(pages[index], picture_redaction.read_page(white, index, **turned), black[index])
+                first = picture_redaction.without_black(pages[index], white, index, black[index])
+                pages[index] = picture_redaction.also_read(first, picture_redaction.read_page(white, index, **turned), black[index])
         return pages[index]
 
     verify: dict[str, Any] = _check_pictures(candidate, read, selected_by_page, unselected, matchers, black, places, redraw | scanned, asked)

@@ -2485,3 +2485,15 @@ def test_a_word_only_the_second_reading_has_goes_in_its_place(turn):
     read = picture_redaction.also_read(first, [words[:2] + words[2:], below], [words[2][1]])
     assert [[w[0] for w in line] for line in read] == [["First", "SSN:", "is", "hers"], ["Next"]]
     assert picture_redaction.also_read(None, first, []) == first and picture_redaction.also_read(first, None, []) == first
+
+
+@pytest.mark.parametrize("junk, place, clean", [
+    ("1", [136, HIGH - 92, 142, HIGH - 82], True), ("3", [70, HIGH - 90, 75, HIGH - 84], True),
+    # Here a digit really does stand out past the black.
+    ("6", [140, HIGH - 92, 156, HIGH - 82], False)])
+def test_letters_a_reader_makes_out_of_black_do_not_count(tmp_path, monkeypatch, junk, place, clean):
+    lines = [[(junk, place, True)]]
+    monkeypatch.setattr(picture_redaction, "read_page", lambda data, index, turned=None: lines if index == 0 else [])
+    src = pdf(tmp_path / "a.pdf", typed((72, 92, SSN), *([] if clean else [(150, 92, "6")])))
+    verification = redact(src, tmp_path / "out.pdf", patterns=[], terms=[SSN])["verification"]
+    assert verification["verified"] is clean and verification["pictureNotRead"] == ([] if clean else [1])

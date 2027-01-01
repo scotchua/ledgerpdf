@@ -896,6 +896,28 @@ def blanked(candidate: bytes, black: dict[int, list[Box]]) -> bytes:
     return out.getvalue()
 
 
+def without_black(lines: list[list[tuple]] | None, white: bytes, index: int, black: list[Box]) -> list[list[tuple]] | None:
+    """What was read, without the letters a reader makes out of solid black: where such a word is, the page with white
+    instead of black shows nothing at all. Only a few letters count as made up. More than that is left for the checks."""
+    if not lines or not black:
+        return lines
+    scale = 2.0
+    with pdfium.PdfDocument(white) as doc:
+        page = doc[index]
+        page.set_rotation(0)
+        frame, image = _frame(page), _draw(page, scale).convert("L")
+
+    def empty(box: Box) -> bool:
+        if not any(min(b[2], box[2]) > max(b[0], box[0]) and min(b[3], box[3]) > max(b[1], box[1]) for b in black):
+            return False
+        area = _region(box, frame, scale, image.size)
+        if area[0] >= area[2] or area[1] >= area[3]:
+            return False
+        low, high = image.crop(area).getextrema()
+        return high - low <= 32
+    return [line for line in ([word for word in line if len(squeezed(word[0])) > 3 or not empty(word[1])] for line in lines) if line]
+
+
 def also_read(first: list[list[tuple]] | None, second: list[list[tuple]] | None, black: list[Box]) -> list[list[tuple]] | None:
     """What was read first, and the words that only the second reading has, each in its place on its line."""
     if first is None or second is None:
