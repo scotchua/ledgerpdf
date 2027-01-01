@@ -8,6 +8,7 @@ painted out of their pixels. Nothing from the old file is carried over.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from hashlib import sha256
 from io import BytesIO
 import math
@@ -868,13 +869,31 @@ def holds(candidate: bytes, digests: set[str]) -> bool:
                 content_digest(item) in digests or f"{item.get('/Width')}x{item.get('/Height')}" in digests) for item in pdf.objects)
 
 
-def read_page(candidate: bytes, index: int) -> list[list[tuple[str, Box, bool]]] | None:
+def upright(data: bytes, pages: Iterable[int]) -> dict[int, int]:
+    """Pages whose letters do not stand upright as the page is shown, and the turn that would set them upright.
+    A scan reader makes nonsense of letters that lie on their side."""
+    out = {}
+    with pdfium.PdfDocument(data) as doc:
+        for index in pages:
+            page = doc[index]
+            text = page.get_textpage()
+            ways = [_way(text, i) for i in range(text.count_chars()) if pdfium_c.FPDFText_GetUnicode(text, i) > 32]
+            text.close()
+            most = max(set(ways), key=ways.count) if ways else 0
+            if ways and most != page.get_rotation() % 360:
+                out[index] = most
+    return out
+
+
+def read_page(candidate: bytes, index: int, turned: int | None = None) -> list[list[tuple[str, Box, bool]]] | None:
     """What a scan reader makes of the finished page, marks and stamps included: lines of words with their
     places in PDF points and whether the reader was sure of them. None when nothing could read it."""
     if not ocr.available():
         return None
     with pdfium.PdfDocument(candidate) as doc:
         page = doc[index]
+        if turned is not None:
+            page.set_rotation(turned)
         words, problem, _name = ocr.ocr_page(page)
         turn = page.get_rotation() % 360
         frame = _frame(page)

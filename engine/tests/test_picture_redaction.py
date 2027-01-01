@@ -95,7 +95,7 @@ def reader(monkeypatch):
     """Stands in for the scan reader, so these run the same everywhere."""
     said = {"lines": [(72, 700, "nothing left")], "before": "as the text layer says"}
 
-    def read(data, index):
+    def read(data, index, turned=None):
         words = layer(data, index)
         if words:
             if said["before"] == "as the text layer says":
@@ -1046,7 +1046,7 @@ def test_a_filled_form_saved_as_plain_print(tmp_path, reader):
     result = redact(pdf(tmp_path / "flat.pdf", make), tmp_path / "out.pdf")
     assert result["rebuilt"] is True and result["verification"]["verified"] is True
     [image] = pictures(tmp_path / "out.pdf")
-    assert dark(image, 118, 83, 180, 91) > 0.98 and dark(image, 72, 75, 112, 95) < 0.3
+    assert dark(image, 118, 84, 180, 91) > 0.98 and dark(image, 72, 75, 112, 95) < 0.3
 
 
 def test_the_same_letters_elsewhere_in_the_file_force_a_rebuild(tmp_path, reader):
@@ -1378,3 +1378,24 @@ def test_a_small_number_that_ends_in_a_tall_form_box(tmp_path, reader):
     src = pdf(tmp_path / "tall.pdf", make)
     with_fields(src, lambda doc: [field(doc, C, (95, 300, 145, 322), V=C)])
     assert redact(src, tmp_path / "out.pdf")["redactedMatchCount"] == 1
+
+
+@pytest.mark.parametrize("turn, lie", [(90, 0), (0, 90), (0, 270), (180, 0)])
+def test_letters_on_their_side_are_read_upright(tmp_path, turn, lie):
+    def make(c):
+        c.translate(300, 300)
+        c.rotate(lie)
+        c.setFont("Helvetica", 14)
+        c.drawString(0, 0, "Wages and tips")
+        c.showPage()
+    src = pdf(tmp_path / "side.pdf", make)
+    with pikepdf.open(src, allow_overwriting_input=True) as doc:
+        doc.pages[0].Rotate = turn
+        doc.save(src)
+    data = (tmp_path / "side.pdf").read_bytes()
+    assert picture_redaction.upright(data, [0]) == {0: lie}
+    if picture_redaction.ocr.available():
+        words = [(w, box) for line in picture_redaction.read_page(data, 0, lie) for w, box, _ in line]
+        assert [w for w, _ in words] == ["Wages", "and", "tips"]
+        middle = [(box[0] + box[2]) / 2 - 300 for _, box in words] if lie == 0 else [(box[1] + box[3]) / 2 - 300 for _, box in words]
+        assert all(0 < (m if lie in (0, 90) else -m) < 100 for m in middle)

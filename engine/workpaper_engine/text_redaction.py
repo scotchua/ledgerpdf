@@ -1836,13 +1836,14 @@ def _clean_note(note: Any, text: str) -> bool:
 
 def _last_look(
     candidate: bytes, pages: list[int], unselected: list[dict[str, Any]], matchers: list[tuple[str, re.Pattern[str]]], deadline: float,
+    ways: dict[int, int],
 ) -> list[int]:
     """Read pages of typed text the way a person would, and search again. This is a second look: the file itself has
     already been checked. It finds what the search could not, such as letters the file calls something else."""
     found = []
     squeezed = picture_redaction.squeezed
     for index in dict.fromkeys(pages):
-        lines = picture_redaction.read_page(candidate, index) if time.monotonic() < deadline else None
+        lines = _read(candidate, index, ways) if time.monotonic() < deadline else None
         staying = [squeezed(m["text"]) for m in unselected if m["pageIndex"] == index]
         for line in lines or []:
             for text, _ in picture_redaction.find_in_lines([[w for w in line if w[2]]], [rx for _, rx in matchers]):
@@ -1853,10 +1854,14 @@ def _last_look(
     return found
 
 
+def _read(candidate: bytes, index: int, ways: dict[int, int]) -> list[list[tuple[str, list[float], bool]]] | None:
+    return picture_redaction.read_page(candidate, index, **({"turned": ways[index]} if index in ways else {}))
+
+
 def _check_pictures(
     candidate: bytes, selected_by_page: dict[int, list[dict[str, Any]]], unselected: list[dict[str, Any]],
     matchers: list[tuple[str, re.Pattern[str]]], black: dict[int, list[list[float]]], seen: dict[str, list[list[float]]],
-    estimated: set[int], deadline: float,
+    estimated: set[int], deadline: float, ways: dict[int, int],
 ) -> dict[str, list[int]]:
     """Read each page that had a match and each scan. Refuse if a removed word can still be read where it was,
     and report a page with another match, or with print the reader skipped.
@@ -1867,7 +1872,7 @@ def _check_pictures(
     not_read, more = [], []
     squeezed = picture_redaction.squeezed
     for index in sorted({*selected_by_page, *estimated}):
-        lines = picture_redaction.read_page(candidate, index) if time.monotonic() < deadline else None
+        lines = _read(candidate, index, ways) if time.monotonic() < deadline else None
         if lines is None:
             # Where the file itself gives the exact place, the black area is enough.
             if index in estimated:
@@ -1991,6 +1996,9 @@ def redact_sensitive_text(command: dict[str, Any], mode: str = "apply") -> dict[
     # Only scrub non-stream metadata/tags when all occurrences of that text are approved for removal
     scrub_targets = {t for t in target_strings if t not in unselected_texts}
 
+    # Scans keep the turn they were read with before.
+    ways = picture_redaction.upright(data, [i for i in range(page_count) if i not in scanned])
+
     def excise(pdf: pikepdf.Pdf, pages: list[int], boxes: dict[int, list[list[float]]]) -> int:
         return sum(_excise_text_from_page(
             pdf,
@@ -2105,14 +2113,14 @@ def redact_sensitive_text(command: dict[str, Any], mode: str = "apply") -> dict[
                   "rawBytesClean": True, "rawLeaks": [], "verified": True}
         for m in in_marks:
             selected_by_page.setdefault(m["pageIndex"], []).append(m)
-        verify.update(_check_pictures(candidate, selected_by_page, unselected, matchers, black, places, redraw | scanned, started + CHECK_SECONDS))
+        verify.update(_check_pictures(candidate, selected_by_page, unselected, matchers, black, places, redraw | scanned, started + CHECK_SECONDS, ways))
         verify["pictureNotRead"] = sorted({*verify["pictureNotRead"], *(i + 1 for i in unclear), *unseen})
         marks = [m for m in marks if not m["hidden"]]
     else:
-        verify.update(_check_pictures(candidate, {}, unselected, matchers, {}, {}, scanned, started + CHECK_SECONDS))
+        verify.update(_check_pictures(candidate, {}, unselected, matchers, {}, {}, scanned, started + CHECK_SECONDS, ways))
     looked = scanned | redraw | ({*selected_by_page} if rebuild else set())
     verify["pictureMoreFound"] = sorted({*verify["pictureMoreFound"], *_last_look(
-        candidate, [i for i in [*selected_pages, *range(page_count)] if i not in looked], unselected, matchers, time.monotonic() + LAST_LOOK_SECONDS)})
+        candidate, [i for i in [*selected_pages, *range(page_count)] if i not in looked], unselected, matchers, time.monotonic() + LAST_LOOK_SECONDS, ways)})
     verify["stampsNotChecked"] = _marks_to_look_at(marks, matchers)
     verify["pagesNotSearched"] = scans["pagesNotSearched"]
     if any(verify.get(k) for k in ("pictureNotRead", "pictureMoreFound", "pagesNotSearched", "stampsNotChecked")):
