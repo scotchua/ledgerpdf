@@ -1244,12 +1244,12 @@ def _shift(match: dict[str, Any], boxes: list[Box]) -> tuple[float, float] | Non
     return b[0] - a[0], (b[1] + b[3] - a[1] - a[3]) / 2
 
 
-def scraps(lines: list[list[tuple[str, Box]]], black: list[Box], removed: list[str]) -> bool:
+def scraps(lines: list[list[tuple[str, Box]]], black: list[Box], removed: list[str], guessed: bool = True) -> bool:
     """Whether a word beside a black area could be a piece of what was removed, such as a last digit,
-    or could not be read with certainty."""
+    or could not be read with certainty. Where the file itself gave the exact place, only a piece counts."""
     for word, box, *rest in (item for line in lines for item in line):
         part = squeezed(word)
-        doubtful = bool(rest) and not rest[0]
+        doubtful = guessed and bool(rest) and not rest[0]
         if not part or not (doubtful or any(part in whole for whole in removed)):
             continue
         for b in black:

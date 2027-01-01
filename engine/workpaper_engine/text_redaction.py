@@ -2008,7 +2008,7 @@ def _check_pictures(
             )
         if left_over:
             more.append(index + 1)
-        if picture_redaction.scraps(lines, black.get(index, []), list(removed)) or (index in estimated and any(
+        if picture_redaction.scraps(lines, black.get(index, []), list(removed), index in estimated) or (index in estimated and any(
                 not word[2] and picture_redaction._garbled(word[0]) and not _covered(word[1], black.get(index, [])) for line in lines for word in line)) or (
                 index in estimated and picture_redaction.skipped_print(candidate, index, lines, black.get(index, []))):
             not_read.append(index + 1)

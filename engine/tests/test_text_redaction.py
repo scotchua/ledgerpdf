@@ -240,7 +240,7 @@ def test_vector_redact_split_tj_crossline_rotated_incremental_ap_and_partial_dup
         "patterns": ["ssn", "ein"],
         "expected_sha256": found["source_sha256"],
     }, mode="apply")
-    assert res["verification"]["verified"] is True
+    assert res["verification"]["verified"] is True, res["verification"]
     # The note's own look holds the number, so the copy is rebuilt.
     assert res["rasterizedPages"] == 2
     assert b"900-12-3456" not in out.read_bytes()

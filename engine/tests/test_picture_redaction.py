@@ -937,6 +937,13 @@ def test_a_number_the_old_text_layer_missed_is_reported(tmp_path, reader):
     assert check["verified"] is False and check["pictureMoreFound"] == [2]
 
 
+def test_an_unsure_word_beside_an_exact_blackout_is_no_scrap():
+    black, removed = [[100, 100, 180, 112]], [picture_redaction.squeezed(SSN)]
+    assert picture_redaction.scraps([[("wag?s", [184, 101, 210, 111], False)]], black, removed)
+    assert not picture_redaction.scraps([[("wag?s", [184, 101, 210, 111], False)]], black, removed, False)
+    assert picture_redaction.scraps([[("56", [178, 101, 190, 111], False)]], black, removed, False)
+
+
 def test_letters_made_out_of_solid_black_are_not_scraps():
     black = [[100, 100, 180, 112]]
     assert not picture_redaction.scraps([[("SEE", [110, 101, 140, 111], False)]], black, [picture_redaction.squeezed(SSN)])
