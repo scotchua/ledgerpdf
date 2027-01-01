@@ -110,7 +110,7 @@ def test_vector_redact_ssn_ein_preserves_near_match_and_vectors(tmp_path: Path):
     }, mode="apply")
 
     assert applied["rasterizedPages"] == 2
-    assert applied["verification"]["verified"] is True
+    assert applied["verification"]["verified"] is True, applied["verification"]
     assert src.read_bytes() == src_bytes
 
     # Two independent extractors: target gone, near match & accounting numbers preserved!

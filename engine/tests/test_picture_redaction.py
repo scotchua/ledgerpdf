@@ -164,7 +164,7 @@ LINES = [(72, 100, f"Number {SSN} wages"), (72, 200, "Box 1 41,250.00")]
 def test_the_number_leaves_the_picture_and_the_old_picture_leaves_the_file(tmp_path, reader, shift, strips):
     src = pdf(tmp_path / "scan.pdf", lambda c: page(c, LINES, shift=shift, strips=strips))
     result = redact(src, tmp_path / "out.pdf")
-    assert result["verification"]["verified"] is True
+    assert result["verification"]["verified"] is True, result["verification"]
     assert result["rasterizedPages"] == 1
     [image] = pictures(tmp_path / "out.pdf")
     original = scan(LINES)
@@ -259,7 +259,7 @@ def test_only_the_chosen_number_is_blacked_out(tmp_path, reader):
     first = max(found["matches"], key=lambda m: m["boxesPdfPt"][0][1])
     reader["lines"] = [(72, 300, SSN), (72, 500, OTHER)]
     result = redact(src, tmp_path / "out.pdf", approved_match_ids=[first["matchId"]])
-    assert result["verification"]["verified"] is True
+    assert result["verification"]["verified"] is True, result["verification"]
     [image] = pictures(tmp_path / "out.pdf")
     assert dark(image, 75, 103, 140, 113) > 0.98
     assert dark(image, 75, 303, 140, 313) < 0.5 and dark(image, 75, 503, 140, 513) < 0.5
@@ -437,7 +437,7 @@ def test_a_number_only_in_a_form_box_is_found(tmp_path, reader):
     [match] = search_sensitive_text({"path": src, "patterns": ["ssn"]})["matches"]
     assert match["boxesPdfPt"] == [[72, 600, 272, 620]]
     result = redact(src, tmp_path / "out.pdf", approved_match_ids=[match["matchId"]])
-    assert result["verification"]["verified"] is True
+    assert result["verification"]["verified"] is True, result["verification"]
     [image] = pictures(tmp_path / "out.pdf")
     assert dark(image, 73, 173, 271, 191) > 0.99 and dark(image, 72, 80, 250, 95) > 0.02
 
@@ -586,7 +586,7 @@ def test_a_longer_number_that_starts_the_same_may_stay(tmp_path, reader):
     short = next(m for m in search_sensitive_text({"path": src, **ask})["matches"] if m["text"] == "ACCT 123456")
     reader["lines"] = [(72, 300, "ACCT 12345678")]
     result = redact(src, tmp_path / "out.pdf", approved_match_ids=[short["matchId"]], **ask)
-    assert result["verification"]["verified"] is True
+    assert result["verification"]["verified"] is True, result["verification"]
 
 
 @pytest.mark.parametrize("off", [-4, -2, 2, 3.5, 4])
@@ -750,7 +750,7 @@ def test_hidden_text_elsewhere_does_not_turn_a_typed_page_into_a_picture(tmp_pat
         hide(c, 72, 760, "indexword")
         typed((72, 92, f"Number {SSN} wages"))(c)
     result = redact(pdf(tmp_path / "t.pdf", make), tmp_path / "out.pdf")
-    assert result["verification"]["verified"] is True
+    assert result["verification"]["verified"] is True, result["verification"]
 
 
 def test_attached_files_are_left_out_of_the_copy(tmp_path, reader):
@@ -1089,7 +1089,7 @@ def test_a_filled_form_saved_as_plain_print(tmp_path, reader):
         c.showPage()
     reader["lines"] = [(72, 80, "Number"), (200, 80, "wages")]
     result = redact(pdf(tmp_path / "flat.pdf", make), tmp_path / "out.pdf")
-    assert result["verification"]["verified"] is True
+    assert result["verification"]["verified"] is True, result["verification"]
     [image] = pictures(tmp_path / "out.pdf")
     assert dark(image, 118, 84, 180, 91) > 0.98 and dark(image, 72, 75, 112, 95) < 0.3
 
@@ -1110,7 +1110,7 @@ def test_a_number_only_in_a_comment(tmp_path, reader):
         doc.save(src)
     [match] = search_sensitive_text({"path": src, "patterns": ["ssn"]})["matches"]
     result = redact(src, tmp_path / "out.pdf", approved_match_ids=[match["matchId"]])
-    assert result["verification"]["verified"] is True
+    assert result["verification"]["verified"] is True, result["verification"]
     assert result["commentsRemoved"] == 1
 
 
@@ -1463,7 +1463,7 @@ def test_a_number_in_groups_on_a_scan_is_blacked_out_where_it_is_seen(tmp_path, 
         picture_redaction.read_page = real
     [image] = pictures(tmp_path / "out.pdf")
     assert all(dark(image, x + 0.5, top - 4, x + 3.2 * len(part), top) > 0.95 for x, part in words)
-    assert result["verification"]["verified"] is True
+    assert result["verification"]["verified"] is True, result["verification"]
 
 
 @pytest.mark.parametrize("how", ["cropped", "clipped", "under white", "under black"])
@@ -2342,7 +2342,7 @@ def test_a_copy_can_be_searched_and_redacted_again(tmp_path):
     assert [m["text"] for m in again["matches"]] == [OTHER] and again["scannedPages"] == [1]
     result = redact_sensitive_text({"path": str(tmp_path / "one.pdf"), "output_path": str(tmp_path / "two.pdf"), "patterns": ["ssn"]})
     only_pictures(tmp_path / "two.pdf")
-    assert result["verification"]["verified"] is True
+    assert result["verification"]["verified"] is True, result["verification"]
     with pdfium.PdfDocument(tmp_path / "two.pdf") as doc:
         words = doc[0].get_textpage().get_text_range()
     assert "wages" in words and "Spouse" in words and "7654" not in words and "3456" not in words
