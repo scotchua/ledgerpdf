@@ -83,12 +83,12 @@ tapes that show their addends, and link a figure to the page that supports it.
   144 dpi image. Other occurrences of the same information stay visible.
 - **Find and redact text.** Search a saved PDF, its form boxes, stamps and notes
   for words, SSNs, EINs, account numbers or email addresses and remove them from
-  a separate copy. Attached files are left out of it. Text stays searchable unless a match is part of a picture,
-  such as a scan, is in a form box or stamp, or cannot be shown to be gone. Then
-  the whole copy is rebuilt as page pictures with the words blacked out, without
-  searchable text, links or bookmarks. Run OCR on scans first or
-  their words are not searched, and look at each scanned page yourself, since OCR
-  can miss a number.
+  a separate copy. Every page of the copy is a new picture with the words blacked
+  out, so nothing hidden in the PDF comes along. OCR then makes the copy
+  searchable. The copy has no links, bookmarks, form boxes, comments or attached
+  files. Run OCR on scans first or their words are not searched. OCR can miss a
+  number, so you can look over the pages of the copy in the same window before
+  you share it.
 - **Fill a PDF form.** Enter text or check boxes across several pages of a
   saved form. Review the changes together and save one new interactive PDF.
 - **Agents work in the same binder.** Not a chat box bolted onto a GUI — an MCP

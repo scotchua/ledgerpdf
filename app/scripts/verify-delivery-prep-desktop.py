@@ -195,14 +195,14 @@ with pikepdf.open(path) as pdf:
             for _, xo in res["/XObject"].items():
                 if xo.get("/Subtype") == pikepdf.Name("/Image"):
                     imgs += 1
-print(json.dumps({"secretInPdfium": secret in joined, "nearMatchInPdfium": near_match in joined, "imageCount": imgs}))
+print(json.dumps({"secretInPdfium": secret in joined, "nearMatchInPdfium": near_match in joined, "imageCount": imgs, "pageCount": len(texts)}))
 """
     info = run_venv_json(code, str(pdf_path), secret, near_match)
     assert secret not in poppler_txt, "Secret leaked in pdftotext"
     assert secret.encode("ascii") not in raw_bytes, "Secret leaked in raw PDF bytes"
     assert not info["secretInPdfium"], "Secret leaked in pypdfium2"
     assert near_match in poppler_txt and info["nearMatchInPdfium"], "Near match lost!"
-    assert info["imageCount"] == 0, f"Unexpected rasterization: {info}"
+    assert info["imageCount"] == info["pageCount"], f"Every page should be one picture: {info}"
     info["secretInPoppler"] = False
     info["secretInRawBytes"] = False
     info["nearMatchInPoppler"] = True
@@ -465,11 +465,18 @@ print(json.dumps({"ok": True}))
             # Uncheck the near-match so only 123-45-6789 is excised
             dlg.get_by_role("checkbox", name="Page 1 · *******6799 (pattern:ssn)").uncheck()
             dlg.get_by_role("button", name="Save redacted copy…").click()
-            expect(dlg).to_contain_text("Vector Redaction Complete", timeout=30000)
-            expect(dlg).to_contain_text("1 match(es) excised")
-            expect(dlg).to_contain_text("0 rasterized page(s)")
+            expect(dlg).to_contain_text("Redacted copy saved", timeout=120000)
+            expect(dlg).to_contain_text("One match was blacked out.")
+            # Looking over the pages is offered, never required.
+            dlg.get_by_role("button", name="Look over the pages").click()
+            expect(dlg.get_by_role("img", name="Page 1 of the redacted copy")).to_be_visible(timeout=20000)
+            page.wait_for_function("document.querySelector('.redaction-look-page canvas').width > 400", timeout=20000)
+            if os.environ.get("WPT_LOOK_SHOT"):
+                page.wait_for_timeout(500)
+                dlg.screenshot(path=os.environ["WPT_LOOK_SHOT"])
+            dlg.get_by_role("button", name="Back to the report").click()
             dlg.get_by_role("button", name="Re-check saved copy").click()
-            expect(dlg).to_contain_text("Re-check saved copy match count: 1", timeout=20000)
+            expect(dlg).to_contain_text("Matches found when the saved copy was searched again: 1", timeout=60000)
             page.keyboard.press("Escape")
             expect(dlg).to_be_hidden(timeout=10000)
             results["workflows"]["DP-01_redaction"] = verify_redacted_file(redact_out, "123-45-6789", "123-45-6799")

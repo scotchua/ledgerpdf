@@ -38,7 +38,7 @@ export function registerTextRedactionMcpTools(server: McpServer, deps: Deps): vo
   server.registerTool(
     'pdf_redact_sensitive_text_preview',
     {
-      description: 'Preview vector text redactions for selected match IDs and return a preview_id bound to the exact source SHA-256 and approved matches without modifying any files.',
+      description: 'Preview text redactions for selected match IDs and return a preview_id bound to the exact source SHA-256 and approved matches without modifying any files.',
       inputSchema: {
         path: z.string().min(1),
         terms: z.array(z.string()).optional(),
@@ -67,7 +67,7 @@ export function registerTextRedactionMcpTools(server: McpServer, deps: Deps): vo
   server.registerTool(
     'pdf_redact_sensitive_text_apply',
     {
-      description: 'Apply approved vector text redactions to a separate copy. If a match is part of a picture, such as a scan, or cannot be shown to be gone, the whole copy is rebuilt as page pictures with the matches blacked out and no text layer (rebuilt: true). Check verification.verified: false means some pages were not proven clean. Attached files are never carried into the copy (attachmentsRemoved). Requires explicit preview_id bound to exact source SHA and match IDs.',
+      description: 'Apply approved text redactions to a separate copy. Every page of the copy is a new picture with the matches blacked out, plus OCR words read from that picture so the copy can be searched. Links, bookmarks, form boxes, comments (commentsRemoved) and attached files (attachmentsRemoved) are not carried over. Reading takes about a second or more per page, so a long file can take minutes. Check verification.verified: false means some pages were not proven clean. notSearchable lists pages OCR did not read. OCR can miss or misread a number, so ask the person to look over the copy before it is shared, and never say that somebody did unless they told you so. Requires explicit preview_id bound to exact source SHA and match IDs.',
       inputSchema: {
         path: z.string().min(1),
         output_path: z.string().min(1),

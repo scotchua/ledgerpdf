@@ -3789,6 +3789,23 @@ button.review-page-link {
   margin: 0;
 }
 
+.redaction-look-first,
+.redaction-look-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: var(--sm) 0;
+}
+
+.redaction-look-first { max-height: 96px; overflow-y: auto; }
+
+.redaction-look-first button[aria-pressed='true'] { border-color: var(--text); font-weight: 700; }
+
+.redaction-look-page { border: 1px solid var(--border); }
+
+.redaction-look-page canvas { display: block; }
+
 .preflight-clear {
   display: flex;
   flex-direction: column;

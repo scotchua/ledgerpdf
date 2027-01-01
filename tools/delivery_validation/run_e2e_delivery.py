@@ -155,6 +155,8 @@ def main() -> int:
             "patterns": ["ssn"], "approved_match_ids": approve,
             "expected_sha256": search["source_sha256"],
         })
+        with pdfium.PdfDocument(str(s1)) as doc:
+            search_pages = len(doc)
         with pdfium.PdfDocument(str(s2)) as doc:
             txt = doc[0].get_textpage().get_text_range()
             ok_txt = (
@@ -163,12 +165,12 @@ def main() -> int:
                 and "($250.00)" in txt
                 and "$8,175.00" in txt
             )
-        record("priv04_redacted_preserved_exception_and_near_match", ok_txt and red["rasterizedPages"] == 0 and red["verification"]["verified"])
+        record("priv04_redacted_preserved_exception_and_near_match", ok_txt and red["rasterizedPages"] == search_pages and red["verification"]["verified"])
 
-        # Re-verify comments survived on s2 + idempotent XFDF re-import check
+        # A redacted copy is made of page pictures and has no comments, so the re-import check runs on the source.
         s2_reimp = d / "02_reimp.pdf"
-        imp_check = import_xfdf({"path": str(s2), "xfdf_path": str(xfdf), "output_path": str(s2_reimp)})
-        record("mk05_idempotent_after_redaction", imp_check["skippedDuplicatesCount"] >= 2)
+        imp_check = import_xfdf({"path": str(s1), "xfdf_path": str(xfdf), "output_path": str(s2_reimp)})
+        record("mk05_idempotent_reimport", imp_check["skippedDuplicatesCount"] >= 2)
 
         # Step 3: Accessible tagged binder export (A11Y-02)
         s3 = d / "03_accessible.pdf"

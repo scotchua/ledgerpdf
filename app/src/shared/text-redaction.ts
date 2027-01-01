@@ -32,29 +32,25 @@ export interface TextRedactionApplyResult {
   output_sha256: string
   redactedMatchCount: number
   excisedCharCount: number
-  scrubbedMetadataCount: number
+  /** Every page of the copy: each one is a new picture, with words read from that picture for searching. */
   rasterizedPages: number
-  /** The whole copy was built as new page pictures, because a match was part of a picture. */
-  rebuilt?: boolean
   smallPicturesNotSearched?: number[]
   scannedPages?: number[]
   numbersToCheck?: number[]
   /** Files attached to the source. None of them go into the copy. */
   attachmentsRemoved?: number
-  /** Comments and marks in the source that a rebuilt copy does not have as comments. */
+  /** Comments and marks in the source. The copy does not have them as comments. */
   commentsRemoved?: number
   verification: {
     verified: boolean
-    rawBytesClean: boolean
-    extractors: Record<string, { leaks: string[]; clean: boolean }>
-    /** Pages of a rebuilt copy that could not be fully checked. */
+    /** Pages of the copy that could not be fully checked. */
     pictureNotRead?: number[]
-    /** Pages of a rebuilt copy where reading them again found another match. */
+    /** Pages of the copy where reading them again found another match. */
     pictureMoreFound?: number[]
     /** Pages with a stamp or mark that holds a picture, which is not searched, or another match. */
     stampsNotChecked?: number[]
     pagesNotSearched?: number[]
-    /** Pages that keep their real text and were not read once more the way a person sees them. */
-    secondLookSkipped?: number[]
+    /** Pages of the copy that were not read, so a search does not find their words. */
+    notSearchable?: number[]
   }
 }

@@ -52,10 +52,12 @@ export function runJsonCommand<T extends { ok: boolean; error?: string }>(option
     name === 'production_cleanup_ocr' ||
     name === 'production_pdfa_convert' ||
     name === 'production_optimize'
+  // Every page of a redacted copy is read, so a long file takes as long as OCR does.
+  const readsEveryPage = name === 'redact_sensitive_text_apply'
   const envProdTimeout = Number(process.env.WPT_PRODUCTION_TIMEOUT_MS || '')
   const prodTimeoutMs = Number.isFinite(envProdTimeout) && envProdTimeout > 0 ? envProdTimeout : 30 * 60_000
   const privateDiagnostics = inspection || properties
-  const timeoutMs = options.timeoutMs ?? (inspection ? 30_000 : properties ? 60_000 : productionBatch ? prodTimeoutMs : 5 * 60_000)
+  const timeoutMs = options.timeoutMs ?? (inspection ? 30_000 : properties ? 60_000 : productionBatch ? prodTimeoutMs : readsEveryPage ? 30 * 60_000 : 5 * 60_000)
   const maxOutputBytes = options.maxOutputBytes ?? (privateDiagnostics ? 64 * 1024 : 16 * 1024 * 1024)
 
   return new Promise((resolve) => {

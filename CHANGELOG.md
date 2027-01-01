@@ -7,37 +7,32 @@ Versioning once a stable compatibility promise is published.
 
 ### Security
 
-- **Redacting text now works on scanned pages.** Before, Redact text in a copy
-  took a word out of a scan's searchable text and drew a black box over it, but
-  the scanned picture underneath still showed it, and the copy was reported as
-  clean. **Check any scan you redacted this way in an earlier version, and make
-  the copy again before you share it.** Now, when a match is part of a
-  picture or cannot be shown to be gone, the whole copy is rebuilt as new page
-  pictures with the words blacked out. Nothing from the old file is carried over,
-  so that copy has no links, bookmarks or attached files, and no searchable text
-  until you run OCR on it. When OCR is available, scanned pages with a match are
-  read before the words are blacked out, and every page with a match is read
-  afterwards. If the chosen words can still be read there, no copy is saved. If
-  another match turns up, such as the same account number without its label, the
-  copy is saved but not reported as clean, and the report names the page. It also names pictures that were never searched and scans
-  where some print could not be read. Other files keep their real text.
-  **Redact a PDF copy**, where you draw the areas, was not affected.
-- **Redacting text now searches form boxes, stamps and notes.** Before, a number
-  that was only typed in a form box was not found, stayed in the copy, and the
-  copy was reported as clean. **Check any filled form you redacted this way.** A
-  form box with a match is blacked out whole, and the copy is rebuilt as pictures.
-- **A redacted copy no longer carries attached files.** They cannot be redacted
-  here, so they are left out, and the report says how many.
-- Searching for text to redact also finds capitals and small letters alike,
-  numbers with the special dashes Word uses, numbers printed one digit to a box or
-  split over several form boxes, numbers partly printed and partly typed in, EINs
-  without a dash, and numbers a scan was read slightly wrong. It no longer stops
-  after 500 matches.
-- Redacting text checks that every other letter stays where it was. In some files
-  the words after a removed name used to shift.
-- When OCR is available, pages that keep their real text are also read the way a
-  person sees them after the words are removed, and searched once more, for up to
-  40 seconds. The report names the pages this did not reach.
+- **Every copy made with Redact text in a copy is now new page pictures.** Before,
+  the words were taken out of the PDF and the rest of the file was kept. A scan
+  still showed the number under its black box, a filled form box or stamp could
+  still hold it, and so could hidden parts of the file, and the copy was reported
+  as clean. **Check every copy you made this way in an earlier version, typed PDFs
+  included, and make it again before you share it.** Now each page is drawn as a
+  picture with the words blacked out, and nothing else of the old file is carried
+  over. **Redact a PDF copy**, where you draw the areas, was not affected.
+- **The copy stays searchable.** OCR reads every new picture, and its words go into
+  the copy. They are an estimate, so some may be wrong. The copy has no links,
+  bookmarks, form boxes, comments or attached files. The report says how many
+  comments and attached files were left out. A copy is larger than before and takes
+  longer to save, and files over 500 pages or too large to draw are refused.
+- **The copy is checked before it is saved.** If the chosen words can still be read
+  on a page, no copy is saved. If another match turns up, such as the same account
+  number without its label, the copy is saved but not reported as clean, and the
+  report names the page. It also names pages that could not be read or searched.
+- **Look over the pages** shows the saved copy in the same window and lists the
+  pages worth a look first. It is optional.
+- Redacting text now searches form boxes, stamps and notes. A form box with a match
+  is blacked out whole.
+- Searching for text to redact also finds capitals and small letters alike, numbers
+  with the special dashes Word uses, numbers printed one digit to a box or split
+  over several form boxes, numbers partly printed and partly typed in, EINs without
+  a dash, numbers drawn out of order or broken over two lines, and numbers a scan
+  was read slightly wrong. It no longer stops after 500 matches.
 - Account numbers printed in groups, after words such as **Account No.**, or below
   that heading in a table are found, and so is the same number wherever else it
   stands without a label. So are SSNs and EINs in a list with commas and no spaces.
@@ -46,18 +41,8 @@ Versioning once a stable compatibility promise is published.
 - After a search for account numbers, SSNs or EINs, the window names pages with
   other long numbers that may be one, and, after any search, pages with stamps that
   are pictures, so that you can look at them.
-- A redacted copy no longer has the hidden replacement text that some programs add
-  for screen readers, because it repeats the words of the page. Descriptions of
-  pictures stay unless they have digits or a removed word.
 - Names are found with straight or curly apostrophes, with or without accents, with
   letters a font joins, hyphenated at the end of a line, or spaced out.
-- A file with a picture that is partly cropped or covered is rebuilt, because the
-  hidden part is still in the file.
-- Redacting text finds a number that is drawn out of order, runs on to the next
-  line of a turned page, or ends in a form box, and covers it with one solid bar
-  instead of a bar for each digit.
-- Choosing one of two comments with the same words cleans only that comment. A copy
-  that has to be rebuilt as pictures has no comments, and the report says how many.
 
 ### Added
 

@@ -1,9 +1,9 @@
-"""Black out words that a person sees in a picture, such as a scanned page.
+"""Build a redacted copy as a new file of page pictures.
 
-Taking a word out of the text layer of a scan hides nothing: the picture still
-shows it, even under a black rectangle. When a match is part of a picture, the
-whole copy is therefore built as a new file of page pictures with the words
-painted out of their pixels. Nothing from the old file is carried over.
+A PDF can hold a word in many places nobody sees: under a picture, in a form
+value, a tag, a font. So a copy carries nothing over from the old file. Each
+page is drawn, the chosen words are painted out of its pixels, and a scan
+reader reads the finished picture to make the copy searchable again.
 """
 
 from __future__ import annotations
@@ -20,18 +20,21 @@ from typing import Any
 
 import numpy as np
 import pikepdf
-from pikepdf import Array, Dictionary, Name, Stream
+from pikepdf import Array, Dictionary, Name, Stream, String
 from PIL import ImageChops, ImageDraw
 import pypdfium2 as pdfium
 import pypdfium2.raw as pdfium_c
+from reportlab.pdfbase import pdfmetrics
 
 from . import ocr
+from .ocr_provenance import PAGE_MARKER
 
 DPI = 200
 MAX_PIXELS = 16_000_000
 MAX_PAGES = 500
 MAX_OUTPUT_BYTES = 256 * 1024 * 1024
 MAX_DEPTH = 8
+WORDS_FONT = "/WPT_OCR_Helvetica"
 #: Letters with accents, as the plain letter: a name is often typed both ways.
 ACCENTS = {chr(n): base for n in [*range(0xC0, 0x250), *range(0x1E00, 0x1F00)]
            if (base := unicodedata.normalize("NFD", chr(n))[0]) != chr(n) and base.isascii()}
@@ -47,9 +50,6 @@ DATE = r"(?:0?[1-9]|1[0-2])-(?:0?[1-9]|[12]\d|3[01])-(?:\d{4}|\d{2})(?!\d)|(?:19
 #: Letters that fonts join into one.
 JOINED = {"ffi": ("\ufb03", "\ufb00i", "f\ufb01"), "ffl": ("\ufb04", "\ufb00l", "f\ufb02"), "ff": ("\ufb00",), "fi": ("\ufb01",), "fl": ("\ufb02",),
           "st": ("\ufb05", "\ufb06")}
-#: How finely a page is drawn to see whether its pictures are shown whole, and how many pictures are worth comparing.
-COMPARE_SCALE = 1.5
-MAX_PICTURES_COMPARED = 500
 #: Shades of gray, of 255, that count as something to see in a picture.
 FAINT = 0.5
 #: An amount, a date or a short number.
@@ -82,8 +82,6 @@ class PageArt:
         self.pictures: list[Box] = []
         #: The picture itself for each place, where there is one.
         self.images: list[Any] = []
-        #: How each picture is laid on the page.
-        self.laid: list[tuple[float, ...] | None] = []
         #: Letters drawn in a font that does not say which letters they are.
         self.unsure_letters = False
         self.hidden_text = False
@@ -173,22 +171,21 @@ class PageArt:
                     # A picture laid down as tiles can be anywhere on the page.
                     self._add(list(self.box))
             elif op == "INLINE IMAGE":
-                self._add(self._bounds(ctm), operands[0] if operands else None, ctm)
+                self._add(self._bounds(ctm), operands[0] if operands else None)
             elif op == "Do" and operands and isinstance(xobjects, Dictionary):
                 target = xobjects.get(str(operands[0]))
                 if not isinstance(target, Stream):
                     continue
                 if target.get("/Subtype") == Name.Image:
-                    self._add(self._bounds(ctm), target, ctm)
+                    self._add(self._bounds(ctm), target)
                 elif target.get("/Subtype") == Name.Form:
                     matrix = target.get("/Matrix")
                     inner = _multiply(tuple(float(v) for v in matrix), ctm) if matrix is not None else ctm
                     self._walk(target, target.get("/Resources") or resources, inner, depth + 1)
 
-    def _add(self, box: Box, image: Any = None, ctm: tuple[float, ...] | None = None) -> None:
+    def _add(self, box: Box, image: Any = None) -> None:
         self.pictures.append(box)
         self.images.append(image)
-        self.laid.append(ctm)
 
     def measure_hidden(self, page: Any) -> "PageArt":
         """Take the places of hidden text from the PDF reader, which knows how wide the letters are."""
@@ -235,28 +232,10 @@ class PageArt:
                 image = _draw(page, 1.0).convert("L")
             area = _region(pic, frame, 1.0, image.size)
             low, high = image.crop(area).getextrema() if area[0] < area[2] and area[1] < area[3] else (0, 0)
-            # A picture that looks blank may be cropped or covered. What it holds is still in the file.
+            # One that looks blank may hold something very faint.
             if high - low > 16 or (drawn is not None and not _blank(drawn)):
                 bare.append(pic)
         return read, bare
-
-    def conceals(self, page: Any) -> bool:
-        """Whether a picture holds something that is not seen here: it looks blank, or part of it is cropped or covered."""
-        if not self.pictures:
-            return False
-        if len(self.pictures) > MAX_PICTURES_COMPARED:
-            return True
-        frame = _frame(page)
-        page.set_rotation(0)
-        image = _draw(page, 1.0).convert("L")
-        for pic, drawn in zip(self.pictures, self.images):
-            area = _region(pic, frame, 1.0, image.size)
-            low, high = image.crop(area).getextrema() if area[0] < area[2] and area[1] < area[3] else (0, 0)
-            if high - low <= 16 and (drawn is None or not _blank(drawn)):
-                return True
-        sharp = np.asarray(_draw(page, COMPARE_SCALE))
-        return any(drawn is not None and ctm is not None and _partly_hidden(drawn, ctm, sharp, frame)
-                   for drawn, ctm in zip(self.images, self.laid))
 
     def large_picture(self) -> bool:
         area = max(1.0, (self.box[2] - self.box[0]) * (self.box[3] - self.box[1]))
@@ -266,115 +245,6 @@ class PageArt:
                 max(0.0, min(pic[3], self.box[3]) - max(pic[1], self.box[1]))
         # Many scanners cut a page into strips, so the pieces count together.
         return shown / area >= PICTURE_SHARE
-
-
-def _spread(shade: Any, around: bool) -> Any:
-    """How much the shades differ in each block of 8 by 8 dots, or in the block and 4 dots around it."""
-    high, wide = -(-shade.shape[0] // 8) * 2, -(-shade.shape[1] // 8) * 2
-    full = np.pad(shade, ((0, high * 4 - shade.shape[0]), (0, wide * 4 - shade.shape[1])), mode="edge").astype(np.int16)
-    parts = full.reshape(high, 4, wide, 4)
-    out = []
-    for least, pick in ((parts.min(axis=(1, 3)), np.minimum), (parts.max(axis=(1, 3)), np.maximum)):
-        grid = np.pad(least, 1, mode="edge")
-        first, last = (0, 4) if around else (1, 3)
-        rows = pick.reduce([grid[i:high + i:2][:high // 2] for i in range(first, last)])
-        out.append(pick.reduce([rows[:, i:wide + i:2][:, :wide // 2] for i in range(first, last)]))
-    return out[1] - out[0]
-
-
-def _drawn_alone(image: Any, ctm: tuple[float, ...], box: Box, masks: bool) -> Any:
-    """Shades of one picture drawn by itself on a white page that shows this area. Without its masks, all it holds is seen."""
-    with pikepdf.Pdf.new() as sheet:
-        one = sheet.add_blank_page(page_size=(box[2] - box[0], box[3] - box[1]))
-        if isinstance(image, pikepdf.PdfInlineImage):
-            plain = image.as_pil_image().convert("RGB")
-            copy = sheet.make_stream(plain.tobytes(), Type=Name.XObject, Subtype=Name.Image, Width=plain.width, Height=plain.height,
-                                     ColorSpace=Name.DeviceRGB, BitsPerComponent=8)
-        else:
-            copy = sheet.copy_foreign(image)
-            for key in ("/OC",) if masks else ("/SMask", "/Mask", "/OC"):
-                if key in copy:
-                    del copy[key]
-        one.obj.Resources = Dictionary(XObject=Dictionary(I=copy))
-        a, b, c, d, e, f = ctm
-        one.obj.Contents = sheet.make_stream(f"{a:.5f} {b:.5f} {c:.5f} {d:.5f} {e - box[0]:.5f} {f - box[1]:.5f} cm /I Do".encode())
-        stream = BytesIO()
-        sheet.save(stream)
-    with pdfium.PdfDocument(stream.getvalue()) as doc:
-        return np.asarray(_draw(doc[0], COMPARE_SCALE)).astype(np.int16)
-
-
-def _partly_hidden(image: Any, ctm: tuple[float, ...], page: Any, frame: Box) -> bool:
-    """Whether a picture or its mask holds detail that the page does not show: cropped, clipped, covered or see-through."""
-    box = PageArt._bounds(ctm)
-    if box[2] - box[0] > 5000 or box[3] - box[1] > 5000:
-        return True
-    try:
-        over = max(frame[0] - box[0], frame[1] - box[1], box[2] - frame[2], box[3] - frame[3])
-        fine = max([float(one.get("/Width") or 1) / max(1.0, box[2] - box[0]) for one in [image, image.get("/SMask"), image.get("/Mask")] if isinstance(one, Stream)]
-                   or [image.width / max(1.0, box[2] - box[0])]) if over > 0.01 else 0.0
-        # Six dots are the least that a digit needs.
-        if over >= 4 or over * fine >= 6:
-            # Part of it is off the page. Look at that part by itself.
-            whole = _drawn_alone(image, ctm, box, False)
-            x0, y0 = (math.ceil(v * COMPARE_SCALE) - 1 for v in (frame[0] - box[0], box[3] - frame[3]))
-            x1, y1 = (int(v * COMPARE_SCALE) + 1 for v in (frame[2] - box[0], box[3] - frame[1]))
-            inside = np.zeros(whole.shape[:2], bool)
-            inside[max(0, y0):max(0, y1), max(0, x0):max(0, x1)] = True
-            for part in [whole, *(_drawn_alone(image[key], ctm, box, False) for key in ("/SMask", "/Mask")
-                                  if isinstance(image, Stream) and isinstance(image.get(key), Stream))]:
-                if any(_differs(part[..., c], ~inside) for c in range(3)):
-                    return True
-        # The same page size gives the same dots, so what is not covered is the same in both. Each color by itself:
-        # orange on gray may be as light as the gray.
-        alone = _drawn_alone(image, ctm, frame, True)
-        if alone.shape != page.shape:
-            return True
-        colors = range(3)
-        masks = [image[key] for key in ("/SMask", "/Mask") if isinstance(image, Stream) and isinstance(image.get(key), Stream)]
-        layers = [_drawn_alone(one, ctm, frame, False) for one in masks]
-        if isinstance(image, Stream) and image.get("/ImageMask"):
-            layers.append(alone)  # drawn in whatever color the page sets
-        else:
-            for c in colors:
-                detail = _spread(alone[..., c], False)
-                off = np.abs(page[..., c].astype(np.int16) - alone[..., c])
-                high, wide = detail.shape
-                changed = np.pad(off, ((0, high * 8 - off.shape[0]), (0, wide * 8 - off.shape[1]))).reshape(high, 8, wide, 8).max(axis=(1, 3))
-                if ((detail > FAINT) & (changed > 0.5 * detail)).sum() >= 2:
-                    return True
-        if isinstance(image, Stream) and ("/SMask" in image or "/Mask" in image):
-            under = _drawn_alone(image, ctm, frame, False)
-            if any(((_spread(under[..., c], False) > FAINT) & (_alike(under[..., c], page[..., c]) < 0.5)).sum() >= 2 for c in colors):
-                return True
-        for layer in layers:
-            shown = np.maximum.reduce([_alike(layer[..., 0], page[..., c]) for c in colors])
-            if ((_spread(layer[..., 0], False) > FAINT) & (shown < 0.5)).sum() >= 2:
-                return True
-    except Exception:  # the readers raise many kinds of errors; a picture that cannot be compared is not known to be shown
-        return True
-    return False
-
-
-def _alike(one: Any, two: Any) -> Any:
-    """How far each block of 8 by 8 dots shows the same shapes in both, lighter or darker: 0 for not at all, 1 for the same."""
-    high, wide = -(-one.shape[0] // 8), -(-one.shape[1] // 8)
-
-    def blocks(dots: Any) -> Any:
-        full = np.pad(dots.astype(np.float64), ((0, high * 8 - dots.shape[0]), (0, wide * 8 - dots.shape[1])), mode="edge").reshape(high, 8, wide, 8)
-        return full - full.mean(axis=(1, 3), keepdims=True)
-
-    a, b = blocks(one), blocks(two)
-    size = np.sqrt((a * a).sum(axis=(1, 3)) * (b * b).sum(axis=(1, 3)))
-    return np.abs((a * b).sum(axis=(1, 3))) / np.maximum(size, 1e-6)
-
-
-def _differs(dots: Any, where: Any) -> bool:
-    """Whether the dots of this area have detail, in at least two blocks of 8 by 8."""
-    high, wide = -(-dots.shape[0] // 8), -(-dots.shape[1] // 8)
-    room = ((0, high * 8 - dots.shape[0]), (0, wide * 8 - dots.shape[1]))
-    ends = [getattr(np.pad(np.where(where, dots, none), room, constant_values=none).reshape(high, 8, wide, 8), how)(axis=(1, 3)) for none, how in ((-999, "max"), (999, "min"))]
-    return bool((ends[0] - ends[1] > FAINT).sum() >= 2)
 
 
 def _blank(image: Any) -> bool:
@@ -549,104 +419,6 @@ def _odd_names(font: Any) -> bool:
     return any(isinstance(n, Name) and re.fullmatch(r"/(?!uni[0-9A-Fa-f]{4})[A-Za-z_.]*\d+", str(n)) for n in names)
 
 
-def _dictionaries(pdf: pikepdf.Pdf) -> list[Any]:
-    """Every dictionary and stream in the file, also those written inside another."""
-    out, todo = [], [*pdf.objects, pdf.trailer]
-    while todo:
-        one = todo.pop()
-        if isinstance(one, (Dictionary, Stream)):
-            out.append(one)
-            todo.extend(v for v in one.values() if isinstance(v, (Dictionary, Array)) and not v.is_indirect)
-        elif isinstance(one, Array):
-            todo.extend(v for v in one if isinstance(v, (Dictionary, Array)) and not v.is_indirect)
-    return out
-
-
-def leftovers(candidate: bytes) -> bool:
-    """Whether the file holds anything besides what its pages and marks draw and what draws it: a picture nobody
-    sees, a file, a script, a mask that may show words, or data of a kind that is not known here."""
-    with pikepdf.open(BytesIO(candidate)) as pdf, pdfium.PdfDocument(candidate) as doc:
-        known: set[tuple[int, int]] = set()
-
-        def draws(content: Any, resources: Any, depth: int) -> bool:
-            """Note what these drawing steps use. False when that cannot be told."""
-            if depth > MAX_DEPTH:
-                return False
-            if isinstance(content, Stream):
-                if content.objgen in known:
-                    return True
-                known.add(content.objgen)
-            held = lambda kind, name: (resources.get(kind) or {}).get(str(name)) if isinstance(resources, Dictionary) else None  # noqa: E731
-            try:
-                steps = pikepdf.parse_content_stream(content, "Do scn SCN")
-            except (pikepdf.PdfError, ValueError, RuntimeError, TypeError):
-                return False
-            for operands, operator in steps:
-                name = operands[-1] if operands else None
-                if not isinstance(name, Name):
-                    continue
-                item = held("/XObject" if str(operator) == "Do" else "/Pattern", name)
-                if not isinstance(item, Stream):
-                    continue
-                if item.get("/Subtype") == Name.Image:
-                    known.update(one.objgen for one in (item, item.get("/SMask"), item.get("/Mask")) if isinstance(one, Stream))
-                elif not draws(item, item.get("/Resources") or resources, depth + 1):
-                    return False
-            return True
-
-        for index, page in enumerate(pdf.pages):
-            content = page.obj.get("/Contents")
-            known.update(one.objgen for one in (content if isinstance(content, Array) else [content]) if isinstance(one, Stream))
-            if not draws(page, page.obj.get("/Resources") or _inherited(page.obj, "/Resources"), 0):
-                return True
-            for mark in page.obj.get("/Annots") or []:
-                for look in looks(mark) if isinstance(mark, Dictionary) else []:
-                    if not draws(look, look.get("/Resources"), 0):
-                        return True
-            if PageArt(page).conceals(doc[index]):
-                return True
-        every = _dictionaries(pdf)
-        for item in every:
-            mask = item.get("/SMask")
-            if isinstance(mask, Dictionary) and not isinstance(mask, Stream):
-                group = mask.get("/G")
-                if not isinstance(group, Stream) or _shows_words(group, None, 0) or not draws(group, group.get("/Resources"), 0):
-                    return True
-            if item.get("/Type") == Name.Font or "/BaseFont" in item or "/FontDescriptor" in item or "/FontBBox" in item:
-                parts = [item.get(k) for k in ("/ToUnicode", "/Encoding", "/CIDToGIDMap", "/CIDSet", "/FontFile", "/FontFile2", "/FontFile3")]
-                known.update(one.objgen for one in parts if isinstance(one, Stream))
-                for shape in (item.get("/CharProcs") or {}).values():
-                    if not draws(shape, item.get("/Resources"), 0) or _draws_more(shape):
-                        return True
-        for item in every:
-            if not isinstance(item, Stream) or item.objgen in known:
-                continue
-            if "/FunctionType" in item or "/ShadingType" in item or item.get("/Subtype") == Name.XML or item.get("/Type") in (Name.XRef, Name.ObjStm):
-                continue
-            # A color profile says so itself.
-            if "/N" in item and item.read_bytes()[36:40] == b"acsp":
-                continue
-            return True
-    return False
-
-
-def _draws_more(shape: Any) -> bool:
-    """Whether one letter of a font holds a picture or words of its own. Nobody sees a letter that is not used."""
-    try:
-        for operands, operator in pikepdf.parse_content_stream(shape):
-            if str(operator) in ("Do", "BT", "sh"):
-                return True
-            if str(operator) == "INLINE IMAGE":
-                one = operands[0]
-                # Old fonts draw each letter as a small stencil. One much wider than high could hold a whole number.
-                small, large = sorted((one.width, one.height))
-                if not one.image_mask or large > 300 or (small >= 6 and large > 3 * small):
-                    return True
-    except (pikepdf.PdfError, ValueError, RuntimeError, TypeError, AttributeError):
-        return True
-    return False
-
-
 def untouched(before: bytes, after: bytes, boxes_by_page: dict[int, list[Box]]) -> set[int]:
     """Pages where every letter in the boxes is still in the text."""
     with pdfium.PdfDocument(before) as old, pdfium.PdfDocument(after) as new:
@@ -805,17 +577,17 @@ def box_parts(lines: list[list[tuple[Word, Box]]]) -> list[list[tuple[Word, Box]
     return out
 
 
-def crowded(lines: list[list[tuple[Word, Box]]], most: int = 14) -> list[tuple[str, list[Box]]]:
+def crowded(lines: list[list[tuple[Word, Box]]], most: int = 14, apart: float = MAX_GAP / 2, typed: bool = False) -> list[tuple[str, list[Box]]]:
     """Rows of ten to fourteen boxes of one digit, in groups or not: a number of nine digits may be among them, with
-    other boxes at its side."""
+    other boxes at its side. Digits that are typed one at a time count too when asked."""
     out = []
     for line in lines:
         rows: list[list[tuple[Word, Box]]] = [[]]
         for word, box in line:
-            if not (word.mark and word.single and word.isdigit()):
+            if not (word.single and word.isdigit() and (word.mark or typed)):
                 rows.append([])
                 continue
-            if rows[-1] and box[0] - rows[-1][-1][1][2] > MAX_GAP / 2:
+            if rows[-1] and box[0] - rows[-1][-1][1][2] > apart:
                 rows.append([])
             rows[-1].append((word, box))
         out += [("".join(w for w, _ in row), [list(b) for w, _ in row for b in w.places]) for row in rows if 10 <= sum(len(w) for w, _ in row) <= most]
@@ -860,6 +632,10 @@ def odd_numbers(text: str, least: int, most: int, label: re.Pattern[str]) -> lis
         groups = re.split(r"[ .-]+", m[0])
         if least <= sum(map(len, groups)) <= most and (len(groups) == 1 or not all(re.fullmatch(r"(?:19|20)\d\d", g) for g in groups)):
             out.append(m.span())
+            continue
+        # Groups joined by dashes are one number, whatever stands in the next column.
+        out += [(m.start() + part.start(), m.start() + part.end()) for part in re.finditer(r"\d+(?:[-.]\d+)+", m[0])
+                if least <= sum(ch.isdigit() for ch in part[0]) <= most]
     for m in label.finditer(_hide(_AMOUNTS, text)):
         if sum(ch.isdigit() for ch in m["number"]) >= 5:
             out.append(m.span("number"))
@@ -1103,20 +879,65 @@ def _confirm(candidate: bytes, digests: list[str], black: dict[int, list[tuple[i
                 raise CannotRebuild
 
 
-def content_digest(item: Any) -> str:
-    """The same for a stream however it is packed: saving a file may pack it again."""
-    try:
-        return sha256(item.read_bytes()).hexdigest()
-    except (pikepdf.PdfError, ValueError, RuntimeError, NotImplementedError):
-        return sha256(item.read_raw_bytes()).hexdigest()
+def _word_steps(lines: list[list[tuple]], black: list[Box], turn: int) -> tuple[bytes, int]:
+    """Drawing steps for words nobody sees, each on top of its place in the picture, and how many there are. What the
+    reader made of a black area is left out."""
+    steps, count = [], 0
+    for word, box, *_ in (item for line in lines for item in line):
+        x0, y0, x1, y1 = box
+        wide, high = (y1 - y0, x1 - x0) if turn in (90, 270) else (x1 - x0, y1 - y0)
+        text = str(word)
+        if not (wide > 0 and high > 0 and 0 < len(text) <= 160 and text.isprintable()) or any(
+                max(0.0, min(x1, b[2]) - max(x0, b[0])) * max(0.0, min(y1, b[3]) - max(y0, b[1])) >= 0.5 * wide * high for b in black):
+            continue
+        try:
+            coded = text.encode("cp1252")
+        except UnicodeEncodeError:
+            continue
+        size = min(max(high / 0.75, 0.5), 1000.0)
+        stretch = max(1.0, min(10000.0, 100 * wide / pdfmetrics.stringWidth(text, "Helvetica", size)))
+        way, x, y = {0: ("1 0 0 1", x0, y0), 90: ("0 1 -1 0", x1, y0), 180: ("-1 0 0 -1", x1, y1), 270: ("0 -1 1 0", x0, y1)}[turn]
+        # The space at the end keeps this word apart from the next one.
+        steps.append(f"BT {WORDS_FONT} {size:.4f} Tf 3 Tr {stretch:.4f} Tz {way} {x:.4f} {y:.4f} Tm <{coded.hex()}20> Tj ET")
+        count += 1
+    return "\n".join(["", "q", *steps, "Q"]).encode() if steps else b"", count
 
 
-def holds(candidate: bytes, digests: set[str]) -> bool:
-    """Whether the file still holds one of these pictures, or one of the same width and height."""
+def add_words(candidate: bytes, lines_by_page: dict[int, list[list[tuple]]], black: dict[int, list[Box]], ways: dict[int, int], engine: str) -> bytes:
+    """Make a file of page pictures searchable with what a scan reader read in those same pictures. Nothing comes from
+    the old file, and the result is checked to hold only the pictures and these words."""
+    wanted: dict[int, bytes] = {}
     with pikepdf.open(BytesIO(candidate)) as pdf:
-        return bool(digests) and any(
-            isinstance(item, Stream) and (
-                content_digest(item) in digests or f"{item.get('/Width')}x{item.get('/Height')}" in digests) for item in pdf.objects)
+        font = None
+        for index, page in enumerate(pdf.pages):
+            turn = ways.get(index, int(page.obj.get("/Rotate") or 0) % 360)
+            steps, count = _word_steps(lines_by_page.get(index) or [], black.get(index, []), turn)
+            wanted[index] = page.obj.Contents.read_bytes() + steps
+            if not count:
+                continue
+            font = font or pdf.make_indirect(Dictionary(
+                Type=Name.Font, Subtype=Name.Type1, BaseFont=Name.Helvetica, Encoding=Name.WinAnsiEncoding))
+            page.obj.Resources.Font = Dictionary({WORDS_FONT: font})
+            page.obj.Contents.write(wanted[index])
+            # Says that these words are an estimate.
+            page.obj[PAGE_MARKER] = Dictionary(Version=1, Backend=String(engine), WordCount=count)
+        out = BytesIO()
+        pdf.save(out, object_stream_mode=pikepdf.ObjectStreamMode.disable, deterministic_id=True)
+    done = out.getvalue()
+    with pikepdf.open(BytesIO(candidate)) as old, pikepdf.open(BytesIO(done), attempt_recovery=False) as new:
+        allowed = {new.Root.objgen, new.Root.Pages.objgen}
+        fine = len(old.pages) == len(new.pages) and set(new.Root.keys()) == {"/Type", "/Pages"} and "/Info" not in new.trailer
+        for index, (before, page) in enumerate(zip(old.pages, new.pages)):
+            image, fonts = page.obj.Resources.XObject.Page, page.obj.Resources.get("/Font") or {}
+            allowed |= {page.obj.objgen, page.obj.Contents.objgen, image.objgen, *(f.objgen for f in fonts.values())}
+            fine = (fine and set(page.obj.keys()) - {PAGE_MARKER} == set(before.obj.keys())
+                    and set(page.obj.Resources.keys()) <= {"/XObject", "/Font"} and set(page.obj.Resources.XObject.keys()) == {"/Page"}
+                    and all(set(f.keys()) == {"/Type", "/Subtype", "/BaseFont", "/Encoding"} for f in fonts.values())
+                    and page.obj.Contents.read_bytes() == wanted[index]
+                    and image.read_raw_bytes() == before.obj.Resources.XObject.Page.read_raw_bytes())
+        if not fine or {item.objgen for item in new.objects} != allowed:
+            raise CannotRebuild
+    return done
 
 
 def upright(data: bytes, pages: Iterable[int]) -> dict[int, int]:
@@ -1355,9 +1176,9 @@ def _held(text: str, at: list[tuple[int, int, Box]], before: list[tuple[int, int
             apart = gap > (max(24.0, 3 * tall) if label and groups else MAX_GAP * (2 if dashed else 1))
         else:
             breaks.append(start)
-            # It starts again at the other side, not farther along.
-            apart = max(b[1] - a[3], a[1] - b[3]) > 2 * tall or (b[2] < a[0] if back else b[0] > a[2])
-            if not apart and not back and not text[:start].rstrip().translate(LOOKALIKES).endswith("-"):
+            # It starts again at the other side, not farther along, unless the line is set in and the number is known.
+            apart = max(b[1] - a[3], a[1] - b[3]) > 2 * tall or (not known and (b[2] < a[0] if back else b[0] > a[2]))
+            if not apart and not known and not back and not text[:start].rstrip().translate(LOOKALIKES).endswith("-"):
                 # A line that runs on starts near where the line above it started.
                 left = min(p[0] for _, p in turned if min(a[3], p[3]) > max(a[1], p[1]))
                 for p in reversed(row):

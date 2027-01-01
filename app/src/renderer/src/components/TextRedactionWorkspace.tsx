@@ -2,6 +2,7 @@ import { plainError } from '../../../shared/plain-errors'
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import type { TextRedactionApplyResult, TextRedactionMatch } from '../../../shared/text-redaction'
 import { dialogKeyHandler } from '../dialog-focus'
+import { RedactionLookOver } from './RedactionLookOver'
 
 const AVAILABLE_PATTERNS = ['ssn', 'ein', 'account', 'email'] as const
 
@@ -89,6 +90,8 @@ export function TextRedactionWorkspace({
   const [recheckNotSearched, setRecheckNotSearched] = useState<number[]>([])
   const [offPage, setOffPage] = useState(false)
   const [recheckMatches, setRecheckMatches] = useState<number | null>(null)
+  const [looking, setLooking] = useState(false)
+  const [saving, setSaving] = useState(false)
 
   useEffect(() => {
     const root = dialogRef.current
@@ -172,6 +175,7 @@ export function TextRedactionWorkspace({
         })
         applyPreviewId = narrowed.preview_id
       }
+      setSaving(true)
       const saved = await window.wpt.textRedactSave({
         path: sourcePath,
         expected_sha256: sourceSha,
@@ -181,17 +185,18 @@ export function TextRedactionWorkspace({
         approved_match_ids: selectedIds
       })
       if (saved.cancelled) {
-        onStatus?.('Vector redaction cancelled. Original file unchanged.')
+        onStatus?.('Redaction cancelled. Original file unchanged.')
         return
       }
       setResult(saved.result)
       onStatus?.(
-        `Saved redacted copy: ${saved.result.redactedMatchCount} match(es) excised, ${saved.result.rasterizedPages} rasterized page(s).${
+        `Saved redacted copy: ${saved.result.redactedMatchCount} ${saved.result.redactedMatchCount === 1 ? 'match' : 'matches'} removed.${
           saved.result.verification.verified ? '' : ' Some of it could not be checked. See the report.'}`
       )
     } catch (err) {
       setError(plainError(err, 'The redacted copy could not be saved.'))
     } finally {
+      setSaving(false)
       setBusy(false)
     }
   }, [sourcePath, sourceSha, previewId, selectedIds, matches.length, parsedTerms, patterns, onStatus])
@@ -241,9 +246,9 @@ export function TextRedactionWorkspace({
 
         <div className="preflight-body">
           <div className="preflight-fact">
-            Removes the text you find from a separate copy. The original is not changed. The rest of each
-            page stays real, searchable text, unless some of the words are part of a picture, such as a scan, or cannot
-            be shown to be gone. Then every page of the copy becomes a new picture with the words blacked out.
+            Removes the text you find from a separate copy. The original is not changed. Every page of the copy is a
+            new picture with the words blacked out, so nothing hidden in the PDF comes along. OCR then makes the copy
+            searchable.
           </div>
 
           {!result && (
@@ -281,7 +286,11 @@ export function TextRedactionWorkspace({
             </section>
           )}
 
-          {busy && <p role="status">Working…</p>}
+          {busy && (
+            <p role="status">
+              {saving ? 'Saving the copy and reading every page. A long file can take several minutes.' : 'Working…'}
+            </p>
+          )}
           {error && (
             <div className="preflight-row attention" role="alert">
               <span>!</span><p>{error}</p>
@@ -319,30 +328,30 @@ export function TextRedactionWorkspace({
             </section>
           )}
 
-          {result && (
+          {result && looking && <RedactionLookOver result={result} />}
+
+          {result && !looking && (
             <section aria-label="Redaction verification report" role="status">
-              <h3>Vector Redaction Complete</h3>
+              <h3>Redacted copy saved</h3>
               <p>
                 Output: <code>{result.output_path}</code>
               </p>
               <p>
-                {result.redactedMatchCount} match(es) excised ({result.excisedCharCount} chars,{' '}
-                {result.scrubbedMetadataCount} metadata/tag hit(s)) · {result.rasterizedPages} rasterized page(s)
+                {result.redactedMatchCount === 1 ? 'One match was' : `${result.redactedMatchCount} matches were`} blacked out.
+                {result.verification.verified
+                  ? ' Every page that had one was read again, and nothing you chose was found.'
+                  : ' Some of the copy could not be checked. See below.'}
               </p>
-              <ul>
-                <li>Raw stream &amp; byte check: <strong>{result.verification.rawBytesClean ? 'CLEAN' : 'LEAK DETECTED'}</strong></li>
-                {Object.entries(result.verification.extractors).map(([name, info]) => (
-                  <li key={name}>
-                    Extractor <code>{name}</code>: <strong>{info.clean ? 'CLEAN' : `LEAKS (${info.leaks.length})`}</strong>
-                  </li>
-                ))}
-              </ul>
-              {result.rebuilt && (
-                <p>
-                  Some of the text was part of a picture, or could not be shown to be gone any other way, so every page of
-                  this copy is a new picture. Searchable text, links, bookmarks, form boxes, comments and attached files
-                  are not in it. Run OCR on the copy to search it.
-                </p>
+              <p>
+                Every page is a new picture. Links, bookmarks, form boxes, comments and attached files are not in the copy.
+                You can search it, but the words were read by OCR, so some may be wrong.
+              </p>
+              {!!result.verification.notSearchable?.length && (
+                <Warning>
+                  OCR did not read {pageList(result.verification.notSearchable)} of the copy, so a search will not find
+                  the words there, and the last check for anything left did not cover{' '}
+                  {result.verification.notSearchable.length === 1 ? 'it' : 'them'}.
+                </Warning>
               )}
               {!!result.verification.pictureMoreFound?.length && (
                 <Warning>
@@ -370,17 +379,11 @@ export function TextRedactionWorkspace({
                 stamps={[]}
                 numbers={result.numbersToCheck ?? []}
               />
-              {!!result.verification.secondLookSkipped?.length && (
-                <p>
-                  {pageList(result.verification.secondLookSkipped)} could not be read once more the way a person sees
-                  them. The text in the file itself was searched and checked.
-                </p>
-              )}
               {!!result.commentsRemoved && (
                 <Warning>
                   {result.commentsRemoved === 1 ? 'One comment or mark' : `${result.commentsRemoved} comments or marks`} in
                   this PDF, including any you did not choose, {result.commentsRemoved === 1 ? 'is' : 'are'} not in the copy
-                  as comments, because the copy is made of pictures.
+                  as comments.
                 </Warning>
               )}
               {!!result.attachmentsRemoved && (
@@ -391,7 +394,7 @@ export function TextRedactionWorkspace({
               )}
               {recheckMatches !== null && (
                 <p>
-                  Re-check saved copy match count: <strong>{recheckMatches}</strong>
+                  Matches found when the saved copy was searched again: <strong>{recheckMatches}</strong>
                   {recheckNotSearched.length > 0 &&
                     `. This counts searchable text only. Pictures were not searched: ${pageList(recheckNotSearched)}.`}
                 </p>
@@ -401,11 +404,18 @@ export function TextRedactionWorkspace({
         </div>
 
         <footer className="preflight-actions">
-          <button type="button" onClick={onClose}>Cancel</button>
+          <button type="button" onClick={onClose}>{result ? 'Close' : 'Cancel'}</button>
           {result ? (
-            <button type="button" className="primary" onClick={() => void handleRecheck()} disabled={busy}>
-              Re-check saved copy
-            </button>
+            <>
+              <button type="button" onClick={() => setLooking((on) => !on)} disabled={busy}>
+                {looking ? 'Back to the report' : 'Look over the pages'}
+              </button>
+              {!looking && (
+                <button type="button" className="primary" onClick={() => void handleRecheck()} disabled={busy}>
+                  Re-check saved copy
+                </button>
+              )}
+            </>
           ) : (
             <button
               type="button"
