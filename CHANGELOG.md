@@ -38,12 +38,15 @@ Versioning once a stable compatibility promise is published.
   40 seconds. The report names the pages this did not reach.
 - Account numbers printed in groups, or after words such as **Account No.**, are
   found. So are SSNs and EINs in a list with commas and no spaces.
+- Names are found with straight or curly apostrophes, with or without accents, with
+  letters a font joins, hyphenated at the end of a line, or spaced out.
 - A file with a picture that is partly cropped or covered is rebuilt, because the
   hidden part is still in the file.
 - Redacting text finds a number that is drawn out of order, runs on to the next
   line of a turned page, or ends in a form box, and covers it with one solid bar
   instead of a bar for each digit.
-- Choosing one of two comments with the same words cleans only that comment.
+- Choosing one of two comments with the same words cleans only that comment. A copy
+  that has to be rebuilt as pictures has no comments, and the report says how many.
 
 ### Added
 

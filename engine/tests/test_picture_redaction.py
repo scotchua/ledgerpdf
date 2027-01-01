@@ -1568,3 +1568,164 @@ def test_pages_the_last_look_did_not_reach_are_named(tmp_path, reader, monkeypat
 
 def test_an_amount_beside_a_form_number_on_a_scan_is_not_a_match():
     assert not any(rx.search("41,250.00 1040") for rx in [*text_redaction.BUILTIN_PATTERNS.values(), *text_redaction.MISREAD_PATTERNS.values()])
+
+
+def one_comment(src, **parts):
+    with pikepdf.open(src, allow_overwriting_input=True) as doc:
+        doc.pages[0].Annots = pikepdf.Array([doc.make_indirect(pikepdf.Dictionary(
+            Type=Name.Annot, Subtype=Name.Text, Rect=[300, 300, 320, 320], **parts))])
+        doc.save(src)
+
+
+@pytest.mark.parametrize("plain", [True, False])
+def test_a_number_in_two_styles_in_a_comment(tmp_path, reader, plain):
+    src = pdf(tmp_path / "rich.pdf", typed((72, 92, "Nothing here")))
+    rich = f"<body><p>Client {SSN[:7]}<span style='font-weight:bold'>{SSN[7:]}</span> &amp; co</p></body>"
+    one_comment(src, RC=rich, **({"Contents": f"Client {SSN}"} if plain else {}))
+    result = redact(src, tmp_path / "out.pdf")
+    with pikepdf.open(tmp_path / "out.pdf") as doc:
+        note = doc.pages[0].Annots[0]
+        assert "3456" not in str(note.RC) and "[REDACTED] &amp; co" in str(note.RC)
+        assert not plain or str(note.Contents) == "Client [REDACTED]"
+    assert result["rebuilt"] is False
+
+
+def test_a_longer_number_in_the_same_comment_stays_whole(tmp_path, reader):
+    src = pdf(tmp_path / "longer.pdf", typed((72, 92, "Nothing here")))
+    one_comment(src, Contents=f"SSN {SSN}, Account No. {SSN.replace('-', '')}7")
+    found = search_sensitive_text({"path": src, "patterns": ["ssn", "account"]})["matches"]
+    redact(src, tmp_path / "out.pdf", patterns=["ssn", "account"], approved_match_ids=[m["matchId"] for m in found if m["matcher"] == "pattern:ssn"])
+    with pikepdf.open(tmp_path / "out.pdf") as doc:
+        assert str(doc.pages[0].Annots[0].Contents) == f"SSN [REDACTED], Account No. {SSN.replace('-', '')}7"
+
+
+def test_comments_lost_in_a_rebuilt_copy_are_counted(tmp_path, reader):
+    src = pdf(tmp_path / "both.pdf", typed((72, 92, "Nothing here")))
+    with pikepdf.open(src, allow_overwriting_input=True) as doc:
+        doc.pages[0].Annots = comments(doc, f"One {SSN}", f"Two {SSN}")
+        doc.pages[0].Annots.append(doc.make_indirect(field(doc, OTHER, (72, 400, 200, 420), V=OTHER)))
+        doc.save(src)
+    result = redact(src, tmp_path / "out.pdf")
+    assert result["rebuilt"] is True and result["commentsRemoved"] == 2
+
+
+def test_named_words_in_pieces_with_a_language(tmp_path, reader):
+    src = pdf(tmp_path / "lang.pdf", typed((72, 92, SSN)))
+    with pikepdf.open(src, allow_overwriting_input=True) as doc:
+        one = doc.pages[0]
+        one.Resources.Properties = pikepdf.Dictionary(
+            P0=pikepdf.Dictionary(ActualText=SSN[:7], Lang="en-US"), P1=pikepdf.Dictionary(ActualText=SSN[7:], Lang="en-US"))
+        one.contents_add(b"/Span /P0 BDC EMC /Span /P1 BDC EMC")
+        doc.save(src)
+    assert redact(src, tmp_path / "out.pdf")["rebuilt"] is True
+
+
+@pytest.mark.parametrize("how", ["faint under white", "under stripes"])
+def test_print_covered_by_a_correction_is_not_in_the_copy(tmp_path, reader, how):
+    sheet = scan([(72, 60, "Statement")])
+    shade = 204 if how == "faint under white" else 0
+    ImageDraw.Draw(sheet).text((72 * DOT, 300 * DOT), SSN, font=ImageFont.truetype(str(FONT), round(14 * DOT)), fill=(shade,) * 3)
+
+    def make(c):
+        c.drawImage(ImageReader(sheet), 0, 0, 612, 792)
+        c.setFillGray(1)
+        c.rect(60, 460, 200, 40, stroke=0, fill=1)
+        c.setFillGray(0)
+        for i in range(0 if how == "faint under white" else 10):
+            c.rect(60, 460 + 4 * i, 200, 2, stroke=0, fill=1)
+        c.showPage()
+    src = pdf(tmp_path / "covered.pdf", typed((72, 60, SSN)), make)
+    assert redact(src, tmp_path / "out.pdf")["rebuilt"] is True
+
+
+def test_a_number_only_in_a_pictures_mask(tmp_path, reader):
+    src = pdf(tmp_path / "mask.pdf", typed((72, 60, SSN)))
+    with pikepdf.open(src, allow_overwriting_input=True) as doc:
+        mask = image_stream(doc, scan([(72, 300, SSN)]).convert("L"))
+        doc.pages[0].Resources.XObject = pikepdf.Dictionary(I=image_stream(doc, scan([(72, 60, "Statement")]).convert("L"), SMask=mask))
+        doc.pages[0].contents_add(b"q 300 0 0 300 150 100 cm /I Do Q")
+        doc.save(src)
+    assert redact(src, tmp_path / "out.pdf")["rebuilt"] is True
+
+
+@pytest.mark.parametrize("where", [(250, 92), (72, 108)])
+def test_an_account_number_apart_from_its_label(tmp_path, reader, where):
+    src = pdf(tmp_path / "apart.pdf", typed((72, 40, "ACCT 888888"), (50, 92, "Account No."), (*where, "2345678901"), (72, 300, "Total")))
+    result = redact(src, tmp_path / "out.pdf", patterns=["account"])
+    assert result["redactedMatchCount"] == 2 and "2345678901" not in layer_text(tmp_path / "out.pdf")
+
+
+@pytest.mark.parametrize("far", [(72, 700), (400, 92)])
+def test_a_year_far_from_an_account_number_stays(tmp_path, reader, far):
+    src = pdf(tmp_path / "far.pdf", typed((72, 92, "ACCT 1234 5678"), (*far, "2026 totals")))
+    redact(src, tmp_path / "out.pdf", patterns=["account"])
+    left = layer_text(tmp_path / "out.pdf")
+    assert "2026 totals" in left and "5678" not in left
+
+
+def test_a_column_of_small_numbers_is_not_a_number(tmp_path, reader):
+    src = pdf(tmp_path / "column.pdf", typed((72, 92, "125"), (72, 108, "10"), (72, 124, "2026"), (300, 92, SSN)))
+    redact(src, tmp_path / "out.pdf")
+    assert "125" in layer_text(tmp_path / "out.pdf") and "2026" in layer_text(tmp_path / "out.pdf")
+
+
+def test_a_filled_form_nobody_could_read_afterwards_is_named(tmp_path, monkeypatch):
+    monkeypatch.setattr(picture_redaction, "read_page", lambda *a, **k: None)
+    src = pdf(tmp_path / "form.pdf", typed((72, 92, "Nothing here")))
+    with_fields(src, lambda doc: [field(doc, SSN, (72, 400, 200, 420), V=SSN)])
+    assert redact(src, tmp_path / "out.pdf")["verification"]["secondLookSkipped"] == [1]
+
+
+@pytest.mark.parametrize("printed, term", [
+    ("Paid to O\u2019Brien LLC", "O'Brien"), ("Paid to O'Brien LLC", "O\u2019Brien"), ("Paid to Gri\ufb01n LLC", "Grifin"),
+    ("Paid to Jos\u00e9 Diaz", "Jose Diaz"), ("Paid to Jose Diaz", "Jos\u00e9 Diaz"),
+])
+def test_names_however_they_are_typed(tmp_path, reader, printed, term):
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    pdfmetrics.registerFont(TTFont("Names", str(FONT)))
+
+    def make(c):
+        c.setFont("Names", 14)
+        c.drawString(72, 600, printed)
+        c.drawString(72, 500, "Total")
+        c.showPage()
+    result = redact(pdf(tmp_path / "name.pdf", make), tmp_path / "out.pdf", patterns=[], terms=[term])
+    left = layer_text(tmp_path / "out.pdf")
+    assert result["redactedMatchCount"] == 1 and not any(w in left for w in ("Brien", "Gri", "Jos", "Diaz"))
+
+
+def test_a_name_hyphenated_at_the_end_of_a_line_or_spaced_out(tmp_path, reader):
+    src = pdf(tmp_path / "parts.pdf", typed((300, 92, "Paid to Ander-"), (72, 108, "son today"), *((72 + 14 * i, 300, ch) for i, ch in enumerate("ANDERSON"))))
+    result = redact(src, tmp_path / "out.pdf", patterns=[], terms=["Anderson"])
+    left = layer_text(tmp_path / "out.pdf")
+    assert result["redactedMatchCount"] == 2 and "Ander" not in left and (result["rebuilt"] or "today" in left)
+
+
+def test_short_words_do_not_match_across_others(tmp_path, reader):
+    found = search_sensitive_text({"path": pdf(tmp_path / "irs.pdf", typed((72, 92, "Paid the IRS in May"))), "terms": ["theirs"]})
+    assert found["matchCount"] == 0
+
+
+def test_joined_letters_and_loose_accents():
+    for term, printed in (("Griffin", "Gri\ufb03n"), ("Griffin", "Gri\ufb00in"), ("Stone", "\ufb06one"), ("Jos\u00e9", "Jose\u0301"), ("Jose\u0301", "JOSE")):
+        [(_, rx)] = text_redaction._compile_matchers([term], [], [])
+        assert rx.fullmatch(printed.translate(picture_redaction.LOOKALIKES)), (term, printed)
+        assert picture_redaction.squeezed(term) == picture_redaction.squeezed(printed)
+
+
+def test_a_letter_without_a_name_does_not_shift_the_blackout(tmp_path, reader):
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    pdfmetrics.registerFont(TTFont("Names", str(FONT)))
+
+    def draw(text):
+        def make(c):
+            c.setFont("Names", 14)
+            c.drawString(72, 600, text)
+            c.showPage()
+        return make
+    plain, odd = (search_sensitive_text({"path": pdf(tmp_path / f"{i}.pdf", draw(text)), "patterns": ["ssn"]})["matches"]
+                  for i, text in enumerate((f"x{SSN} end", f"\ufb03{SSN} end")))
+    wide = lambda m: m["boxesPdfPt"][0][2] - m["boxesPdfPt"][0][0]  # noqa: E731
+    assert len(odd) == 1 and len(odd[0]["boxesPdfPt"]) == 1 and abs(wide(plain[0]) - wide(odd[0])) < 0.1

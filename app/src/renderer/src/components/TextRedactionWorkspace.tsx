@@ -360,6 +360,13 @@ export function TextRedactionWorkspace({
                   them. The text in the file itself was searched and checked.
                 </p>
               )}
+              {!!result.commentsRemoved && (
+                <Warning>
+                  {result.commentsRemoved === 1 ? 'One comment or mark' : `${result.commentsRemoved} comments or marks`} in
+                  this PDF, including any you did not choose, {result.commentsRemoved === 1 ? 'is' : 'are'} not in the copy
+                  as comments, because the copy is made of pictures.
+                </Warning>
+              )}
               {!!result.attachmentsRemoved && (
                 <p>
                   {result.attachmentsRemoved === 1 ? 'The file' : `The ${result.attachmentsRemoved} files`} attached to

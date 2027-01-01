@@ -14,6 +14,7 @@ from io import BytesIO
 import math
 import re
 import time
+import unicodedata
 from typing import Any
 
 import numpy as np
@@ -30,15 +31,24 @@ MAX_PIXELS = 16_000_000
 MAX_PAGES = 500
 MAX_OUTPUT_BYTES = 256 * 1024 * 1024
 MAX_DEPTH = 8
-#: Word and other programs print dashes and spaces that look ordinary and are not.
-LOOKALIKES = str.maketrans({**dict.fromkeys("\u2010\u2011\u2012\u2013\u2014\u2015\u2212\xad\ufe58\ufe63\uff0d\x02", "-"),
+#: Letters with accents, as the plain letter: a name is often typed both ways.
+ACCENTS = {chr(n): base for n in [*range(0xC0, 0x250), *range(0x1E00, 0x1F00)]
+           if (base := unicodedata.normalize("NFD", chr(n))[0]) != chr(n) and base.isascii()}
+#: Word and other programs print dashes, quotes and spaces that look ordinary and are not. Each stands for one character.
+LOOKALIKES = str.maketrans({**ACCENTS, **{chr(n): chr(n - 0xFEE0) for n in range(0xFF01, 0xFF5F)},
+                            **dict.fromkeys("\u2018\u2019\u201a\u201b\u02bc\u2032\xb4`", "'"), **dict.fromkeys("\u201c\u201d\u201e\u2033", '"'), **dict.fromkeys("\u2010\u2011\u2012\u2013\u2014\u2015\u2212\xad\ufe58\ufe63\uff0d\x02", "-"),
                             **dict.fromkeys("\xa0\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u202f\u3000\t", " ")})
 #: Words further apart than this, in points, are not read as one number. Forms print an SSN in boxes up to half an
 #: inch apart, and missing one is worse than listing three amounts that a person can leave out.
 MAX_GAP = 60.0
+#: Letters that fonts join into one.
+JOINED = {"ffi": ("\ufb03", "\ufb00i", "f\ufb01"), "ffl": ("\ufb04", "\ufb00l", "f\ufb02"), "ff": ("\ufb00",), "fi": ("\ufb01",), "fl": ("\ufb02",),
+          "st": ("\ufb05", "\ufb06")}
 #: How finely a page is drawn to see whether its pictures are shown whole, and how many pictures are worth comparing.
 COMPARE_SCALE = 1.5
 MAX_PICTURES_COMPARED = 500
+#: Shades of gray, of 255, that count as something to see in a picture.
+FAINT = 16
 #: An amount, a date or a short number.
 PLAIN_NUMBER = re.compile(r"^(?:[($-]*\d{1,3}(?:,\d{3})*(?:\.\d\d)?\)?%?|\d{1,2}/\d{1,2}/\d{2,4}|\d{1,4})$")
 #: A word read with less confidence than this, out of 100, is not relied on.
@@ -269,44 +279,72 @@ def _spread(shade: Any, around: bool) -> Any:
     return out[1] - out[0]
 
 
-def _partly_hidden(image: Any, ctm: tuple[float, ...], page: Any, frame: tuple[float, ...]) -> bool:
-    """Whether a picture, drawn by itself in the same place, shows detail where the page shows none."""
+def _drawn_alone(image: Any, ctm: tuple[float, ...], box: Box, masks: bool) -> Any:
+    """Shades of one picture drawn by itself on a white page that shows this area. Without its masks, all it holds is seen."""
+    with pikepdf.Pdf.new() as sheet:
+        one = sheet.add_blank_page(page_size=(box[2] - box[0], box[3] - box[1]))
+        if isinstance(image, pikepdf.PdfInlineImage):
+            plain = image.as_pil_image().convert("L")
+            copy = sheet.make_stream(plain.tobytes(), Type=Name.XObject, Subtype=Name.Image, Width=plain.width, Height=plain.height,
+                                     ColorSpace=Name.DeviceGray, BitsPerComponent=8)
+        else:
+            copy = sheet.copy_foreign(image)
+            for key in ("/OC",) if masks else ("/SMask", "/Mask", "/OC"):
+                if key in copy and not isinstance(copy[key], Array):
+                    del copy[key]
+        one.obj.Resources = Dictionary(XObject=Dictionary(I=copy))
+        a, b, c, d, e, f = ctm
+        one.obj.Contents = sheet.make_stream(f"{a:.5f} {b:.5f} {c:.5f} {d:.5f} {e - box[0]:.5f} {f - box[1]:.5f} cm /I Do".encode())
+        stream = BytesIO()
+        sheet.save(stream)
+    with pdfium.PdfDocument(stream.getvalue()) as doc:
+        return np.asarray(_draw(doc[0], COMPARE_SCALE).convert("L")).astype(np.int16)
+
+
+def _partly_hidden(image: Any, ctm: tuple[float, ...], page: Any, frame: Box) -> bool:
+    """Whether a picture or its mask holds detail that the page does not show: cropped, clipped, covered or see-through."""
     box = PageArt._bounds(ctm)
-    # Whole points from the page's corner, so that both drawings have the same grid.
-    left, top = math.floor(box[0] - frame[0]), math.floor(frame[3] - box[3])
-    wide, high = math.ceil(box[2] - frame[0]) - left, math.ceil(frame[3] - box[1]) - top
-    if not (0 < wide < 5000 and 0 < high < 5000):
+    if box[2] - box[0] > 5000 or box[3] - box[1] > 5000:
         return True
     try:
-        with pikepdf.Pdf.new() as sheet:
-            one = sheet.add_blank_page(page_size=(wide, high))
-            if isinstance(image, pikepdf.PdfInlineImage):
-                plain = image.as_pil_image().convert("L")
-                copy = sheet.make_stream(plain.tobytes(), Type=Name.XObject, Subtype=Name.Image, Width=plain.width, Height=plain.height,
-                                         ColorSpace=Name.DeviceGray, BitsPerComponent=8)
-            else:
-                copy = sheet.copy_foreign(image)
-                # What a mask hides is still in the file.
-                for key in ("/SMask", "/Mask", "/OC"):
-                    if key in copy and not isinstance(copy[key], Array):
-                        del copy[key]
-            one.obj.Resources = Dictionary(XObject=Dictionary(I=copy))
-            a, b, c, d, e, f = ctm
-            e, f = e - frame[0] - left, f - (frame[3] - top - high)
-            one.obj.Contents = sheet.make_stream(f"{a:.5f} {b:.5f} {c:.5f} {d:.5f} {e:.5f} {f:.5f} cm /I Do".encode())
-            stream = BytesIO()
-            sheet.save(stream)
-        with pdfium.PdfDocument(stream.getvalue()) as doc:
-            alone = np.asarray(_draw(doc[0], COMPARE_SCALE).convert("L"))
+        if max(frame[0] - box[0], frame[1] - box[1], box[2] - frame[2], box[3] - frame[3]) >= 4:
+            # Part of it is off the page. Look at that part by itself.
+            whole = _drawn_alone(image, ctm, box, False)
+            x0, y0 = (int((v - 2) * COMPARE_SCALE) for v in (frame[0] - box[0], box[3] - frame[3]))
+            x1, y1 = (math.ceil((v + 2) * COMPARE_SCALE) for v in (frame[2] - box[0], box[3] - frame[1]))
+            inside = np.zeros(whole.shape, bool)
+            inside[max(0, y0):max(0, y1), max(0, x0):max(0, x1)] = True
+            if (_spread(whole, False)[_blocks(~inside)] > FAINT).sum() >= 2:
+                return True
+        # The same page size gives the same dots, so what is not covered is the same in both.
+        alone = _drawn_alone(image, ctm, frame, True)
+        if alone.shape != page.shape:
+            return True
+        detail = _spread(alone, False)
+        off = np.abs(page.astype(np.int16) - alone)
+        high, wide = detail.shape
+        changed = np.pad(off, ((0, high * 8 - off.shape[0]), (0, wide * 8 - off.shape[1]))).reshape(high, 8, wide, 8).max(axis=(1, 3))
+        if ((detail > FAINT) & (changed > 0.5 * detail)).sum() >= 2:
+            return True
+        if isinstance(image, Stream) and (isinstance(image.get("/SMask"), Stream) or isinstance(image.get("/Mask"), Stream)):
+            shown = _spread(page.astype(np.int16), True)
+            under = [_drawn_alone(image, ctm, frame, False)]
+            for key in ("/SMask", "/Mask"):
+                if isinstance(image.get(key), Stream):
+                    under.append(_drawn_alone(image.get(key), ctm, frame, False))
+            for layer in under:
+                detail = _spread(layer, False)
+                if ((detail > FAINT) & (shown < 0.25 * detail)).sum() >= 2:
+                    return True
     except Exception:  # the readers raise many kinds of errors; a picture that cannot be compared is not known to be shown
         return True
-    shown = np.full(alone.shape, 255, np.uint8)
-    y, x = round(top * COMPARE_SCALE), round(left * COMPARE_SCALE)
-    y0, x0, y1, x1 = max(0, y), max(0, x), min(page.shape[0], y + alone.shape[0]), min(page.shape[1], x + alone.shape[1])
-    if y0 < y1 and x0 < x1:
-        shown[y0 - y:y1 - y, x0 - x:x1 - x] = page[y0:y1, x0:x1]
-    detail = _spread(alone, False)
-    return int(((detail > 60) & (_spread(shown, True) < 0.25 * detail)).sum()) >= 2
+    return False
+
+
+def _blocks(dots: Any) -> Any:
+    """Which blocks of 8 by 8 dots lie wholly in this area."""
+    high, wide = -(-dots.shape[0] // 8), -(-dots.shape[1] // 8)
+    return np.pad(dots, ((0, high * 8 - dots.shape[0]), (0, wide * 8 - dots.shape[1])), constant_values=True).reshape(high, 8, wide, 8).all(axis=(1, 3))
 
 
 def _blank(image: Any) -> bool:
@@ -642,6 +680,13 @@ def lines_seen(page: Any, marks: list[tuple[str, Box]]) -> list[list[tuple[Word,
         letters.setdefault(0, [])
     # The boxes are also read by themselves: they may lie over print.
     return [line for way, some in letters.items() for these in ([some, []] if some and marks else [some]) for line in _lines_seen(these, marks, way)]
+
+
+def characters(text: Any) -> str:
+    """The page's letters, one for each place the PDF reader counts. Its own text leaves out letters it has no name for,
+    which would put every later letter in the wrong place."""
+    codes = (pdfium_c.FPDFText_GetUnicode(text, i) for i in range(text.count_chars()))
+    return "".join(chr(c) if 0 < c < 0x110000 and not 0xD800 <= c < 0xE000 else "\ufffd" for c in codes)
 
 
 def _way(text: Any, index: int) -> int:
@@ -1046,16 +1091,25 @@ def find_in_lines(lines: list[list[tuple[str, Box]]], patterns: list[re.Pattern[
         text += word.translate(LOOKALIKES)
     out: list[tuple[str, list[Box]]] = []
     seen: list[tuple[int, int]] = []
-    every = sorted({m.span() for rx in patterns for m in rx.finditer(text) if m.end() > m.start()}, key=lambda s: (s[0] - s[1], s[0]))
+
+
+    def pieces(start: int, end: int) -> list[tuple[int, int, Box]]:
+        # Letters of a form box all have the place of the box.
+        return [(max(a, start) - start, min(b, end) - max(a, start), one) for a, b, box, word in spans if a < end and start < b
+                for one in [_around(_piece(word, box, a, b, start, end))]]
+
+    every = sorted({(a, b) for rx in patterns for a, b, whole in held_matches(rx, text, pieces) if whole}, key=lambda s: (s[0] - s[1], s[0]))
     for start, end in every:
         if any(start < b and a < end for a, b in seen):
             continue
         boxes = [piece for a, b, box, word in spans if a < end and start < b for piece in _piece(word, box, a, b, start, end)]
-        if wide_gap(text[start:end], boxes):
-            continue
         seen.append((start, end))
         out.append((text[start:end], boxes))
     return out
+
+
+def _around(boxes: list[Box]) -> Box:
+    return [min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes)]
 
 
 def _piece(word: str, box: Box, a: int, b: int, start: int, end: int) -> list[Box]:
@@ -1078,12 +1132,56 @@ def _piece(word: str, box: Box, a: int, b: int, start: int, end: int) -> list[Bo
              min(box[2], box[0] + (min(end, b) - a + 0.5) * step), box[3]]]
 
 
-def wide_gap(text: str, boxes: list[Box]) -> bool:
-    """Whether a match without dashes jumps over a gap as wide as the ones between columns: 125 | 10 | 2026."""
-    if "-" in text.translate(LOOKALIKES):
-        return False
-    return any(min(a[3], b[3]) - max(a[1], b[1]) > 0.5 * min(a[3] - a[1], b[3] - b[1]) and b[0] - a[2] > MAX_GAP
-               for a, b in zip(boxes, boxes[1:]))
+def _held(text: str, at: list[tuple[int, int, Box]]) -> int:
+    """How much of a match stands together on the page. Numbers of three columns, or far down the page, are not one
+    number: 125 | 10 | 2026. Each piece has its start, its length and its place. A label such as Account No. may stand
+    well to the left of its number."""
+    dashed = "-" in text.translate(LOOKALIKES)
+    label = re.match(r"[^\W\d]", text) is not None
+    first = next((i for i, ch in enumerate(text) if ch.isdigit()), 0)
+    votes = sum((1 if b[3] - b[1] > b[2] - b[0] else -1) for _, n, b in at if n > 1)
+    if not votes:
+        votes = sum((1 if min(a[2], b[2]) > max(a[0], b[0]) else 0) - (1 if min(a[3], b[3]) > max(a[1], b[1]) else 0)
+                    for (_, _, a), (_, _, b) in zip(at, at[1:]))
+    turned = [(s, [b[1], b[0], b[3], b[2]] if votes > 0 else b) for s, _, b in at]
+    breaks = []
+    for (_, a), (start, b) in zip(turned, turned[1:]):
+        tall = max(a[3] - a[1], b[3] - b[1])
+        same_line = min(a[3], b[3]) - max(a[1], b[1]) > 0.5 * min(a[3] - a[1], b[3] - b[1])
+        gap = max(b[0] - a[2], a[0] - b[2])
+        if label and start <= first:
+            apart = not same_line and max(b[1] - a[3], a[1] - b[3]) > 2 * tall
+        elif dashed and not label:
+            apart = False
+        elif same_line:
+            apart = gap > MAX_GAP
+        else:
+            breaks.append(start)
+            apart = max(b[1] - a[3], a[1] - b[3]) > 2 * tall
+        if apart:
+            return start
+    # A number may run on to the next line. Over three lines it is a column of numbers.
+    return breaks[0] if len(breaks) > 1 and not label else len(text)
+
+
+def held_matches(rx: re.Pattern[str], text: str, places: Any) -> Iterable[tuple[int, int, bool]]:
+    """Matches as start and end, and whether each stands together. One that runs too far is cut where it parts."""
+    at = 0
+    while (m := rx.search(text, at)) is not None:
+        start, end = m.span()
+        if end == start:
+            at = end + 1
+            continue
+        cut = start + _held(text[start:end], places(start, end))
+        if cut < end:
+            yield start, end, False
+            shorter = rx.match(text, start, cut)
+            if shorter is None or shorter.end() == start:
+                at = start + 1
+                continue
+            end = shorter.end()
+        yield start, end, True
+        at = end
 
 
 def place(lines: list[list[tuple]], matches: list[dict[str, Any]]) -> tuple[dict[str, list[Box]], set[str]]:
@@ -1170,8 +1268,22 @@ def scraps(lines: list[list[tuple[str, Box]]], black: list[Box], removed: list[s
 
 def loose(text: str) -> re.Pattern[str]:
     """The same words however the reader spaced them or read their dashes."""
-    return re.compile(r"[\s\-.,:#]*".join(re.escape(ch) for ch in squeezed(text)) or r"(?!)", re.IGNORECASE)
+    return re.compile(letters(squeezed(text), r"[\s\-.,:#]*") or r"(?!)", re.IGNORECASE)
+
+
+def letters(text: str, between: str) -> str:
+    """A pattern for these letters with something allowed between them, also where a font joins them, such as fi, or
+    keeps an accent apart."""
+    out, at = [], 0
+    while at < len(text):
+        joined = next((k for k in JOINED if text[at:at + len(k)].casefold() == k), None)
+        one = text[at:at + len(joined or " ")]
+        plain = between.join(re.escape(ch) + "[\u0300-\u036f]*" for ch in one)
+        out.append(f"(?:{plain}|{'|'.join(JOINED[joined])})" if joined else plain)
+        at += len(one)
+    return between.join(out)
 
 
 def squeezed(text: str) -> str:
-    return re.sub(r"[\s\-.,:#]+", "", text.translate(LOOKALIKES)).casefold()
+    plain = "".join(ch for ch in unicodedata.normalize("NFKD", text.translate(LOOKALIKES)) if not unicodedata.combining(ch))
+    return re.sub(r"[\s\-.,:#]+", "", plain).casefold()

@@ -36,6 +36,8 @@ export interface TextRedactionApplyResult {
   scannedPages?: number[]
   /** Files attached to the source. None of them go into the copy. */
   attachmentsRemoved?: number
+  /** Comments and marks in the source that a rebuilt copy does not have as comments. */
+  commentsRemoved?: number
   verification: {
     verified: boolean
     rawBytesClean: boolean
