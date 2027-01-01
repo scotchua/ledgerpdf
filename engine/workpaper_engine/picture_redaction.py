@@ -36,6 +36,9 @@ LOOKALIKES = str.maketrans({**dict.fromkeys("\u2010\u2011\u2012\u2013\u2014\u201
 #: Words further apart than this, in points, are not read as one number. Forms print an SSN in boxes up to half an
 #: inch apart, and missing one is worse than listing three amounts that a person can leave out.
 MAX_GAP = 60.0
+#: How finely a page is drawn to see whether its pictures are shown whole, and how many pictures are worth comparing.
+COMPARE_SCALE = 1.5
+MAX_PICTURES_COMPARED = 500
 #: An amount, a date or a short number.
 PLAIN_NUMBER = re.compile(r"^(?:[($-]*\d{1,3}(?:,\d{3})*(?:\.\d\d)?\)?%?|\d{1,2}/\d{1,2}/\d{2,4}|\d{1,4})$")
 #: A word read with less confidence than this, out of 100, is not relied on.
@@ -66,6 +69,8 @@ class PageArt:
         self.pictures: list[Box] = []
         #: The picture itself for each place, where there is one.
         self.images: list[Any] = []
+        #: How each picture is laid on the page.
+        self.laid: list[tuple[float, ...] | None] = []
         #: Letters drawn in a font that does not say which letters they are.
         self.unsure_letters = False
         self.hidden_text = False
@@ -155,21 +160,22 @@ class PageArt:
                     # A picture laid down as tiles can be anywhere on the page.
                     self._add(list(self.box))
             elif op == "INLINE IMAGE":
-                self._add(self._bounds(ctm), operands[0] if operands else None)
+                self._add(self._bounds(ctm), operands[0] if operands else None, ctm)
             elif op == "Do" and operands and isinstance(xobjects, Dictionary):
                 target = xobjects.get(str(operands[0]))
                 if not isinstance(target, Stream):
                     continue
                 if target.get("/Subtype") == Name.Image:
-                    self._add(self._bounds(ctm), target)
+                    self._add(self._bounds(ctm), target, ctm)
                 elif target.get("/Subtype") == Name.Form:
                     matrix = target.get("/Matrix")
                     inner = _multiply(tuple(float(v) for v in matrix), ctm) if matrix is not None else ctm
                     self._walk(target, target.get("/Resources") or resources, inner, depth + 1)
 
-    def _add(self, box: Box, image: Any = None) -> None:
+    def _add(self, box: Box, image: Any = None, ctm: tuple[float, ...] | None = None) -> None:
         self.pictures.append(box)
         self.images.append(image)
+        self.laid.append(ctm)
 
     def measure_hidden(self, page: Any) -> "PageArt":
         """Take the places of hidden text from the PDF reader, which knows how wide the letters are."""
@@ -222,9 +228,11 @@ class PageArt:
         return read, bare
 
     def conceals(self, page: Any) -> bool:
-        """Whether a picture that looks blank here holds something all the same."""
+        """Whether a picture holds something that is not seen here: it looks blank, or part of it is cropped or covered."""
         if not self.pictures:
             return False
+        if len(self.pictures) > MAX_PICTURES_COMPARED:
+            return True
         frame = _frame(page)
         page.set_rotation(0)
         image = _draw(page, 1.0).convert("L")
@@ -233,7 +241,9 @@ class PageArt:
             low, high = image.crop(area).getextrema() if area[0] < area[2] and area[1] < area[3] else (0, 0)
             if high - low <= 16 and (drawn is None or not _blank(drawn)):
                 return True
-        return False
+        sharp = np.asarray(_draw(page, COMPARE_SCALE).convert("L"))
+        return any(drawn is not None and ctm is not None and _partly_hidden(drawn, ctm, sharp, frame)
+                   for drawn, ctm in zip(self.images, self.laid))
 
     def large_picture(self) -> bool:
         area = max(1.0, (self.box[2] - self.box[0]) * (self.box[3] - self.box[1]))
@@ -243,6 +253,60 @@ class PageArt:
                 max(0.0, min(pic[3], self.box[3]) - max(pic[1], self.box[1]))
         # Many scanners cut a page into strips, so the pieces count together.
         return shown / area >= PICTURE_SHARE
+
+
+def _spread(shade: Any, around: bool) -> Any:
+    """How much the shades differ in each block of 8 by 8 dots, or in the block and 4 dots around it."""
+    high, wide = -(-shade.shape[0] // 8) * 2, -(-shade.shape[1] // 8) * 2
+    full = np.pad(shade, ((0, high * 4 - shade.shape[0]), (0, wide * 4 - shade.shape[1])), mode="edge").astype(np.int16)
+    parts = full.reshape(high, 4, wide, 4)
+    out = []
+    for least, pick in ((parts.min(axis=(1, 3)), np.minimum), (parts.max(axis=(1, 3)), np.maximum)):
+        grid = np.pad(least, 1, mode="edge")
+        first, last = (0, 4) if around else (1, 3)
+        rows = pick.reduce([grid[i:high + i:2][:high // 2] for i in range(first, last)])
+        out.append(pick.reduce([rows[:, i:wide + i:2][:, :wide // 2] for i in range(first, last)]))
+    return out[1] - out[0]
+
+
+def _partly_hidden(image: Any, ctm: tuple[float, ...], page: Any, frame: tuple[float, ...]) -> bool:
+    """Whether a picture, drawn by itself in the same place, shows detail where the page shows none."""
+    box = PageArt._bounds(ctm)
+    # Whole points from the page's corner, so that both drawings have the same grid.
+    left, top = math.floor(box[0] - frame[0]), math.floor(frame[3] - box[3])
+    wide, high = math.ceil(box[2] - frame[0]) - left, math.ceil(frame[3] - box[1]) - top
+    if not (0 < wide < 5000 and 0 < high < 5000):
+        return True
+    try:
+        with pikepdf.Pdf.new() as sheet:
+            one = sheet.add_blank_page(page_size=(wide, high))
+            if isinstance(image, pikepdf.PdfInlineImage):
+                plain = image.as_pil_image().convert("L")
+                copy = sheet.make_stream(plain.tobytes(), Type=Name.XObject, Subtype=Name.Image, Width=plain.width, Height=plain.height,
+                                         ColorSpace=Name.DeviceGray, BitsPerComponent=8)
+            else:
+                copy = sheet.copy_foreign(image)
+                # What a mask hides is still in the file.
+                for key in ("/SMask", "/Mask", "/OC"):
+                    if key in copy and not isinstance(copy[key], Array):
+                        del copy[key]
+            one.obj.Resources = Dictionary(XObject=Dictionary(I=copy))
+            a, b, c, d, e, f = ctm
+            e, f = e - frame[0] - left, f - (frame[3] - top - high)
+            one.obj.Contents = sheet.make_stream(f"{a:.5f} {b:.5f} {c:.5f} {d:.5f} {e:.5f} {f:.5f} cm /I Do".encode())
+            stream = BytesIO()
+            sheet.save(stream)
+        with pdfium.PdfDocument(stream.getvalue()) as doc:
+            alone = np.asarray(_draw(doc[0], COMPARE_SCALE).convert("L"))
+    except Exception:  # the readers raise many kinds of errors; a picture that cannot be compared is not known to be shown
+        return True
+    shown = np.full(alone.shape, 255, np.uint8)
+    y, x = round(top * COMPARE_SCALE), round(left * COMPARE_SCALE)
+    y0, x0, y1, x1 = max(0, y), max(0, x), min(page.shape[0], y + alone.shape[0]), min(page.shape[1], x + alone.shape[1])
+    if y0 < y1 and x0 < x1:
+        shown[y0 - y:y1 - y, x0 - x:x1 - x] = page[y0:y1, x0:x1]
+    detail = _spread(alone, False)
+    return int(((detail > 60) & (_spread(shown, True) < 0.25 * detail)).sum()) >= 2
 
 
 def _blank(image: Any) -> bool:
@@ -1097,7 +1161,9 @@ def scraps(lines: list[list[tuple[str, Box]]], black: list[Box], removed: list[s
             if wide > 0 and tall > 0 and wide * tall >= 0.7 * (box[2] - box[0]) * (box[3] - box[1]):
                 # Letters made out of solid black. The area was checked to be black all over.
                 break
-            if box[1] < b[3] and b[1] < box[3] and box[0] < b[2] + high and b[0] - high < box[2]:
+            # A longer piece also counts just above or below: the black area may be on the wrong line.
+            slack = high if len(part) >= 3 and part.isdigit() and any(part in whole and part != whole for whole in removed) else 0.0
+            if box[1] < b[3] + slack and b[1] - slack < box[3] and box[0] < b[2] + high and b[0] - high < box[2]:
                 return True
     return False
 

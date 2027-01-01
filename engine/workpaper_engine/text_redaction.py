@@ -48,22 +48,26 @@ from . import picture_redaction
 from .edit_copy_io import publish_new_pdf
 from .pdf_snapshot import read_pdf_snapshot
 
+_ACCOUNT = r"\b(?:ACCOUNT|ACCT|ACC|A/C)\.?\s*(?:NUMBER|NUM|NBR|NO)?[-.#:\s]*"
 BUILTIN_PATTERNS: dict[str, re.Pattern[str]] = {
     # Also one digit to a box, as tax forms print them.
-    "ssn": re.compile(r"(?<![0-9A-Za-z])(?<![0-9][.,])(?:\d{3}(?:\s?[-.]\s?|\s)?\d{2}(?:\s?[-.]\s?|\s)?\d{4}|\d(?:\s\d){2}\s?-?\s?\d\s\d\s?-?\s?\d(?:\s\d){3})(?![0-9A-Za-z])"),
-    "ein": re.compile(r"(?<![0-9A-Za-z])(?<![0-9][.,])(?:\d{2}(?:\s?-\s*|\s)?\d{7}|\d\s\d\s?-?\s?\d(?:\s\d){6})(?![0-9A-Za-z])"),
-    "account": re.compile(r"\b(?:ACCT|ACC)[-#:\s]*\d{6,16}\b", re.IGNORECASE),
+    # With both dashes it counts whatever letter or comma is beside it, as in an old Medicare number or a list. Without
+    # them, a number after a comma or point is more likely the end of an amount.
+    "ssn": re.compile(r"(?<![0-9])\d{3}\s?-\s?\d{2}\s?-\s?\d{4}(?![0-9])|(?<![0-9A-Za-z])(?<![0-9]\.)\d{9}(?![0-9A-Za-z])|(?<![0-9A-Za-z])(?:(?<![0-9][.,])|(?<=[0-9]{4},))(?:\d{3}(?:\s?[-.]\s?|\s)?\d{2}(?:\s?[-.]\s?|\s)?\d{4}|\d(?:\s\d){2}\s?-?\s?\d\s\d\s?-?\s?\d(?:\s\d){3})(?![0-9A-Za-z])"),
+    "ein": re.compile(r"(?<![0-9])(?<![0-9][.])\d{2}\s?-\s?\d{7}(?![0-9])|(?<![0-9A-Za-z])(?<![0-9]\.)\d{9}(?![0-9A-Za-z])|(?<![0-9A-Za-z])(?:(?<![0-9][.,])|(?<=[0-9]{4},))(?:\d{2}(?:\s?-\s*|\s)?\d{7}|\d\s\d\s?-?\s?\d(?:\s\d){6})(?![0-9A-Za-z])"),
+    # In one piece, or in groups of two to five digits as on a statement.
+    "account": re.compile(_ACCOUNT + r"(?:\d{6,20}(?:-\d{1,6})*\b|(?=(?:[ -]?\d){6,20}(?!\d))\d{2,5}(?:[ -]\d{2,5})+(?![.,]?\d))", re.IGNORECASE),
     "email": re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"),
 }
 #: What a scan reader makes of a digit it is unsure of, such as a slash for a 7. At least six of the nine must be digits.
 _D = r"[0-9OoQDIil|/!\]SsBZzGgTqA?]"
 MISREAD_PATTERNS = {
-    "ssn": re.compile(rf"(?<![0-9A-Za-z])(?=(?:[^\d\n]{{0,3}}\d){{6}}){_D}{{3}}\s?[-.~_]\s?{_D}{{2}}\s?[-.~_\s]\s?{_D}{{4}}(?![0-9A-Za-z])"
-                      rf"|(?<![0-9A-Za-z])(?=(?:[^\d\n]{{0,3}}\d){{6}}){_D}{{3}}\s{_D}{{2}}\s?[-.~_\s]\s?{_D}{{4}}(?![0-9A-Za-z])"),
-    "ein": re.compile(rf"(?<![0-9A-Za-z])(?=(?:[^\d\n]{{0,3}}\d){{6}}){_D}{{2}}\s?[-.~_]\s?{_D}{{7}}(?![0-9A-Za-z])"),
+    "ssn": re.compile(rf"(?<![0-9A-Za-z])(?<![0-9][.,])(?=(?:[^\d\n]{{0,3}}\d){{6}}){_D}{{3}}\s?[-.~_]\s?{_D}{{2}}\s?[-.~_\s]\s?{_D}{{4}}(?![0-9A-Za-z])"
+                      rf"|(?<![0-9A-Za-z])(?<![0-9][.,])(?=(?:[^\d\n]{{0,3}}\d){{6}}){_D}{{3}}\s{_D}{{2}}\s?[-.~_\s]\s?{_D}{{4}}(?![0-9A-Za-z])"),
+    "ein": re.compile(rf"(?<![0-9A-Za-z])(?<![0-9][.,])(?=(?:[^\d\n]{{0,3}}\d){{6}}){_D}{{2}}\s?[-.~_]\s?{_D}{{7}}(?![0-9A-Za-z])"),
 }
 #: An account number split over form boxes.
-SPLIT_ACCOUNT = re.compile(r"\b(?:ACCT|ACC)[-#:\s]*\d(?:[\s-]?\d){5,15}\b", re.IGNORECASE)
+SPLIT_ACCOUNT = re.compile(_ACCOUNT + r"\d(?:[\s-]?\d){5,19}\b", re.IGNORECASE)
 #: How long to spend reading pages of typed text once more, as a last look for matches the search missed.
 LAST_LOOK_SECONDS = 40
 MAX_TERM_LEN = 200
@@ -368,11 +372,19 @@ def _scan_attachments(pdf: pikepdf.Pdf, matchers, hits: dict[str, list[str]]) ->
 
 
 def _inline_words(drawing: Any) -> list[str] | None:
-    """Words written into the drawing steps for screen readers. None when the steps cannot be read."""
+    """Words for screen readers that the drawing steps hold, or name, in order. None when the steps cannot be read."""
     out: list[str] = []
+    held = (drawing.obj if isinstance(drawing, pikepdf.Page) else drawing).get("/Resources")
+    if held is None and isinstance(drawing, pikepdf.Page):
+        held = picture_redaction._inherited(drawing.obj, "/Resources")
+    named = held.get("/Properties") if isinstance(held, Dictionary) else None
     try:
         for operands, _ in pikepdf.parse_content_stream(drawing, "BDC DP"):
-            out += [str(v) for o in operands if isinstance(o, Dictionary) for v in o.values() if isinstance(v, pikepdf.String)]
+            for o in operands:
+                if isinstance(o, Name) and isinstance(named, Dictionary):
+                    o = named.get(str(o))
+                if isinstance(o, Dictionary):
+                    out += [str(v) for v in o.values() if isinstance(v, pikepdf.String)]
     except (pikepdf.PdfError, ValueError, RuntimeError, TypeError):
         return None
     return out
@@ -1445,10 +1457,12 @@ def _mark_matches(marks: list[dict[str, Any]], source_sha: str, matchers: list[t
     """Matches in form boxes, stamps and notes, which the page's own text does not hold. The whole mark is the place."""
     out: list[dict[str, Any]] = []
 
-    def add(label: str, text: str, found: list[dict[str, Any]]) -> None:
+    def add(label: str, text: str, found: list[dict[str, Any]], at: tuple[int, int, int] | None) -> None:
         text, boxes = " ".join(text.split()), [m["box"] for m in found]
         page, key = found[0]["page"], picture_redaction.squeezed(text)
-        if any(o["pageIndex"] == page and picture_redaction.squeezed(o["text"]) == key and o["boxesPdfPt"] == boxes for o in out):
+        same = next((o for o in out if o["pageIndex"] == page and picture_redaction.squeezed(o["text"]) == key and o["note"] == found[0]["note"]), None)
+        if same is not None:
+            same["noteSpans"] += [at] if at else []
             return
         if len(out) >= MAX_MATCHES:
             raise _too_many()
@@ -1456,16 +1470,17 @@ def _mark_matches(marks: list[dict[str, Any]], source_sha: str, matchers: list[t
             "matchId": _match_id(source_sha, page, len(out), len(out) + 1, f"mark:{label}", text),
             "pageIndex": page, "pageNumber": page + 1, "matcher": label, "text": text, "maskedText": _mask_preview(text),
             "charRange": [0, 0], "boxesPdfPt": boxes, "inMark": True,
-            # Only the words of a comment: there is nothing on the page to black out.
-            "noteOnly": not any(m["drawn"] or m["field"] for m in found), "note": found[0]["note"],
+            # Only the words of a comment, which may have an icon: there is nothing on the page to black out.
+            "noteOnly": not any(m["field"] or m["picture"] or m["letters"].strip() or m["text"].strip() for m in found),
+            "note": found[0]["note"], "noteSpans": [at] if at else [],
         })
 
     shown = [m for m in marks if not m["hidden"]]
     for mark in shown:
-        for text in (*mark["values"], mark["letters"], mark["text"], re.sub(r"\s+", "", mark["letters"] or mark["text"])):
+        for which, text in enumerate((*mark["values"], mark["letters"], mark["text"], re.sub(r"\s+", "", mark["letters"] or mark["text"]))):
             for label, rx in matchers:
                 for m in rx.finditer(text.translate(LOOKALIKES)):
-                    add(label, m.group(0), [mark])
+                    add(label, m.group(0), [mark], (which, m.start(), m.end()) if which < len(mark["values"]) else None)
     return out
 
 
@@ -1479,7 +1494,9 @@ def _seen_matches(
     with pdfium.PdfDocument(data) as doc:
         for page in range(len(doc)):
             typed = [(m["letters"] or m["values"][0], m["box"]) for m in marks
-                     if m["page"] == page and not m["hidden"] and (m["drawn"] or m["field"]) and (m["letters"] or m["values"]) and m["box"][3] - m["box"][1] < 40]
+                     if m["page"] == page and not m["hidden"] and (m["letters"] or (m["field"] and m["values"]))]
+            # A tall stamp or a box of many words is not part of a line.
+            typed = [(word, box) for word, box in typed if len(word) <= 24 or box[3] - box[1] < 40]
             known = [m for m in existing if m["pageIndex"] == page and m["boxesPdfPt"]]
             in_boxes = [box for _, box in typed]
             lines = picture_redaction.lines_seen(doc[page], typed)
@@ -1487,7 +1504,7 @@ def _seen_matches(
             for some in [*([line] for line in lines), lines]:
                 for label, rx in _in_lines(matchers):
                     for text, boxes in picture_redaction.find_in_lines(some, [rx] if label != "pattern:account" else [rx, SPLIT_ACCOUNT]):
-                        if SPLIT_ACCOUNT.fullmatch(text) and not rx.search(text) and not any(b in in_boxes for b in boxes):
+                        if label == "pattern:account" and not rx.search(text) and not any(b in in_boxes for b in boxes):
                             continue
                         if some is lines and "-" not in text and not label.startswith("literal:"):
                             continue
@@ -1498,12 +1515,40 @@ def _seen_matches(
                             continue
                         if len(out) >= MAX_MATCHES:
                             raise _too_many()
-                        out.append({
+                        match = {
                             "matchId": _match_id(source_sha, page, len(out), len(out) + 1, f"seen:{label}", text),
                             "pageIndex": page, "pageNumber": page + 1, "matcher": label, "text": text, "maskedText": _mask_preview(text),
                             "charRange": [0, 0], "boxesPdfPt": boxes, "inMark": True,
-                        })
+                            # The form boxes among the places. Any other place is where the file says the letters are.
+                            "seen": True, "formBoxes": [b for b in boxes if any(_covered(b, [f]) for f in in_boxes)],
+                        }
+                        plain = None if match["formBoxes"] else _letters_at(doc[page], text, boxes)
+                        if plain:
+                            # Letters in a row after all, so they can be taken out like any other words.
+                            match = {k: v for k, v in match.items() if k not in ("inMark", "seen", "formBoxes")} | plain
+                        out.append(match)
     return out
+
+
+def _letters_at(page: Any, text: str, boxes: list[list[float]]) -> dict[str, Any] | None:
+    """The words as the file has them, when its letters there are in a row and upright."""
+    read = page.get_textpage()
+    try:
+        full = read.get_text_range(0, read.count_chars()) if read.count_chars() > 0 else ""
+        if len(full) != read.count_chars():
+            return None
+        at = [i for i, ch in enumerate(full) if not ch.isspace()]
+        plain = "".join(full[i] for i in at).translate(LOOKALIKES)
+        wanted = re.sub(r"\s+", "", text).translate(LOOKALIKES)
+        start = plain.find(wanted) if wanted else -1
+        while start >= 0:
+            chars = at[start:start + len(wanted)]
+            if all(_covered(list(read.get_charbox(i)), boxes) for i in chars):
+                return {"charRange": [chars[0], chars[-1] + 1], "text": " ".join(full[chars[0]:chars[-1] + 1].split())}
+            start = plain.find(wanted, start + 1)
+        return None
+    finally:
+        read.close()
 
 
 def _solid(boxes: list[list[float]], in_boxes: list[list[float]]) -> list[list[float]]:
@@ -1612,6 +1657,8 @@ def _same_spot(a: dict[str, Any], b: dict[str, Any]) -> bool:
     """Whether two matches overlap, or may."""
     if a["pageIndex"] != b["pageIndex"]:
         return False
+    if a.get("noteOnly") and b.get("noteOnly") and a["note"] == b["note"]:
+        return any(x[0] == y[0] and x[1] < y[2] and y[1] < x[2] for x in a["noteSpans"] for y in b["noteSpans"])
     if a.get("noteOnly") or b.get("noteOnly"):
         return False
     if a.get("inMark") or b.get("inMark"):
@@ -1720,6 +1767,8 @@ def _values(note: Any) -> list[str]:
             for one in held if isinstance(held, Array) else [held]:
                 if isinstance(one, (str, pikepdf.String)):
                     out.append(str(one))
+        if note.get("/Subtype") not in (None, Name.Widget):
+            out += [str(note.get(k)) for k in ("/Subj", "/T") if isinstance(note.get(k), pikepdf.String)]
         note = note.get("/Parent") if note.get("/FT") is not None or note.get("/Subtype") == Name.Widget or note.get("/T") is not None else None
         if not isinstance(note, Dictionary):
             break
@@ -1837,13 +1886,16 @@ def _clean_note(note: Any, text: str) -> bool:
 def _last_look(
     candidate: bytes, pages: list[int], unselected: list[dict[str, Any]], matchers: list[tuple[str, re.Pattern[str]]], deadline: float,
     ways: dict[int, int],
-) -> list[int]:
+) -> tuple[list[int], list[int]]:
     """Read pages of typed text the way a person would, and search again. This is a second look: the file itself has
-    already been checked. It finds what the search could not, such as letters the file calls something else."""
-    found = []
+    already been checked. It finds what the search could not, such as letters the file calls something else.
+    Also says which pages it could not look at."""
+    found, skipped = [], []
     squeezed = picture_redaction.squeezed
     for index in dict.fromkeys(pages):
         lines = _read(candidate, index, ways) if time.monotonic() < deadline else None
+        if lines is None:
+            skipped.append(index + 1)
         staying = [squeezed(m["text"]) for m in unselected if m["pageIndex"] == index]
         for line in lines or []:
             for text, _ in picture_redaction.find_in_lines([[w for w in line if w[2]]], [rx for _, rx in matchers]):
@@ -1851,7 +1903,7 @@ def _last_look(
                     staying.remove(squeezed(text))
                 elif index + 1 not in found:
                     found.append(index + 1)
-    return found
+    return found, sorted(skipped)
 
 
 def _read(candidate: bytes, index: int, ways: dict[int, int]) -> list[list[tuple[str, list[float], bool]]] | None:
@@ -1980,12 +2032,22 @@ def redact_sensitive_text(command: dict[str, Any], mode: str = "apply") -> dict[
     selected_by_page: dict[int, list[dict[str, Any]]] = {}
     boxes_by_page: dict[int, list[list[float]]] = {}
     mark_boxes: dict[int, list[list[float]]] = {}
-    in_marks = [m for m in selected if m.get("inMark") and not m.get("noteOnly")]
+    with pikepdf.open(BytesIO(data), attempt_recovery=False) as pdf:
+        # Words put together by eye on a scan are where the page shows them, not where the text layer says.
+        loose_seen: dict[int, list[dict[str, Any]]] = {}
+        for m in all_matches:
+            if m.get("seen") and len(m["formBoxes"]) < len(m["boxesPdfPt"]):
+                loose_seen.setdefault(m["pageIndex"], []).append(m)
+        on_scans = {m["matchId"] for i in _pages_to_redraw(pdf, data, loose_seen) for m in loose_seen[i]}
+    selected_pages = sorted({*selected_pages, *(m["pageIndex"] for m in selected if m["matchId"] in on_scans)})
+    in_marks = [m for m in selected if m.get("inMark") and not m.get("noteOnly") and m["matchId"] not in on_scans]
     notes = [m for m in selected if m.get("noteOnly")]
     for m in in_marks:
         mark_boxes.setdefault(m["pageIndex"], []).extend(m["boxesPdfPt"])
     for m in selected:
-        if m.get("inMark"):
+        if m["matchId"] in on_scans:
+            mark_boxes.setdefault(m["pageIndex"], []).extend(m["formBoxes"])
+        elif m.get("inMark"):
             continue
         selected_by_page.setdefault(m["pageIndex"], []).append(m)
         if m["boxesPdfPt"]:
@@ -2090,7 +2152,7 @@ def redact_sensitive_text(command: dict[str, Any], mode: str = "apply") -> dict[
         for index in sorted(redraw):
             # The text layer of a scan can sit beside the words. Read the page to see where they really are.
             here = selected_by_page[index]
-            stay = [m for m in unselected if m["pageIndex"] == index and not m.get("inMark")]
+            stay = [m for m in unselected if m["pageIndex"] == index and (not m.get("inMark") or m["matchId"] in on_scans)]
             lines = picture_redaction.read_page(candidate, index) if time.monotonic() < started + REBUILD_SECONDS / 2 else None
             seen, sure = picture_redaction.place(lines or [], here + stay)
             places.update(seen)
@@ -2119,8 +2181,9 @@ def redact_sensitive_text(command: dict[str, Any], mode: str = "apply") -> dict[
     else:
         verify.update(_check_pictures(candidate, {}, unselected, matchers, {}, {}, scanned, started + CHECK_SECONDS, ways))
     looked = scanned | redraw | ({*selected_by_page} if rebuild else set())
-    verify["pictureMoreFound"] = sorted({*verify["pictureMoreFound"], *_last_look(
-        candidate, [i for i in [*selected_pages, *range(page_count)] if i not in looked], unselected, matchers, time.monotonic() + LAST_LOOK_SECONDS, ways)})
+    more, verify["secondLookSkipped"] = _last_look(
+        candidate, [i for i in [*selected_pages, *range(page_count)] if i not in looked], unselected, matchers, time.monotonic() + LAST_LOOK_SECONDS, ways)
+    verify["pictureMoreFound"] = sorted({*verify["pictureMoreFound"], *more})
     verify["stampsNotChecked"] = _marks_to_look_at(marks, matchers)
     verify["pagesNotSearched"] = scans["pagesNotSearched"]
     if any(verify.get(k) for k in ("pictureNotRead", "pictureMoreFound", "pagesNotSearched", "stampsNotChecked")):

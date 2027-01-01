@@ -47,5 +47,7 @@ export interface TextRedactionApplyResult {
     /** Pages with a stamp or mark that holds a picture, which is not searched, or another match. */
     stampsNotChecked?: number[]
     pagesNotSearched?: number[]
+    /** Pages that keep their real text and were not read once more the way a person sees them. */
+    secondLookSkipped?: number[]
   }
 }

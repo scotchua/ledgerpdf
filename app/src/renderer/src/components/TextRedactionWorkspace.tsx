@@ -279,7 +279,7 @@ export function TextRedactionWorkspace({
               <h3>Matches ({matches.length}) · Preview <code>{previewId.slice(0, 12)}…</code></h3>
               {offPage && matches.length === 0 && (
                 <Warning>
-                  The same text is in this PDF’s title, bookmarks, tags or attached files, not on a page. Use Redact a
+                  The same text is in this PDF’s title, bookmarks, tags, attached files or hidden comment details, not on a page. Use Redact a
                   copy, which leaves all of those out.
                 </Warning>
               )}
@@ -354,6 +354,12 @@ export function TextRedactionWorkspace({
                 notSearched={result.verification.pagesNotSearched ?? []}
                 small={result.smallPicturesNotSearched ?? []}
               />
+              {!!result.verification.secondLookSkipped?.length && (
+                <p>
+                  {pageList(result.verification.secondLookSkipped)} could not be read once more the way a person sees
+                  them. The text in the file itself was searched and checked.
+                </p>
+              )}
               {!!result.attachmentsRemoved && (
                 <p>
                   {result.attachmentsRemoved === 1 ? 'The file' : `The ${result.attachmentsRemoved} files`} attached to

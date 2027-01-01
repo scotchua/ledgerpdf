@@ -13,7 +13,7 @@ import pytest
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas
 
-from workpaper_engine import ocr, picture_redaction
+from workpaper_engine import ocr, picture_redaction, text_redaction
 from workpaper_engine.text_redaction import TextRedactionRefusal, redact_sensitive_text, search_sensitive_text
 
 FONT = Path(__file__).resolve().parents[2] / "tools/document-intelligence/assets/fonts/LiberationSans-Regular.ttf"
@@ -1399,3 +1399,172 @@ def test_letters_on_their_side_are_read_upright(tmp_path, turn, lie):
         assert [w for w, _ in words] == ["Wages", "and", "tips"]
         middle = [(box[0] + box[2]) / 2 - 300 for _, box in words] if lie == 0 else [(box[1] + box[3]) / 2 - 300 for _, box in words]
         assert all(0 < (m if lie in (0, 90) else -m) < 100 for m in middle)
+
+
+@pytest.mark.parametrize("below", [0, 5])
+def test_a_number_in_groups_on_a_scan_is_blacked_out_where_it_is_seen(tmp_path, reader, below):
+    """The text layer has the groups apart, and may sit above the print."""
+    def make(c):
+        sheet = scan([])
+        pen = ImageDraw.Draw(sheet)
+        for x, part in ((72, A), (100, B), (128, C)):
+            pen.text((x * sheet.width / 612, (292 + below) * sheet.width / 612), part, fill=0, font=ImageFont.load_default(6 * sheet.width / 612), anchor="ls")
+        c.drawImage(ImageReader(sheet), 0, 0, 612, 792)
+        c.setFont("Helvetica", 6)
+        text = c.beginText()
+        text.setTextRenderMode(3)
+        for x, part in ((72, A), (100, B), (128, C)):
+            text.setTextOrigin(x, 500)
+            text.textOut(part)
+        c.drawText(text)
+        c.showPage()
+    src = pdf(tmp_path / "groups.pdf", make)
+    top = 792 - 500 + below
+    words = [(x, part) for x, part in ((72, A), (100, B), (128, C))]
+    real = picture_redaction.read_page
+    calls = []
+
+    def read(data, index, turned=None):
+        calls.append(1)
+        # Before the blackout all three are read; afterwards what is left of them.
+        out = []
+        with pdfium.PdfDocument(data) as doc:
+            image = doc[0].render(scale=200 / 72).to_pil().convert("RGB")
+        for x, part in words:
+            if dark(image, x, top - 4, x + 9, top) < 0.9:
+                out.append((part, [x, 500 - below, x + 3.4 * len(part), 504.5 - below], True))
+        return [out]
+    picture_redaction.read_page = read
+    try:
+        result = redact(src, tmp_path / "out.pdf", patterns=[], terms=[SSN])
+    finally:
+        picture_redaction.read_page = real
+    [image] = pictures(tmp_path / "out.pdf")
+    assert all(dark(image, x + 0.5, top - 4, x + 3.2 * len(part), top) > 0.95 for x, part in words)
+    assert result["verification"]["verified"] is True
+
+
+@pytest.mark.parametrize("how", ["cropped", "clipped", "under white", "under black"])
+def test_a_picture_that_is_partly_hidden_is_not_in_the_copy(tmp_path, reader, how):
+    src = pdf(tmp_path / "part.pdf", typed((72, 60, SSN)), lambda c: (c.drawImage(ImageReader(scan(LINES)), 0, 0, 612, 792), c.showPage()))
+    with pikepdf.open(src, allow_overwriting_input=True) as doc:
+        page_ = doc.pages[1]
+        if how == "cropped":
+            page_.CropBox = [0, 692, 612, 792]
+        elif how == "clipped":
+            page_.contents_add(b"0 692 612 100 re W n", prepend=True)
+        else:
+            page_.contents_add(b"q 0 0 612 692 re " + (b"1 g f Q" if how == "under white" else b"0 g f Q"))
+        doc.save(src)
+    assert redact(src, tmp_path / "out.pdf")["rebuilt"] is True
+
+
+@pytest.mark.parametrize("turn", [0, 90])
+def test_a_picture_shown_whole_keeps_the_real_text(tmp_path, reader, turn):
+    def make(c):
+        c.saveState()
+        c.translate(300, 300)
+        c.rotate(turn)
+        c.drawImage(ImageReader(scan(LINES)), 0, 0, 200, 260)
+        c.restoreState()
+        typed((72, 60, SSN), (320, 400, "Words over the picture"))(c)
+    result = redact(pdf(tmp_path / "logo.pdf", make), tmp_path / "out.pdf")
+    assert result["rebuilt"] is False
+
+
+def test_named_words_for_screen_readers_in_pieces(tmp_path, reader):
+    src = pdf(tmp_path / "named.pdf", typed((72, 92, SSN)))
+    with pikepdf.open(src, allow_overwriting_input=True) as doc:
+        one = doc.pages[0]
+        one.Resources.Properties = pikepdf.Dictionary(
+            P0=doc.make_indirect(pikepdf.Dictionary(ActualText=SSN[:7])), P1=doc.make_indirect(pikepdf.Dictionary(ActualText=SSN[7:])))
+        one.contents_add(b"/Span /P0 BDC EMC /Span /P1 BDC EMC")
+        doc.save(src)
+    assert redact(src, tmp_path / "out.pdf")["rebuilt"] is True
+
+
+@pytest.mark.parametrize("pattern, text, found", [
+    ("ssn", f"{SSN},{OTHER}", 2), ("ssn", f"{SSN}A", 1), ("ssn", f"SSN{SSN}", 1), ("ssn", "900123456,800765432", 2),
+    ("ssn", "1,250 12 3456", 0), ("ssn", "0.123456789", 0), ("ssn", "1900-12-34567", 0),
+    ("ein", "12-3456789,98-7654321", 2), ("ein", "41,250.00 1234567", 0),
+    ("account", "ACCT 1234 5678 9012", 1), ("account", "Account No. 12345678", 1), ("account", "Account number: 12-3456-789", 1),
+    ("account", "Acct. # 12345678901234567", 1), ("account", "ACCT 1234 41,250.00", 0), ("account", "Accounting 2026 1040", 0),
+])
+def test_what_the_built_in_searches_find(pattern, text, found):
+    assert len(list(text_redaction.BUILTIN_PATTERNS[pattern].finditer(text))) == found
+
+
+def test_a_grouped_account_number_is_removed(tmp_path, reader):
+    src = pdf(tmp_path / "groups.pdf", typed((72, 92, "ACCT 888888"), (72, 192, "ACCT 1234 5678 9012 open")))
+    redact(src, tmp_path / "out.pdf", patterns=["account"])
+    left = layer_text(tmp_path / "out.pdf")
+    assert "5678" not in left and "9012" not in left and "open" in left
+
+
+@pytest.mark.parametrize("turn", [0, 90])
+def test_a_number_over_tall_form_boxes(tmp_path, reader, turn):
+    src = pdf(tmp_path / "tall.pdf", typed((72, 92, SSN)))
+    at = (lambda i: (100 + 90 * i, 400, 180 + 90 * i, 440)) if turn == 0 else (lambda i: (400, 100 + 90 * i, 420, 180 + 90 * i))
+    with_fields(src, lambda doc: [field(doc, v, at(i), V=v) for i, v in enumerate(OTHER.split("-"))])
+    with pikepdf.open(src, allow_overwriting_input=True) as doc:
+        doc.pages[0].Rotate = turn
+        doc.save(src)
+    assert redact(src, tmp_path / "out.pdf")["redactedMatchCount"] == 2
+
+
+def with_icons(src, *texts, key="Contents"):
+    with pikepdf.open(src, allow_overwriting_input=True) as doc:
+        notes = comments(doc, *texts)
+        for note in notes:
+            if key != "Contents":
+                note[f"/{key}"], note.Contents = note.Contents, "Plain words"
+            note.AP = pikepdf.Dictionary(N=doc.make_indirect(pikepdf.Stream(
+                doc, b"0 0 20 20 re f", Type=Name.XObject, Subtype=Name.Form, BBox=[0, 0, 20, 20])))
+        doc.pages[0].Annots = notes
+        doc.save(src)
+
+
+def test_one_of_two_equal_comments_with_icons(tmp_path, reader):
+    src = pdf(tmp_path / "icons.pdf", typed((72, 92, "Nothing here")))
+    with_icons(src, f"One {SSN}", f"Two {SSN}")
+    found = search_sensitive_text({"path": src, "patterns": ["ssn"]})["matches"]
+    result = redact(src, tmp_path / "out.pdf", approved_match_ids=[found[0]["matchId"]])
+    with pikepdf.open(tmp_path / "out.pdf") as doc:
+        said = [str(n.Contents) for n in doc.pages[0].Annots]
+    assert result["rebuilt"] is False and said == ["One [REDACTED]", f"Two {SSN}"]
+
+
+@pytest.mark.parametrize("key", ["Subj", "T"])
+def test_a_match_in_a_comments_subject_or_author(tmp_path, reader, key):
+    src = pdf(tmp_path / "subject.pdf", typed((72, 92, "Nothing here")))
+    with_icons(src, f"About {SSN}", key=key)
+    result = redact(src, tmp_path / "out.pdf")
+    with pikepdf.open(tmp_path / "out.pdf") as doc:
+        assert result["redactedMatchCount"] == 1 and str(doc.pages[0].Annots[0][f"/{key}"]) == "About [REDACTED]"
+
+
+def test_a_comment_match_inside_one_that_stays_is_refused(tmp_path, reader):
+    src = pdf(tmp_path / "inside.pdf", typed((72, 92, "Nothing here")))
+    with_icons(src, "Client 123456, related 12345678")
+    terms = ["123456", "12345678"]
+    found = search_sensitive_text({"path": src, "terms": terms})["matches"]
+    with pytest.raises(TextRedactionRefusal):
+        redact(src, tmp_path / "out.pdf", patterns=[], terms=terms, approved_match_ids=[m["matchId"] for m in found if m["text"] == "123456"])
+
+
+def test_a_spaced_number_in_plain_text_keeps_the_real_text(tmp_path, reader):
+    src = pdf(tmp_path / "spaced.pdf", typed((72, 92, "Wages for 900 12 3456 here")))
+    result = redact(src, tmp_path / "out.pdf", patterns=[], terms=[SSN])
+    left = layer_text(tmp_path / "out.pdf")
+    assert result["rebuilt"] is False and "Wages for" in left and "3456" not in left
+
+
+def test_pages_the_last_look_did_not_reach_are_named(tmp_path, reader, monkeypatch):
+    src = pdf(tmp_path / "late.pdf", typed((72, 92, SSN)), typed((72, 92, "More")))
+    monkeypatch.setattr(text_redaction, "LAST_LOOK_SECONDS", -1)
+    check = redact(src, tmp_path / "out.pdf")["verification"]
+    assert check["secondLookSkipped"] == [1, 2] and check["verified"] is True
+
+
+def test_an_amount_beside_a_form_number_on_a_scan_is_not_a_match():
+    assert not any(rx.search("41,250.00 1040") for rx in [*text_redaction.BUILTIN_PATTERNS.values(), *text_redaction.MISREAD_PATTERNS.values()])
