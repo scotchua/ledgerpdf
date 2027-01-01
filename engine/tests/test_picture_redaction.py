@@ -1992,3 +1992,108 @@ def test_a_year_below_an_account_number_in_groups(tmp_path, reader):
     result = redact(src, tmp_path / "out.pdf", patterns=["account"])
     left = layer_text(tmp_path / "out.pdf")
     assert result["redactedMatchCount"] == 2 and "2026 Total" in left and "5289" not in left
+
+
+def test_tags_held_directly_in_the_list_of_another(tmp_path, reader):
+    src = pdf(tmp_path / "direct.pdf", typed((72, 92, SSN)))
+    with pikepdf.open(src, allow_overwriting_input=True) as doc:
+        doc.Root.StructTreeRoot = doc.make_indirect(pikepdf.Dictionary(Type=Name.StructTreeRoot, K=pikepdf.Array(
+            [pikepdf.Dictionary(S=Name.Span, ActualText=part) for part in (SSN[:4], SSN[4:7], SSN[7:9], SSN[9:])])))
+        doc.save(src)
+    assert redact(src, tmp_path / "out.pdf")["rebuilt"] is True
+
+
+@pytest.mark.parametrize("where", [0, 1])
+def test_words_for_screen_readers_on_the_chosen_page_only(tmp_path, reader, where):
+    src = pdf(tmp_path / "said.pdf", typed((72, 92, SSN)), typed((72, 92, SSN)))
+    with pikepdf.open(src, allow_overwriting_input=True) as doc:
+        doc.pages[where].contents_add(f"/Span << /ActualText ({SSN}) >> BDC EMC".encode())
+        doc.save(src)
+    found = search_sensitive_text({"path": src, "patterns": ["ssn"]})["matches"]
+    result = redact(src, tmp_path / "out.pdf", approved_match_ids=[found[0]["matchId"]])
+    assert result["rebuilt"] is (where == 0)
+
+
+def test_an_account_number_that_looks_like_a_date(tmp_path, reader):
+    src = pdf(tmp_path / "date.pdf", typed((72, 92, "Account No. 888888")),
+              typed((72, 92, "Account No."), (200, 92, "Balance"), (72, 108, "98-76-5432"), (200, 108, "$200"), (72, 300, "11-22-3333")))
+    found = search_sensitive_text({"path": src, "patterns": ["account"]})
+    assert [m["text"] for m in found["matches"]] == ["Account No. 888888", "98-76-5432"]
+
+
+@pytest.mark.parametrize("text", ["Ref 98-76-5432", "Ref 12345,87654321", "Ref 1 2 3 4 5 6 7 8", "Ref 123-456-7890", "Ref 12345-6789"])
+def test_more_shapes_of_numbers_to_check(tmp_path, reader, text):
+    found = search_sensitive_text({"path": pdf(tmp_path / "shape.pdf", typed((72, 92, text))), "patterns": ["account"]})
+    assert found["matchCount"] == 0 and found["numbersToCheck"] == [1]
+
+
+@pytest.mark.parametrize("text", ["Paid 1,234,567.89", "Paid 1234567.89", "On 12-31-2026", "Call 907-555-0100", "Call (907) 555-0100", "Juneau AK 99801-1234", "Rows 100 200"])
+def test_ordinary_numbers_need_no_look(tmp_path, reader, text):
+    found = search_sensitive_text({"path": pdf(tmp_path / "plain.pdf", typed((72, 92, text))), "patterns": ["account"]})
+    assert found["numbersToCheck"] == ([1] if text.startswith("Rows") else [])
+
+
+def test_an_account_number_printed_one_digit_at_a_time(tmp_path, reader):
+    src = pdf(tmp_path / "single.pdf", typed((72, 92, "Account No. 1 2 3 4 5 6 7 8 9"), (72, 300, "Total")))
+    result = redact(src, tmp_path / "out.pdf", patterns=["account"])
+    assert result["redactedMatchCount"] == 1 and "7 8" not in layer_text(tmp_path / "out.pdf")
+
+
+def test_a_second_account_number_after_a_comma_is_named(tmp_path, reader):
+    found = search_sensitive_text({"path": pdf(tmp_path / "comma.pdf", typed((72, 92, "Account No. 12345678,87654321"))), "patterns": ["account"]})
+    assert found["matchCount"] == 1 and found["numbersToCheck"] == [1]
+
+
+@pytest.mark.parametrize("sides", [(False, True), (True, True)])
+def test_status_boxes_at_the_side_of_a_number_in_boxes(tmp_path, reader, sides):
+    digits = OTHER.replace("-", "")
+    row = ("7" if sides[0] else "") + digits + "1"
+    src = pdf(tmp_path / "sides.pdf", typed((72, 92, SSN)))
+    with_fields(src, lambda doc: [field(doc, d, (72 + 20 * i, 400, 86 + 20 * i, 418), V=d) for i, d in enumerate(row)])
+    result = redact(src, tmp_path / "out.pdf")
+    image = pictures(tmp_path / "out.pdf")[0]
+    assert result["redactedMatchCount"] == 2
+    assert all(dark(image, 73 + 20 * i, HIGH - 417, 85 + 20 * i, HIGH - 401) > 0.98 for i in range(len(row)))
+
+
+@pytest.mark.parametrize("how", ["covered", "see-through"])
+def test_lettering_as_light_as_its_background(tmp_path, reader, how):
+    src = pdf(tmp_path / "color.pdf", typed((72, 60, SSN)))
+    sheet = Image.new("RGB", (900, 900), (128, 128, 128))
+    ImageDraw.Draw(sheet).text((100, 400), SSN, font=ImageFont.truetype(str(FONT), 60), fill=(214, 100, 48))
+    with pikepdf.open(src, allow_overwriting_input=True) as doc:
+        masks = {"SMask": image_stream(doc, Image.new("L", (900, 900), 0))} if how == "see-through" else {}
+        doc.pages[0].Resources.XObject = pikepdf.Dictionary(I=image_stream(doc, sheet, **masks))
+        doc.pages[0].contents_add(b"q 300 0 0 300 150 100 cm /I Do Q" + (b" q 0.5 g 150 100 300 300 re f Q" if how == "covered" else b""))
+        doc.save(src)
+    assert redact(src, tmp_path / "out.pdf")["rebuilt"] is True
+
+
+def test_a_logo_drawn_in_a_color_keeps_real_text(tmp_path, reader):
+    src = pdf(tmp_path / "logo.pdf", typed((72, 60, SSN), (72, 200, "Total")))
+    sheet = scan([(72, 300, "LOGO")]).convert("1")
+    with pikepdf.open(src, allow_overwriting_input=True) as doc:
+        doc.pages[0].Resources.XObject = pikepdf.Dictionary(I=doc.make_stream(
+            sheet.tobytes(), Type=Name.XObject, Subtype=Name.Image, Width=sheet.width, Height=sheet.height, ImageMask=True, BitsPerComponent=1))
+        doc.pages[0].contents_add(b"q 1 0 0 rg 300 0 0 300 150 100 cm /I Do Q")
+        doc.save(src)
+    assert redact(src, tmp_path / "out.pdf")["rebuilt"] is False
+
+
+@pytest.mark.parametrize("start", ["2345 Total", "12/31/2026 Due"])
+def test_the_next_line_set_far_to_the_right_stays(tmp_path, reader, start):
+    src = pdf(tmp_path / "right.pdf", typed((72, 92, "Please pay from the account we have on file, which is ACCT 1234 5678"), (260, 106, start)))
+    redact(src, tmp_path / "out.pdf", patterns=["account"])
+    assert start in layer_text(tmp_path / "out.pdf")
+
+
+def test_an_empty_match_does_not_rebuild_the_copy(tmp_path, reader):
+    src = pdf(tmp_path / "blank.pdf", typed((72, 92, SSN)))
+    with_fields(src, lambda doc: [field(doc, "200.00", (72, 400, 200, 420), V="200.00")])
+    with pikepdf.open(src, allow_overwriting_input=True) as doc:
+        doc.docinfo[Name.Title] = "Plan"
+        doc.save(src)
+    result = redact(src, tmp_path / "out.pdf", regexes=["$"])
+    assert result["rebuilt"] is False and result["verification"]["stampsNotChecked"] == []
+    with pikepdf.open(tmp_path / "out.pdf") as doc:
+        assert str(doc.docinfo[Name.Title]) == "Plan"

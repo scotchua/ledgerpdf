@@ -41,6 +41,8 @@ LOOKALIKES = str.maketrans({**ACCENTS, **{chr(n): chr(n - 0xFEE0) for n in range
 #: Words further apart than this, in points, are not read as one number. Forms print an SSN in boxes up to half an
 #: inch apart, and missing one is worse than listing three amounts that a person can leave out.
 MAX_GAP = 60.0
+#: A day that exists, with dashes.
+DATE = r"(?:0?[1-9]|1[0-2])-(?:0?[1-9]|[12]\d|3[01])-(?:\d{4}|\d{2})(?!\d)|(?:19|20)\d\d-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?!\d)"
 #: Letters that fonts join into one.
 JOINED = {"ffi": ("\ufb03", "\ufb00i", "f\ufb01"), "ffl": ("\ufb04", "\ufb00l", "f\ufb02"), "ff": ("\ufb00",), "fi": ("\ufb01",), "fl": ("\ufb02",),
           "st": ("\ufb05", "\ufb06")}
@@ -251,7 +253,7 @@ class PageArt:
             low, high = image.crop(area).getextrema() if area[0] < area[2] and area[1] < area[3] else (0, 0)
             if high - low <= 16 and (drawn is None or not _blank(drawn)):
                 return True
-        sharp = np.asarray(_draw(page, COMPARE_SCALE).convert("L"))
+        sharp = np.asarray(_draw(page, COMPARE_SCALE))
         return any(drawn is not None and ctm is not None and _partly_hidden(drawn, ctm, sharp, frame)
                    for drawn, ctm in zip(self.images, self.laid))
 
@@ -284,9 +286,9 @@ def _drawn_alone(image: Any, ctm: tuple[float, ...], box: Box, masks: bool) -> A
     with pikepdf.Pdf.new() as sheet:
         one = sheet.add_blank_page(page_size=(box[2] - box[0], box[3] - box[1]))
         if isinstance(image, pikepdf.PdfInlineImage):
-            plain = image.as_pil_image().convert("L")
+            plain = image.as_pil_image().convert("RGB")
             copy = sheet.make_stream(plain.tobytes(), Type=Name.XObject, Subtype=Name.Image, Width=plain.width, Height=plain.height,
-                                     ColorSpace=Name.DeviceGray, BitsPerComponent=8)
+                                     ColorSpace=Name.DeviceRGB, BitsPerComponent=8)
         else:
             copy = sheet.copy_foreign(image)
             for key in ("/OC",) if masks else ("/SMask", "/Mask", "/OC"):
@@ -298,7 +300,7 @@ def _drawn_alone(image: Any, ctm: tuple[float, ...], box: Box, masks: bool) -> A
         stream = BytesIO()
         sheet.save(stream)
     with pdfium.PdfDocument(stream.getvalue()) as doc:
-        return np.asarray(_draw(doc[0], COMPARE_SCALE).convert("L")).astype(np.int16)
+        return np.asarray(_draw(doc[0], COMPARE_SCALE)).astype(np.int16)
 
 
 def _partly_hidden(image: Any, ctm: tuple[float, ...], page: Any, frame: Box) -> bool:
@@ -312,28 +314,36 @@ def _partly_hidden(image: Any, ctm: tuple[float, ...], page: Any, frame: Box) ->
             whole = _drawn_alone(image, ctm, box, False)
             x0, y0 = (int((v - 2) * COMPARE_SCALE) for v in (frame[0] - box[0], box[3] - frame[3]))
             x1, y1 = (math.ceil((v + 2) * COMPARE_SCALE) for v in (frame[2] - box[0], box[3] - frame[1]))
-            inside = np.zeros(whole.shape, bool)
+            inside = np.zeros(whole.shape[:2], bool)
             inside[max(0, y0):max(0, y1), max(0, x0):max(0, x1)] = True
-            if (_spread(whole, False)[_blocks(~inside)] > FAINT).sum() >= 2:
+            if any((_spread(whole[..., c], False)[_blocks(~inside)] > FAINT).sum() >= 2 for c in range(3)):
                 return True
-        # The same page size gives the same dots, so what is not covered is the same in both.
+        # The same page size gives the same dots, so what is not covered is the same in both. Each color by itself:
+        # orange on gray may be as light as the gray.
         alone = _drawn_alone(image, ctm, frame, True)
         if alone.shape != page.shape:
             return True
-        detail = _spread(alone, False)
-        off = np.abs(page.astype(np.int16) - alone)
-        high, wide = detail.shape
-        changed = np.pad(off, ((0, high * 8 - off.shape[0]), (0, wide * 8 - off.shape[1]))).reshape(high, 8, wide, 8).max(axis=(1, 3))
-        if ((detail > FAINT) & (changed > 0.5 * detail)).sum() >= 2:
-            return True
-        if isinstance(image, Stream) and ("/SMask" in image or "/Mask" in image):
-            under = [(_drawn_alone(image, ctm, frame, False), FAINT)]
-            for key in ("/SMask", "/Mask"):
-                if isinstance(image.get(key), Stream):
-                    under.append((_drawn_alone(image.get(key), ctm, frame, False), FAINT))
-            for layer, least in under:
-                if ((_spread(layer, False) > least) & (_alike(layer, page) < 0.5)).sum() >= 2:
+        colors = range(3)
+        masks = [image[key] for key in ("/SMask", "/Mask") if isinstance(image, Stream) and isinstance(image.get(key), Stream)]
+        layers = [_drawn_alone(one, ctm, frame, False) for one in masks]
+        if isinstance(image, Stream) and image.get("/ImageMask"):
+            layers.append(alone)  # drawn in whatever color the page sets
+        else:
+            for c in colors:
+                detail = _spread(alone[..., c], False)
+                off = np.abs(page[..., c].astype(np.int16) - alone[..., c])
+                high, wide = detail.shape
+                changed = np.pad(off, ((0, high * 8 - off.shape[0]), (0, wide * 8 - off.shape[1]))).reshape(high, 8, wide, 8).max(axis=(1, 3))
+                if ((detail > FAINT) & (changed > 0.5 * detail)).sum() >= 2:
                     return True
+        if isinstance(image, Stream) and ("/SMask" in image or "/Mask" in image):
+            under = _drawn_alone(image, ctm, frame, False)
+            if any(((_spread(under[..., c], False) > FAINT) & (_alike(under[..., c], page[..., c]) < 0.5)).sum() >= 2 for c in colors):
+                return True
+        for layer in layers:
+            shown = np.maximum.reduce([_alike(layer[..., 0], page[..., c]) for c in colors])
+            if ((_spread(layer[..., 0], False) > FAINT) & (shown < 0.5)).sum() >= 2:
+                return True
     except Exception:  # the readers raise many kinds of errors; a picture that cannot be compared is not known to be shown
         return True
     return False
@@ -365,7 +375,7 @@ def _blank(image: Any) -> bool:
             parts = [image.as_pil_image()]
         else:
             parts = [pikepdf.PdfImage(one).as_pil_image() for one in (image, image.get("/SMask"), image.get("/Mask")) if isinstance(one, Stream)]
-        spans = [part.convert("L").getextrema() for part in parts]
+        spans = [span for part in parts for span in part.convert("RGB").getextrema()]
     except Exception:  # the reader raises many kinds of errors; a picture it cannot open is not known to be blank
         return False
     return all(high - low <= FAINT for low, high in spans)
@@ -767,6 +777,12 @@ def box_parts(lines: list[list[tuple[Word, Box]]]) -> list[list[tuple[Word, Box]
         for at in (i + 1 for i, gap in enumerate(gaps) if gap > min(gaps) + 1):
             out += [[(_word(word[a:b], word.places[a:b], True), _around(word.places[a:b]))] for a, b in ((0, at), (at, len(word)))]
     return out
+
+
+def crowded(lines: list[list[tuple[Word, Box]]]) -> list[tuple[str, list[Box]]]:
+    """Rows of ten to twelve boxes of one digit: a number of nine digits may be among them, with other boxes at its side."""
+    return [(str(word), [list(b) for b in word.places]) for line in lines for word, _ in line
+            if word.mark and word.single and 10 <= len(word) <= 12 and word.isdigit()]
 
 
 def _union(a: Box, b: Box) -> Box:
@@ -1181,7 +1197,8 @@ def under_labels(lines: list[list[tuple]], number: re.Pattern[str]) -> list[tupl
                     continue
                 some = cells[best]
                 text = " ".join(w[0] for w in some)
-                if not re.fullmatch(r"\d{1,2}-\d{1,2}-\d{2,4}|\d{4}-\d{2}-\d{2}", text):
+                # Below Account No. everything is one. Below Account alone, a date is a date.
+                if sure or not re.fullmatch(DATE, text):
                     found = (text, [piece for w in some for piece in _piece(w[1], w[2], 0, len(w[1]), 0, len(w[1]))])
                     out += [found] if found not in out else []
                     low = min(w[2][1] for w in some)
@@ -1248,8 +1265,9 @@ def _held(text: str, at: list[tuple[int, int, Box]], before: list[tuple[int, int
                 for p in reversed(row):
                     if min(a[3], p[3]) > max(a[1], p[1]) and p[0] < left and left - p[2] < MAX_GAP:
                         left = p[0]
+                starts = [p[0] for s, p in turned if s == 0 or s == first]
                 # A year at the start of the next line is a year.
-                apart = left - b[0] > 72 or (label and sum(ch.isdigit() for ch in text[:start]) >= 6 and re.match(r"(?:19|20)\d\d(?!\d)", text[start:]) is not None)
+                apart = (abs(left - b[0]) > 72 and all(abs(x - b[0]) > 2 * tall for x in starts)) or (label and sum(ch.isdigit() for ch in text[:start]) >= 6 and re.match(r"(?:19|20)\d\d(?!\d)", text[start:]) is not None)
         if apart:
             return start
     # A number may run on to the next line. Over three lines it is a column of numbers.

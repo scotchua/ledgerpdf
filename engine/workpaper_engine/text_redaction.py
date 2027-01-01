@@ -56,7 +56,9 @@ _ACCOUNT = r"\b(?:ACCOUNT|ACCT|ACC|A/C)\.?\s*(?:NUMBER|NUM|NBR|NO)?[-.#:\s]*"
 #: The number itself: in one piece or with dashes, or in groups as on a statement. It may start with letters, as Z12-345678.
 _ACCOUNT_NUMBER = (r"(?:[A-Z]{1,3}-?(?=\d))?(?:(?=(?:[ -]?\d){8,20}(?!\d))\d{6,12}(?:[ -](?!(?:19|20)\d\d(?!\d))\d{2,8})+(?![.,/]?\d)|"
                    r"(?=(?:-?\d){6,20}(?!\d|-\d|\.\d|,\d{1,3}(?!\d)))\d+(?:-\d+)*|"
-                   r"(?=(?:[ -]?\d){6,20}(?!\d))\d{2,5}(?:[ -]\d{2,12})+(?![.,]?\d))")
+                   r"(?=(?:[ -]?\d){6,20}(?!\d))\d{2,5}(?:[ -]\d{2,12})+(?![.,/]?\d)|"
+                   # One digit at a time, as in printed boxes.
+                   r"\d(?: \d){5,19}(?! ?\d|[.,/]\d))")
 BUILTIN_PATTERNS: dict[str, re.Pattern[str]] = {
     # Also one digit to a box, as tax forms print them.
     # With both dashes it counts whatever letter or comma is beside it, as in an old Medicare number or a list. Without
@@ -112,6 +114,29 @@ def _mask_preview(text: str) -> str:
 _TERMS: dict[str, str] = {}
 
 
+class _Words:
+    """A search a person wrote, without matches that hold no words, such as the end of a line."""
+
+    def __init__(self, rx: re.Pattern[str]):
+        self.rx, self.pattern = rx, rx.pattern
+
+    def finditer(self, text: str, *at: int) -> Any:
+        return (m for m in self.rx.finditer(text, *at) if m.group(0).strip())
+
+    def search(self, text: str, *at: int) -> Any:
+        return next(self.finditer(text, *at), None)
+
+    def match(self, text: str, *at: int) -> Any:
+        m = self.rx.match(text, *at)
+        return m if m and m.group(0).strip() else None
+
+    def subn(self, new: str, text: str) -> tuple[str, int]:
+        found = list(self.finditer(text))
+        for m in reversed(found):
+            text = text[:m.start()] + new + text[m.end():]
+        return text, len(found)
+
+
 def _compile_matchers(literals: list[str], pattern_names: list[str], custom_regexes: list[str]) -> list[tuple[str, re.Pattern[str]]]:
     compiled: list[tuple[str, re.Pattern[str]]] = []
     for lit in literals or []:
@@ -139,7 +164,7 @@ def _compile_matchers(literals: list[str], pattern_names: list[str], custom_rege
         if not isinstance(rx, str) or not rx or len(rx) > MAX_PATTERN_LEN:
             raise TextRedactionRefusal("INVALID_QUERY", "Custom regex must be 1 to 200 characters.")
         try:
-            compiled.append(("custom", re.compile(rx.translate(str.maketrans(picture_redaction.ACCENTS)))))
+            compiled.append(("custom", _Words(re.compile(rx.translate(str.maketrans(picture_redaction.ACCENTS))))))
         except re.error as exc:
             raise TextRedactionRefusal("INVALID_QUERY", f"Invalid regex: {exc}") from None
     if not compiled:
@@ -422,6 +447,13 @@ def _in_pieces(texts: list[str], wanted: str) -> bool:
     if any(digits[i:i + 4] in part for part in parts for i in range(len(digits) - 3)):
         return True
     return not Counter(digits) - Counter("".join(part for part in parts if part in digits))
+
+
+def _says(words: list[tuple[str, str]], gone: set[str]) -> bool:
+    """Whether words for screen readers hold one of these, whole or in pieces."""
+    wanted = {picture_redaction.squeezed(w) for w in gone} - {""}
+    return any(w in picture_redaction.squeezed(text) for text in _spoken(words) for w in wanted) or any(
+        _in_pieces([text for _, text in words], w) for w in wanted)
 
 
 def _spoken(words: list[tuple[str, str]]) -> list[str]:
@@ -1574,10 +1606,13 @@ def _seen_matches(
             for some in [*([line] for line in lines + picture_redaction.box_parts(lines)), lines]:
                 for label, rx in _in_lines(matchers):
                     columns = picture_redaction.under_labels(lines, ACCOUNT_ALONE) if label == "pattern:account" and some is lines else []
-                    for text, boxes in picture_redaction.find_in_lines(some, [rx] if label != "pattern:account" else [rx, SPLIT_ACCOUNT]) + columns:
+                    crowded = [(text, boxes) for text, boxes in picture_redaction.crowded(lines) if not any(
+                        sum(_covered(b, m["boxesPdfPt"]) for b in boxes) >= 9 for m in known + [o for o in out if o["pageIndex"] == page])
+                    ] if label in ("pattern:ssn", "pattern:ein") and some is lines else []
+                    for text, boxes in picture_redaction.find_in_lines(some, [rx] if label != "pattern:account" else [rx, SPLIT_ACCOUNT]) + columns + crowded:
                         if label == "pattern:account" and (text, boxes) not in columns and not rx.search(text) and not any(b in in_boxes for b in boxes):
                             continue
-                        if some is lines and "-" not in text and not label.startswith("literal:") and label != "pattern:account":
+                        if some is lines and (text, boxes) not in crowded and "-" not in text and not label.startswith("literal:") and label != "pattern:account":
                             continue
                         boxes = _solid(boxes, in_boxes)
                         # Found before, or the same boxes read upside down.
@@ -1675,7 +1710,8 @@ def _every_match(
     else it stands without one, such as in the title of the file or on the next page."""
     matches = _all_matches(data, digest, matchers, scanned)
     # Without its last groups too: those may be another number on the next line.
-    parts = {"".join(re.split(r"[\s-]+", n)[:k]) for n in map(_bare, matches) for k in range(1, len(re.split(r"[\s-]+", n)) + 1)}
+    parts = {"".join(groups[:k]) for groups in (re.split(r"[\s-]+", _bare(m)) for m in matches)
+             for k in range(1 if any(len(g) > 1 for g in groups) else len(groups), len(groups) + 1)}
     numbers = sorted({n for n in parts if sum(ch.isdigit() for ch in n) >= 6}, key=lambda n: (-len(n), n))
     if not numbers:
         return matches, matchers
@@ -1695,8 +1731,8 @@ def _every_match(
 
 
 #: Six digits or more that are no amount, date, phone number or ZIP code.
-_LONG_NUMBER = re.compile(r"(?<![\d$])(?<!\d[.,/-])(?!\d{1,2}-\d{1,2}-\d{2,4}(?!\d)|\d{4}-\d\d-\d\d(?!\d)|(?:1-)?\d{3}-\d{3}-\d{4}(?!\d)|\d{5}-\d{4}(?!\d))"
-                          r"(?:\d{6,20}|\d(?:-?\d){5,19}|\d{3,6}(?: \d{3,6}){1,4})(?![\d/]|[.,-]\d)")
+_LONG_NUMBER = re.compile(rf"(?<![\d$])(?<!\d[.-])(?!{picture_redaction.DATE}|(?:1-)?[2-9]\d\d-[2-9]\d\d-\d{{4}}(?!\d)|(?<=\)\s)\d{{3}}-\d{{4}}(?!\d)|(?<=\))\d{{3}}-\d{{4}}(?!\d)|(?<=[A-Z]{{2}} )\d{{5}}-\d{{4}}(?!\d))"
+                          r"(?:\d{6,}|\d(?:-?\d){5,}|(?<!\d,)\d{3,6}(?: \d{3,6}){1,4}(?!,\d)|\d(?: \d){5,})(?!\d|\.\d{1,2}(?!\d))")
 
 
 def _numbers_to_check(data: bytes, matches: list[dict[str, Any]], matchers: list[tuple[str, re.Pattern[str]]]) -> list[int]:
@@ -1952,9 +1988,12 @@ def _marks(data: bytes) -> list[dict[str, Any]]:
     return out
 
 
-def _kept_values(data: bytes, wanted: set[str], matchers: list[tuple[str, re.Pattern[str]]], staying: set[str]) -> bool:
+def _kept_values(
+    data: bytes, wanted: set[str], matchers: list[tuple[str, re.Pattern[str]]], staying: set[str], here: dict[int, set[str]],
+) -> bool:
     """Whether a form value, bookmark, note, tag, script or other stored text still holds a removed word, however it
-    is written, or a match nobody was shown. Forms often store an SSN without its dashes."""
+    is written, or a match nobody was shown. Forms often store an SSN without its dashes. Words removed here, on
+    some pages, and staying elsewhere must be gone from what those pages say to a screen reader."""
     left = {picture_redaction.squeezed(w) for w in staying}
     short = {w for w in wanted if len(picture_redaction.squeezed(w)) < 4}
     long = {picture_redaction.squeezed(w) for w in wanted - short}
@@ -1972,6 +2011,7 @@ def _kept_values(data: bytes, wanted: set[str], matchers: list[tuple[str, re.Pat
             picture_redaction.squeezed(m.group(0)) not in left for _, rx in matchers for m in rx.finditer(plain))
 
     with pikepdf.open(BytesIO(data)) as pdf:
+        spoken: list[tuple[str, str]] = []
         for item in pdf.objects:
             todo, seen = [item], 0
             while todo and seen < 200_000:
@@ -1981,18 +2021,24 @@ def _kept_values(data: bytes, wanted: set[str], matchers: list[tuple[str, re.Pat
                     if held(str(one)):
                         return True
                 elif isinstance(one, (Dictionary, Stream)):
+                    spoken += [(k, str(one.get(k))) for k in ("/ActualText", "/Alt", "/E") if isinstance(one.get(k), pikepdf.String)]
                     todo.extend(v for v in one.values() if not getattr(v, "is_indirect", False))
                 elif isinstance(one, Array):
                     todo.extend(v for v in one if not getattr(v, "is_indirect", False))
         # Words written into the page's own drawing steps, for screen readers.
         # They may be in pieces, so also look at them end to end.
-        spoken = [(k, str(d.get(k))) for d in pdf.objects if isinstance(d, Dictionary) and "/S" in d
-                  for k in ("/ActualText", "/Alt", "/E") if isinstance(d.get(k), pikepdf.String)]
-        for drawing in [*pdf.pages, *(s for s in pdf.objects if isinstance(s, Stream) and s.get("/Subtype") == Name.Form)]:
+        tags = list(spoken)
+        pages = len(pdf.pages)
+        for index, drawing in enumerate([*pdf.pages, *(s for s in pdf.objects if isinstance(s, Stream) and s.get("/Subtype") == Name.Form)]):
             words = _inline_words(drawing)
+            gone = here.get(index, set()) if index < pages else set().union(*here.values())
+            if gone and words and _says(words, gone):
+                return True
             if words is None or any(held(text, True) for text in _spoken(words)):
                 return True
             spoken += words
+        if here and _says(tags, set().union(*here.values())):
+            return True
         if any(w in picture_redaction.squeezed(text) for text in _spoken(spoken) for w in long) or any(
                 _in_pieces([text for _, text in spoken], w) for w in long):
             return True
@@ -2239,6 +2285,10 @@ def redact_sensitive_text(command: dict[str, Any], mode: str = "apply") -> dict[
     left = {picture_redaction.squeezed(_bare(m) or m["text"]) for m in unselected}
     staying = {m["matchId"] for m in selected if m["text"] in unselected_texts or picture_redaction.squeezed(_bare(m) or m["text"]) in left}
     scrub_targets = {m["text"] for m in selected if m["matchId"] not in staying}
+    here: dict[int, set[str]] = {}
+    for m in selected:
+        if m["matchId"] in staying and not m.get("noteOnly"):
+            here.setdefault(m["pageIndex"], set()).add(_bare(m) or m["text"])
     stored = scrub_targets | {_bare(m) for m in selected if _bare(m) and m["matchId"] not in staying}
 
     # Scans keep the turn they were read with before.
@@ -2312,7 +2362,7 @@ def redact_sensitive_text(command: dict[str, Any], mode: str = "apply") -> dict[
     # Anything here that cannot be shown to be gone is left behind by building the copy from pictures.
     rebuild = bool(
         redraw or painted or in_marks or not notes_clean or any(m["picture"] or m["field"] or m["text"].strip() for m in over)
-        or any(_spells(m, scrub_targets) for m in marks) or _kept_values(candidate, stored, matchers, unselected_texts | {_bare(m) for m in unselected if _bare(m)}) or picture_redaction.holds(candidate, thumbs)
+        or any(_spells(m, scrub_targets) for m in marks) or _kept_values(candidate, stored, matchers, unselected_texts | {_bare(m) for m in unselected if _bare(m)}, here) or picture_redaction.holds(candidate, thumbs)
         or picture_redaction.leftovers(candidate))
     if not rebuild:
         verify: dict[str, Any] = _verify_removed_independent(candidate, scrub_targets if partial_selection else target_strings)
