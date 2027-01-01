@@ -3804,7 +3804,8 @@ button.review-page-link {
 
 .redaction-look-page { border: 1px solid var(--border); }
 
-.redaction-look-page canvas { display: block; }
+/* A scroll bar that appears after the page is drawn leaves less room. */
+.redaction-look-page canvas { display: block; max-width: 100%; height: auto !important; }
 
 .preflight-clear {
   display: flex;

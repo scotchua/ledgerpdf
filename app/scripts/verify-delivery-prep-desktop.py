@@ -470,7 +470,13 @@ print(json.dumps({"ok": True}))
             # Looking over the pages is offered, never required.
             dlg.get_by_role("button", name="Look over the pages").click()
             expect(dlg.get_by_role("img", name="Page 1 of the redacted copy")).to_be_visible(timeout=20000)
-            page.wait_for_function("document.querySelector('.redaction-look-page canvas').width > 400", timeout=20000)
+            shown = dlg.get_by_role("img", name="Page 1 of the redacted copy")
+            for _ in range(100):
+                if shown.evaluate("canvas => canvas.width") > 400:
+                    break
+                page.wait_for_timeout(200)
+            else:
+                raise AssertionError("The page of the saved copy was not drawn.")
             if os.environ.get("WPT_LOOK_SHOT"):
                 page.wait_for_timeout(500)
                 dlg.screenshot(path=os.environ["WPT_LOOK_SHOT"])
