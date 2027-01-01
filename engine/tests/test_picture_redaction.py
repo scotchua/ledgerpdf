@@ -282,6 +282,12 @@ def test_words_drawn_as_shapes_do_not_survive(tmp_path, reader):
     assert dark(image, 122, 103, 190, 111) > 0.98
 
 
+def all_text(path) -> str:
+    """The text of every page."""
+    with pdfium.PdfDocument(path) as doc:
+        return "\n".join(page.get_textpage().get_text_range() for page in doc)
+
+
 def unsaid(path) -> bool:
     """Whether nothing in the file stands in for print when it is read aloud."""
     with pikepdf.open(path) as doc:
@@ -1775,7 +1781,7 @@ def test_an_account_number_without_its_label_elsewhere(tmp_path, reader, where):
     with pikepdf.open(tmp_path / "out.pdf") as doc:
         kept = b"".join(o.read_bytes() if isinstance(o, pikepdf.Stream) and o.get("/Subtype") != Name.Image else o.unparse()
                         for o in doc.objects) + str(doc.docinfo.get("/Title", "")).encode()
-    assert b"123456789" not in kept and "123456789" not in layer_text(tmp_path / "out.pdf")
+    assert b"123456789" not in kept and "123456789" not in all_text(tmp_path / "out.pdf")
     assert result["redactedMatchCount"] == (2 if where in ("page", "field") else 1)
 
 
@@ -1917,7 +1923,8 @@ def test_a_status_box_as_near_as_the_groups(tmp_path, reader):
     with_fields(src, lambda doc: [field(doc, d, (72 + 20 * i, 400, 86 + 20 * i, 418), V=d) for i, d in enumerate(digits)]
                 + [field(doc, "1", (72 + 160 + 28, 400, 72 + 160 + 42, 418), V="1")])
     found = search_sensitive_text({"path": src, "patterns": ["ssn"]})["matches"]
-    assert digits in [picture_redaction.squeezed(m["text"]) for m in found]
+    # The whole row, since the number may start at any of its boxes.
+    assert digits + "1" in [picture_redaction.squeezed(m["text"]) for m in found]
 
 
 def test_an_account_table_on_a_scan_read_only_afterwards(tmp_path, monkeypatch):
@@ -2163,7 +2170,7 @@ def test_the_cropped_part_of_a_mask(tmp_path, reader):
 def test_a_known_number_in_other_groups(tmp_path, reader, pattern, plain, odd):
     src = pdf(tmp_path / "odd.pdf", typed((72, 92, plain)), typed((72, 92, odd), (72, 300, "Total")))
     result = redact(src, tmp_path / "out.pdf", patterns=[pattern])
-    assert result["redactedMatchCount"] == 2 and not any(ch.isdigit() for ch in layer_text(tmp_path / "out.pdf"))
+    assert result["redactedMatchCount"] == 2 and not any(ch.isdigit() for ch in all_text(tmp_path / "out.pdf"))
 
 
 @pytest.mark.parametrize("pattern, text", [("ein", "EIN 90-123 4567"), ("ssn", f"SSN {SSN[:5]} {SSN[5:]}")])
@@ -2212,4 +2219,125 @@ def test_a_zip_code_and_a_year_below_it_are_no_number(tmp_path, reader):
 @pytest.mark.parametrize("text", ["SSN 2-6-82 32673", "31 4-8-67 9-8 7"])
 def test_part_of_a_number_that_looks_like_a_day_is_named(tmp_path, reader, text):
     found = search_sensitive_text({"path": pdf(tmp_path / "day.pdf", typed((72, 92, text))), "patterns": ["ssn"]})
+    assert found["matchCount"] == 1 or found["numbersToCheck"] == [1]
+
+
+@pytest.mark.parametrize("pattern, plain, lines", [
+    ("ssn", SSN, (SSN[:3] + SSN[4:6], SSN[7:])), ("ein", "90-1234567", ("90123", "4567"))])
+def test_a_known_number_over_two_lines(tmp_path, reader, pattern, plain, lines):
+    label = pattern.upper()
+    src = pdf(tmp_path / "two.pdf", typed((72, 92, f"{label} {plain}")), typed((72, 92, f"{label} {lines[0]}"), (72, 106, lines[1]), (72, 300, "Total")))
+    redact(src, tmp_path / "out.pdf", patterns=[pattern])
+    assert not any(ch.isdigit() for ch in all_text(tmp_path / "out.pdf"))
+
+
+def test_an_account_number_with_periods(tmp_path, reader):
+    src = pdf(tmp_path / "dots.pdf", typed((72, 92, "ACCT 123456789")), typed((72, 92, "ACCT 123.456.789"), (72, 300, "Total")))
+    assert redact(src, tmp_path / "out.pdf", patterns=["account"])["redactedMatchCount"] == 2
+    assert not any(ch.isdigit() for ch in all_text(tmp_path / "out.pdf"))
+
+
+@pytest.mark.parametrize("pattern, plain, odd", [
+    ("ein", "90-1234567", "EIN 98123-4567"), ("account", "ACCT 888888", "ID 98765-4321"), ("ssn", SSN, "Spouse SSN 90 09 87 65 4"),
+    ("ssn", SSN, "Spouse SSN 900.98.76.54"), ("ein", "90-1234567", "Tax ID 98 12 34 56 7")])
+def test_a_number_in_a_known_shape_is_still_named(tmp_path, reader, pattern, plain, odd):
+    found = search_sensitive_text({"path": pdf(tmp_path / "shape.pdf", typed((72, 92, plain)), typed((72, 92, odd))), "patterns": [pattern]})
+    assert any(m["pageNumber"] == 2 for m in found["matches"]) or found["numbersToCheck"] == [2]
+
+
+@pytest.mark.parametrize("text", ["Anchorage AK 99501-1234", "Boise ID 83701-1234", "Zip code: 99501-1234"])
+def test_a_zip_code_needs_no_look(tmp_path, reader, text):
+    found = search_sensitive_text({"path": pdf(tmp_path / "zip.pdf", typed((72, 92, text))), "patterns": ["account"]})
+    assert found["matchCount"] == 0 and found["numbersToCheck"] == []
+
+
+def test_a_long_number_in_a_comment_is_named(tmp_path, reader):
+    src = pdf(tmp_path / "note.pdf", typed((72, 92, SSN)), typed((72, 92, "Nothing")))
+    with pikepdf.open(src, allow_overwriting_input=True) as doc:
+        doc.pages[1].Annots = pikepdf.Array([doc.make_indirect(pikepdf.Dictionary(
+            Type=Name.Annot, Subtype=Name.Text, Rect=[72, 400, 92, 420], Contents="Spouse SSN 900-98 76-54"))])
+        doc.save(src)
+    found = search_sensitive_text({"path": src, "patterns": ["ssn"]})
+    assert any(m["pageNumber"] == 2 for m in found["matches"]) or found["numbersToCheck"] == [2]
+
+
+def test_screen_reader_pieces_in_a_pattern(tmp_path, reader):
+    src = pdf(tmp_path / "tile.pdf", typed((72, 92, SSN)))
+    with pikepdf.open(src, allow_overwriting_input=True) as doc:
+        steps = "".join(f"/Span <</ActualText ({part})>> BDC EMC " for part in (SSN[:4], SSN[4:7], SSN[7:])) + "0 0 2 2 re f"
+        doc.pages[0].Resources.Pattern = pikepdf.Dictionary(P=doc.make_stream(
+            steps.encode(), Type=Name.Pattern, PatternType=1, PaintType=1, TilingType=1, BBox=[0, 0, 9, 9], XStep=9, YStep=9, Resources=pikepdf.Dictionary()))
+        doc.pages[0].contents_add(b"q /Pattern cs /P scn 72 300 90 20 re f Q")
+        doc.save(src)
+    redact(src, tmp_path / "out.pdf")
+    assert unsaid(tmp_path / "out.pdf")
+
+
+@pytest.mark.parametrize("size, rebuilt", [((200, 24), True), ((20, 24), False)])
+def test_an_inline_picture_in_a_letter_nobody_uses(tmp_path, reader, size, rebuilt):
+    src = pdf(tmp_path / "inline.pdf", typed((72, 92, SSN)))
+    wide, high = size
+    with pikepdf.open(src, allow_overwriting_input=True) as doc:
+        stencil = b"" if rebuilt else b"/IM true "
+        kind = b"/CS /G /BPC 8" if rebuilt else b"/BPC 1"
+        data = bytes(wide * high) if rebuilt else bytes((wide + 7) // 8 * high)
+        shape = b"500 0 0 0 500 500 d1 q 400 0 0 400 0 0 cm BI /W %d /H %d %s%s ID " % (wide, high, stencil, kind) + data + b" EI Q"
+        doc.pages[0].Resources.Font["/T3"] = doc.make_indirect(pikepdf.Dictionary(
+            Type=Name.Font, Subtype=Name.Type3, FontBBox=[0, 0, 500, 500], FontMatrix=pikepdf.Array([0.001, 0, 0, 0.001, 0, 0]), FirstChar=65, LastChar=66,
+            Widths=[500, 500], CharProcs=pikepdf.Dictionary(a=doc.make_stream(b"500 0 0 0 500 500 d1 0 0 400 400 re f"), b=doc.make_stream(shape)),
+            Encoding=pikepdf.Dictionary(Type=Name.Encoding, Differences=pikepdf.Array([65, Name.a, Name.b])), Resources=pikepdf.Dictionary()))
+        doc.pages[0].contents_add(b"BT /T3 20 Tf 72 300 Td (A) Tj ET")
+        doc.save(src)
+    assert redact(src, tmp_path / "out.pdf")["rebuilt"] is rebuilt
+
+
+@pytest.mark.parametrize("below", [3, 5])
+def test_a_narrow_strip_of_a_mask_off_the_page(tmp_path, reader, below):
+    src = pdf(tmp_path / "strip.pdf", typed((72, 92, SSN)))
+    base, mask = Image.new("L", (1200, 1000), 255), Image.new("L", (1200, 1000), 255)
+    ImageDraw.Draw(base).rectangle((100, 50, 900, 500), fill=60)
+    ImageDraw.Draw(mask).text((60, 974), SSN, font=ImageFont.truetype(str(FONT), 24), fill=0)
+    with pikepdf.open(src, allow_overwriting_input=True) as doc:
+        doc.pages[0].Resources.XObject = pikepdf.Dictionary(I=image_stream(doc, base, SMask=image_stream(doc, mask)))
+        doc.pages[0].contents_add(f"q 120 0 0 100 200 -{below} cm /I Do Q".encode())
+        doc.save(src)
+    assert redact(src, tmp_path / "out.pdf")["rebuilt"] is True
+
+
+def test_a_status_box_before_a_gap_near_the_end(tmp_path, reader):
+    digits = "7" + OTHER.replace("-", "")
+    at = [72 + 20 * i + (4 if i == 9 else 0) for i in range(10)]
+    src = pdf(tmp_path / "seven.pdf", typed((72, 92, SSN)))
+    with_fields(src, lambda doc: [field(doc, d, (x, 400, x + 14, 418), V=d) for d, x in zip(digits, at)])
+    redact(src, tmp_path / "out.pdf")
+    image = pictures(tmp_path / "out.pdf")[0]
+    assert all(dark(image, x + 1, HIGH - 417, x + 13, HIGH - 401) > 0.98 for x in at)
+
+
+def test_a_date_box_beside_an_account_box(tmp_path, reader):
+    src = pdf(tmp_path / "datebox.pdf", typed((72, 388, "ACCT")))
+    with_fields(src, lambda doc: [field(doc, v, box, V=v) for v, box in (("1234 5678", (110, 394, 180, 410)), ("12-31-2026", (190, 394, 260, 410)))])
+    found = search_sensitive_text({"path": src, "patterns": ["account"]})["matches"]
+    assert found and not any("2026" in m["text"] for m in found)
+
+
+def test_the_start_of_an_account_number_is_no_account_number(tmp_path, reader):
+    src = pdf(tmp_path / "invoice.pdf", typed((72, 92, "Account No. 123456 7890")), typed((72, 92, "Invoice 123456")))
+    found = search_sensitive_text({"path": src, "patterns": ["account"]})
+    assert {m["pageNumber"] for m in found["matches"]} == {1} and found["numbersToCheck"] == [2]
+
+
+@pytest.mark.parametrize("pattern, text", [
+    ("ssn", "Social Security No. 9008 - 7654 - 3"), ("ssn", "SSN: 90 087 6543"), ("ein", "Tax ID 9012 3456 7"), ("ein", "EIN 90-123 4567")])
+def test_a_labeled_number_in_odd_groups_is_listed(tmp_path, reader, pattern, text):
+    label, digits = text[:text.index("9")].strip(), "".join(ch for ch in text if ch.isdigit())
+    src = pdf(tmp_path / "label.pdf", typed((72, 92, text)), typed((72, 92, f"See {digits[:7]}"), (72, 106, digits[7:]), (72, 300, "Total")))
+    result = redact(src, tmp_path / "out.pdf", patterns=[pattern])
+    left = all_text(tmp_path / "out.pdf")
+    assert result["rebuilt"] is False and label in left and "Total" in left and not any(ch.isdigit() for ch in left)
+
+
+@pytest.mark.parametrize("text", ["SSN 900.98-765.43", "TIN 9009.8-7654 3", "ACCT 98-76.5-43"])
+def test_a_number_with_a_period_and_a_dash_is_found(tmp_path, reader, text):
+    found = search_sensitive_text({"path": pdf(tmp_path / "mix.pdf", typed((72, 92, text))), "patterns": ["ssn", "account"]})
     assert found["matchCount"] == 1 or found["numbersToCheck"] == [1]

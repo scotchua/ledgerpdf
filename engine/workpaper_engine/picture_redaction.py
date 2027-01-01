@@ -310,16 +310,20 @@ def _partly_hidden(image: Any, ctm: tuple[float, ...], page: Any, frame: Box) ->
     if box[2] - box[0] > 5000 or box[3] - box[1] > 5000:
         return True
     try:
-        if max(frame[0] - box[0], frame[1] - box[1], box[2] - frame[2], box[3] - frame[3]) >= 4:
+        over = max(frame[0] - box[0], frame[1] - box[1], box[2] - frame[2], box[3] - frame[3])
+        fine = max([float(one.get("/Width") or 1) / max(1.0, box[2] - box[0]) for one in [image, image.get("/SMask"), image.get("/Mask")] if isinstance(one, Stream)]
+                   or [image.width / max(1.0, box[2] - box[0])]) if over > 0.01 else 0.0
+        # Six dots are the least that a digit needs.
+        if over >= 4 or over * fine >= 6:
             # Part of it is off the page. Look at that part by itself.
             whole = _drawn_alone(image, ctm, box, False)
-            x0, y0 = (int((v - 2) * COMPARE_SCALE) for v in (frame[0] - box[0], box[3] - frame[3]))
-            x1, y1 = (math.ceil((v + 2) * COMPARE_SCALE) for v in (frame[2] - box[0], box[3] - frame[1]))
+            x0, y0 = (math.ceil(v * COMPARE_SCALE) - 1 for v in (frame[0] - box[0], box[3] - frame[3]))
+            x1, y1 = (int(v * COMPARE_SCALE) + 1 for v in (frame[2] - box[0], box[3] - frame[1]))
             inside = np.zeros(whole.shape[:2], bool)
             inside[max(0, y0):max(0, y1), max(0, x0):max(0, x1)] = True
             for part in [whole, *(_drawn_alone(image[key], ctm, box, False) for key in ("/SMask", "/Mask")
                                   if isinstance(image, Stream) and isinstance(image.get(key), Stream))]:
-                if any((_spread(part[..., c], False)[_blocks(~inside)] > FAINT).sum() >= 2 for c in range(3)):
+                if any(_differs(part[..., c], ~inside) for c in range(3)):
                     return True
         # The same page size gives the same dots, so what is not covered is the same in both. Each color by itself:
         # orange on gray may be as light as the gray.
@@ -365,10 +369,12 @@ def _alike(one: Any, two: Any) -> Any:
     return np.abs((a * b).sum(axis=(1, 3))) / np.maximum(size, 1e-6)
 
 
-def _blocks(dots: Any) -> Any:
-    """Which blocks of 8 by 8 dots lie wholly in this area."""
+def _differs(dots: Any, where: Any) -> bool:
+    """Whether the dots of this area have detail, in at least two blocks of 8 by 8."""
     high, wide = -(-dots.shape[0] // 8), -(-dots.shape[1] // 8)
-    return np.pad(dots, ((0, high * 8 - dots.shape[0]), (0, wide * 8 - dots.shape[1])), constant_values=True).reshape(high, 8, wide, 8).all(axis=(1, 3))
+    room = ((0, high * 8 - dots.shape[0]), (0, wide * 8 - dots.shape[1]))
+    ends = [getattr(np.pad(np.where(where, dots, none), room, constant_values=none).reshape(high, 8, wide, 8), how)(axis=(1, 3)) for none, how in ((-999, "max"), (999, "min"))]
+    return bool((ends[0] - ends[1] > FAINT).sum() >= 2)
 
 
 def _blank(image: Any) -> bool:
@@ -630,8 +636,12 @@ def _draws_more(shape: Any) -> bool:
         for operands, operator in pikepdf.parse_content_stream(shape):
             if str(operator) in ("Do", "BT", "sh"):
                 return True
-            if str(operator) == "INLINE IMAGE" and max(operands[0].width, operands[0].height) > 300:
-                return True
+            if str(operator) == "INLINE IMAGE":
+                one = operands[0]
+                # Old fonts draw each letter as a small stencil. One much wider than high could hold a whole number.
+                small, large = sorted((one.width, one.height))
+                if not one.image_mask or large > 300 or (small >= 6 and large > 3 * small):
+                    return True
     except (pikepdf.PdfError, ValueError, RuntimeError, TypeError, AttributeError):
         return True
     return False
@@ -795,7 +805,7 @@ def box_parts(lines: list[list[tuple[Word, Box]]]) -> list[list[tuple[Word, Box]
     return out
 
 
-def crowded(lines: list[list[tuple[Word, Box]]]) -> list[tuple[str, list[Box]]]:
+def crowded(lines: list[list[tuple[Word, Box]]], most: int = 14) -> list[tuple[str, list[Box]]]:
     """Rows of ten to fourteen boxes of one digit, in groups or not: a number of nine digits may be among them, with
     other boxes at its side."""
     out = []
@@ -808,7 +818,7 @@ def crowded(lines: list[list[tuple[Word, Box]]]) -> list[tuple[str, list[Box]]]:
             if rows[-1] and box[0] - rows[-1][-1][1][2] > MAX_GAP / 2:
                 rows.append([])
             rows[-1].append((word, box))
-        out += [("".join(w for w, _ in row), [list(b) for w, _ in row for b in w.places]) for row in rows if 10 <= sum(len(w) for w, _ in row) <= 14]
+        out += [("".join(w for w, _ in row), [list(b) for w, _ in row for b in w.places]) for row in rows if 10 <= sum(len(w) for w, _ in row) <= most]
     return out
 
 
@@ -825,19 +835,42 @@ def is_date(text: str) -> bool:
     return len(year) == 2 or 1900 <= int(year) < 2100
 
 
-#: What a long number may be that everyone knows: an amount, a day, a telephone number, a ZIP code after its state.
+_AMOUNT = (r"\$ ?\d[\d,]*(?:\.\d+)?|(?<![\d,.])\d{1,3}(?:,\d{3})+(?:\.\d+)?(?!\d|,\d)"
+           # With a dash between it and more digits it is a part of a longer number.
+           r"|(?<![\d.])(?<!\d-)(?<!\d -)(?<!\d - )\d+\.\d{1,2}(?![\d.]| ?- ?\d)"
+           # A day. With a short year, only when no other digits stand beside it.
+           r"|(?P<day>(?<![\d/-])(?:\d{4}[-/]\d{1,2}[-/]\d{2}|\d{1,2}[-/]\d{1,2}[-/]\d{4}|(?<!\d )\d{1,2}[-/]\d{1,2}[-/]\d{2}(?! ?-? ?\d))(?![\d/-]))")
+_STATE = (r"(?:A[KLRZ]|C[AOT]|D[CE]|FL|GA|HI|I[AL]|K[SY]|LA|M[ADEINOST]|N[CDEHJMVY]|O[HKR]|PA|RI|S[CD]|T[NX]|UT|V[AT]|W[AIVY]) {1,2}\d{5}"
+          # These two are also short for other things, so the ZIP code must be one of theirs.
+          r"|(?:ZIP|Zip)(?: [Cc]ode| CODE)?:? {1,2}\d{5}|ID {1,2}83[2-8]\d\d|IN {1,2}4[67]\d{3}")
 _KNOWN_KINDS = re.compile(
-    r"\$ ?\d[\d,]*(?:\.\d+)?|(?<![\d,.])\d{1,3}(?:,\d{3})+(?:\.\d+)?(?!\d|,\d)|(?<![\d.])\d+\.\d{1,2}(?![\d.])"
-    # With a short year, only when no other digits stand beside it.
-    r"|(?P<day>(?<![\d/-])(?:\d{4}[-/]\d{1,2}[-/]\d{2}|\d{1,2}[-/]\d{1,2}[-/]\d{4}|(?<!\d )\d{1,2}[-/]\d{1,2}[-/]\d{2}(?! ?-? ?\d))(?![\d/-]))"
-    r"|(?<![\d-])(?:1[- ])?(?:\([2-9]\d\d\) ?|[2-9]\d\d[- ])[2-9]\d\d-\d{4}(?![\d-])|(?<=[A-Z]{2} )\d{5}-\d{4}(?![\d-])")
+    _AMOUNT + r"|(?<![\d-])(?:1[- ])?(?:\([2-9]\d\d\) ?|[2-9]\d\d[- ])[2-9]\d\d-\d{4}(?![\d-])" + rf"|(?<![A-Za-z])(?:{_STATE})-\d{{4}}(?![\d-])")
+_AMOUNTS = re.compile(_AMOUNT)
 
 
-def long_numbers(lines: list[list[tuple[Word, Box]]], least: int, most: int) -> list[list[Box]]:
-    """Where a line has a number of this many digits, in whatever groups, that is none of the kinds everyone knows."""
+def _hide(kinds: re.Pattern[str], text: str) -> str:
+    return kinds.sub(lambda m: m[0] if m["day"] and not is_date(m["day"]) else "x" * len(m[0]), text)
+
+
+def odd_numbers(text: str, least: int, most: int, label: re.Pattern[str]) -> list[tuple[int, int]]:
+    """Where a text has a number of this many digits, in whatever groups, that is none of the kinds everyone knows, or
+    any number right after one of these labels."""
     out = []
+    for m in re.finditer(r"\d(?:(?: ?[-.] ?| )?\d)+", _hide(_KNOWN_KINDS, text)):
+        groups = re.split(r"[ .-]+", m[0])
+        if least <= sum(map(len, groups)) <= most and (len(groups) == 1 or not all(re.fullmatch(r"(?:19|20)\d\d", g) for g in groups)):
+            out.append(m.span())
+    for m in label.finditer(_hide(_AMOUNTS, text)):
+        if sum(ch.isdigit() for ch in m["number"]) >= 5:
+            out.append(m.span("number"))
+    return out
+
+
+def long_numbers(lines: list[list[tuple[Word, Box]]], least: int, most: int, label: re.Pattern[str]) -> list[list[Box]]:
+    """The places of such numbers on a page. Groups may be as far apart as words are, and boxes of one digit farther."""
+    text, spans, last = "", [], None
     for line in lines:
-        text, spans, last = "", [], None
+        text, last = text + "\n" if text else "", None
         for word, box in line:
             if last is not None:
                 single = len(word) == 1 and len(last[0]) == 1
@@ -845,15 +878,8 @@ def long_numbers(lines: list[list[tuple[Word, Box]]], least: int, most: int) -> 
             spans.append((len(text), len(text) + len(word), box, word))
             text += word.translate(LOOKALIKES)
             last = (word, box)
-        plain = _KNOWN_KINDS.sub(lambda m: m[0] if m["day"] and not is_date(m[0]) else "x" * len(m[0]), text)
-        for m in re.finditer(r"\d(?:(?: ?- ?| )?\d)+", plain):
-            groups = re.split(r"[ -]+", m[0])
-            size = sum(map(len, groups))
-            if not least <= size <= most or (len(groups) > 1 and all(re.fullmatch(r"(?:19|20)\d\d", g) for g in groups)) or (
-                    "-" not in m[0] and max(map(len, groups)) == 2):
-                continue
-            out.append([piece for a, b, box, word in spans if a < m.end() and m.start() < b for piece in _piece(word, box, a, b, *m.span())])
-    return out
+    return [[piece for a, b, box, word in spans if a < end and start < b for piece in _piece(word, box, a, b, start, end)]
+            for start, end in odd_numbers(text, least, most, label)]
 
 
 def _union(a: Box, b: Box) -> Box:
@@ -1300,10 +1326,11 @@ def _piece(word: str, box: Box, a: int, b: int, start: int, end: int) -> list[Bo
              min(box[2], box[0] + (min(end, b) - a + 0.5) * step), box[3]]]
 
 
-def _held(text: str, at: list[tuple[int, int, Box]], before: list[tuple[int, int, Box]]) -> int:
+def _held(text: str, at: list[tuple[int, int, Box]], before: list[tuple[int, int, Box]], known: bool) -> int:
     """How much of a match stands together on the page. Numbers of three columns, or far down the page, are not one
     number: 125 | 10 | 2026. Each piece has its start, its length and its place. A label such as Account No. may stand
-    well to the left of its number. What stands before the match says where its line starts."""
+    well to the left of its number. What stands before the match says where its line starts. A known number was found
+    elsewhere in the file, so its digits are no chance."""
     dashed = "-" in text.translate(LOOKALIKES)
     label = re.match(r"[^\W\d]", text) is not None
     first = next((i for i, ch in enumerate(text) if ch.isdigit()), 0)
@@ -1341,7 +1368,7 @@ def _held(text: str, at: list[tuple[int, int, Box]], before: list[tuple[int, int
                 apart = (label and re.match(DATE, text[start:].translate(LOOKALIKES)) is not None) or (abs(left - b[0]) > 72 and all(abs(x - b[0]) > 2 * tall for x in starts)) or (label and sum(ch.isdigit() for ch in text[:start]) >= 6 and re.match(r"(?:19|20)\d\d(?!\d)", text[start:]) is not None)
         if apart:
             return start
-    if breaks and not dashed and re.fullmatch(r"\d{5}\s+\d{4}|[\d\s]+\s(?:19|20)\d\d", text):
+    if breaks and not dashed and not known and re.fullmatch(r"\d{5}\s+\d{4}|[\d\s]+\s(?:19|20)\d\d", text):
         return breaks[0]  # A ZIP code or other number, and a year on the next line.
     # A number may run on to the next line. Over three lines it is a column of numbers.
     return breaks[0] if len(breaks) > 1 and not label and not dashed else len(text)
@@ -1355,7 +1382,7 @@ def held_matches(rx: re.Pattern[str], text: str, places: Any) -> Iterable[tuple[
         if end == start:
             at = end + 1
             continue
-        cut = start + _held(text[start:end], places(start, end), places(max(0, start - 200), start))
+        cut = start + _held(text[start:end], places(start, end), places(max(0, start - 200), start), bool(m.groupdict().get("known")))
         if cut < end:
             yield start, end, False
             shorter = rx.match(text, start, cut)

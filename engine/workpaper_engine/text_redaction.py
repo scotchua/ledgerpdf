@@ -58,10 +58,14 @@ _SEP = r"(?: ?- ?| )"
 _ACCOUNT_NUMBER = (rf"(?:[A-Z]{{1,3}}-?(?=\d))?(?:(?=(?:{_SEP}?\d){{8,20}}(?!\d))\d{{6,12}}(?:{_SEP}(?!(?:19|20)\d\d(?!\d)|{picture_redaction.DATE})\d{{2,8}})+(?![.,/]?\d)|"
                    r"(?=(?:-?\d){6,20}(?!\d|-\d|\.\d|,\d{1,3}(?!\d)))\d+(?:-\d+)*|"
                    rf"(?=(?:{_SEP}?\d){{6,20}})\d{{2,5}}(?:{_SEP}(?!{picture_redaction.DATE})\d{{2,12}})+(?![.,/]?\d)|"
+                   r"(?=(?:\.?\d){6,20}(?!\.?\d))\d{2,8}(?:\.\d{2,8}){2,}|"
                    # One digit at a time, as in printed boxes, also in groups.
                    rf"\d(?:{_SEP}\d){{5,19}}(?!{_SEP}?\d|[.,/]\d)|"
                    # Any other grouping, as long as every group is near the next.
                    rf"\d(?:{_SEP}?(?!{picture_redaction.DATE})\d){{5,19}}(?![.,/]?\d))")
+#: Words that say what a number is.
+_LABELS = {"pattern:ssn": r"\bS\.?S\.?N\b|\bSOCIAL\s+SECURITY\b", "pattern:ein": r"\bF?\.?E\.?I\.?N\b|\bT\.?I\.?N\b|\b(?:TAX|TAXPAYER|EMPLOYER)\s+I\.?D",
+           "pattern:account": r"\b(?:ACCOUNT|ACCT|ACC|A/C)S?\b"}
 BUILTIN_PATTERNS: dict[str, re.Pattern[str]] = {
     # Also one digit to a box, as tax forms print them.
     # With both dashes it counts whatever letter or comma is beside it, as in an old Medicare number or a list. Without
@@ -71,6 +75,13 @@ BUILTIN_PATTERNS: dict[str, re.Pattern[str]] = {
     "account": re.compile(_ACCOUNT + _ACCOUNT_NUMBER, re.IGNORECASE),
     "email": re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"),
 }
+#: The two without their labels.
+_PLAIN = {f"pattern:{_kind}": BUILTIN_PATTERNS[_kind].pattern for _kind in ("ssn", "ein")}
+for _kind in ("ssn", "ein"):
+    # With its label, nine digits in any other groups.
+    BUILTIN_PATTERNS[_kind] = re.compile(
+        rf"{BUILTIN_PATTERNS[_kind].pattern}|(?i:{_LABELS['pattern:' + _kind]})(?i:\s*(?:NUMBER|NUM|NO)\b)?[ .:#]*"
+        rf"(?!{BUILTIN_PATTERNS[_kind].pattern})\d(?:(?: ?[-.] ?| )?\d){{8}}(?! ?[-.]? ?\d)")
 #: What a scan reader makes of a digit it is unsure of, such as a slash for a 7. At least six of the nine must be digits.
 _D = r"[0-9OoQDIil|/!\]SsBZzGgTqA?]"
 MISREAD_PATTERNS = {
@@ -79,7 +90,7 @@ MISREAD_PATTERNS = {
     "ein": re.compile(rf"(?<![0-9A-Za-z])(?<![0-9][.,])(?=(?:[^\d\n]{{0,3}}\d){{6}}){_D}{{2}}\s?[-.~_]\s?{_D}{{7}}(?![0-9A-Za-z])"),
 }
 #: An account number split over form boxes.
-SPLIT_ACCOUNT = re.compile(_ACCOUNT + r"\d(?:[\s-]?\d){5,19}\b(?![.,/]\d)", re.IGNORECASE)
+SPLIT_ACCOUNT = re.compile(_ACCOUNT + rf"\d(?:[\s-]?(?!{picture_redaction.DATE})\d){{5,19}}\b(?![.,/]\d)", re.IGNORECASE)
 #: The same without its label, in a column of a table.
 ACCOUNT_ALONE = re.compile(_ACCOUNT_NUMBER, re.IGNORECASE)
 #: How long to spend reading pages of typed text once more, as a last look for matches the search missed.
@@ -1606,16 +1617,17 @@ def _seen_matches(
             in_boxes = [box for _, box in typed]
             lines = picture_redaction.lines_seen(doc[page], typed)
             # Each line, and then all of them for a number that runs on to the next line.
-            for some in [*([line] for line in lines + picture_redaction.box_parts(lines)), lines]:
+            # A row of more boxes than the number has comes first: where the number starts in it is a guess.
+            rows = picture_redaction.crowded(lines)
+            for some in [[], *([line] for line in lines + picture_redaction.box_parts(lines)), lines]:
                 for label, rx in _in_lines(matchers):
                     columns = picture_redaction.under_labels(lines, ACCOUNT_ALONE) if label == "pattern:account" and some is lines else []
-                    crowded = [(text, boxes) for text, boxes in picture_redaction.crowded(lines) if not any(
-                        sum(_covered(b, m["boxesPdfPt"]) for b in boxes) >= 9 for m in known + [o for o in out if o["pageIndex"] == page])
-                    ] if label in ("pattern:ssn", "pattern:ein") and some is lines else []
+                    crowded = rows if label in ("pattern:ssn", "pattern:ein") and not some else []
                     for text, boxes in picture_redaction.find_in_lines(some, [rx] if label != "pattern:account" else [rx, SPLIT_ACCOUNT]) + columns + crowded:
                         if label == "pattern:account" and (text, boxes) not in columns and not ((m := rx.search(text)) and m[0] == text) and not any(b in in_boxes for b in boxes):
                             continue
-                        if some is lines and (text, boxes) not in crowded and "-" not in text and not label.startswith("literal:") and label != "pattern:account":
+                        if some is lines and "-" not in text and not label.startswith("literal:") and label != "pattern:account" and not (
+                                (m := rx.search(text)) and m.groupdict().get("known")):
                             continue
                         boxes = _solid(boxes, in_boxes)
                         # Found before, or the same boxes read upside down.
@@ -1706,6 +1718,13 @@ def _bare(match: dict[str, Any]) -> str:
     return number if sum(ch.isdigit() for ch in number) >= 6 else ""
 
 
+def _on_two_lines(boxes: list[list[float]]) -> bool:
+    """Whether these places are on more than one line. In a line that is turned, they stand one above the other."""
+    pairs = [(a, b) for i, a in enumerate(boxes) for b in boxes[:i]]
+    return any(min(a[3], b[3]) <= max(a[1], b[1]) for a, b in pairs) and (
+        any(min(a[2], b[2]) <= max(a[0], b[0]) for a, b in pairs) or all(b[2] - b[0] > b[3] - b[1] for b in boxes))
+
+
 def _every_match(
     data: bytes, digest: str, matchers: list[tuple[str, re.Pattern[str]]], scanned: list[int],
 ) -> tuple[list[dict[str, Any]], list[tuple[str, re.Pattern[str]]]]:
@@ -1714,18 +1733,19 @@ def _every_match(
     searched once more in whatever groups it may stand."""
     matches = _all_matches(data, digest, matchers, scanned)
     # Without its last groups too: those may be another number on the next line.
-    parts = {"".join(groups[:k]) for groups in (re.split(r"[\s-]+", _bare(m)) for m in matches)
-             for k in range(1 if any(len(g) > 1 for g in groups) else len(groups), len(groups) + 1)}
+    parts = {"".join(groups[:k]) for groups, two in ((re.split(r"[\s.-]+", _bare(m)), _on_two_lines(m["boxesPdfPt"])) for m in matches)
+             for k in range(1 if two and any(len(g) > 1 for g in groups) else len(groups), len(groups) + 1)}
     numbers = sorted({n for n in parts if sum(ch.isdigit() for ch in n) >= 6}, key=lambda n: (-len(n), n))
     wider = {}
     if numbers:
-        alone = "|".join("[ -]{0,3}".join(re.escape(ch) for ch in n) for n in numbers)
-        wider["pattern:account"] = re.compile(rf"{_ACCOUNT}{_ACCOUNT_NUMBER}|(?<![0-9])(?<![0-9]\.)(?:{alone})(?![0-9]|\.[0-9])", re.IGNORECASE)
+        alone = "|".join("[ .-]{0,3}".join(re.escape(ch) for ch in n) for n in numbers)
+        wider["pattern:account"] = re.compile(rf"{_ACCOUNT}{_ACCOUNT_NUMBER}|(?<![0-9])(?<![0-9]\.)(?P<known>{alone})(?![0-9]|\.[0-9])", re.IGNORECASE)
     for label, rx in matchers:
         nine = {d for m in matches if m["matcher"] == label for d in [re.sub(r"\D", "", m["text"])] if len(d) == 9}
-        if label in ("pattern:ssn", "pattern:ein") and nine:
+        if label in _PLAIN and nine:
+            # Every number that was found with its label is one of these, so now the label can stay.
             alone = "|".join(r"[\s.-]{0,3}".join(d) for d in sorted(nine))
-            wider[label] = re.compile(rf"{rx.pattern}|(?<![0-9])(?:{alone})(?![0-9])")
+            wider[label] = re.compile(rf"(?<![0-9])(?P<known>{alone})(?![0-9])|{_PLAIN[label]}")
     if not wider:
         return matches, matchers
     matchers = [(label, wider.get(label, rx)) for label, rx in matchers]
@@ -1744,17 +1764,27 @@ def _every_match(
 def _numbers_to_check(data: bytes, matches: list[dict[str, Any]], matchers: list[tuple[str, re.Pattern[str]]]) -> list[int]:
     """Pages with a number that the search did not list and that may be one: six digits or more in an account search,
     nine in a search for SSNs or EINs, in whatever groups. Only a person can say what it is."""
-    labels = {label for label, _ in matchers}
+    labels = {label for label, _ in matchers} & set(_LABELS)
     least, most = (6, 99) if "pattern:account" in labels else (9, 9)
-    if not labels & {"pattern:account", "pattern:ssn", "pattern:ein"}:
+    if not labels:
         return []
+    named = re.compile(rf"(?:{'|'.join(_LABELS[one] for one in sorted(labels))})[^\d]{{0,25}}(?P<number>\d(?:[\s./-]{{0,3}}\d)*)", re.IGNORECASE)
+    every = _marks(data)
+    marks = [m for m in every if m["field"] and m["values"] and not m["hidden"]]
+    # What a comment says is not on the page.
+    noted = set()
+    for mark in (m for m in every if not m["field"]):
+        spans = [s for m in matches if m["pageIndex"] == mark["page"] and m.get("note") == mark["note"] for s in m["noteSpans"]]
+        if any(not any(s[0] == which and s[1] < end and start < s[2] for s in spans) for which, text in enumerate(mark["values"])
+               for start, end in picture_redaction.odd_numbers(text.translate(LOOKALIKES), least, most, named)):
+            noted.add(mark["page"])
     out = []
     with pdfium.PdfDocument(data) as doc:
-        marks = [m for m in _marks(data) if m["field"] and m["values"] and not m["hidden"]]
         for page in range(len(doc)):
             listed = [b for m in matches if m["pageIndex"] == page for b in m["boxesPdfPt"]]
             lines = picture_redaction.lines_seen(doc[page], [(m["letters"] or m["values"][0], m["box"]) for m in marks if m["page"] == page])
-            if any(not all(_covered(b, listed) for b in boxes) for boxes in picture_redaction.long_numbers(lines, least, most)):
+            places = picture_redaction.long_numbers(lines, least, most, named) + [boxes for _, boxes in picture_redaction.crowded(lines, 99)]
+            if page in noted or any(not all(_covered(b, listed) for b in boxes) for boxes in places):
                 out.append(page + 1)
     return out
 
@@ -1859,6 +1889,12 @@ def _too_close() -> TextRedactionRefusal:
     )
 
 
+def _drawings(pdf: pikepdf.Pdf) -> list[Any]:
+    """Pages, and everything else with drawing steps: forms, patterns and the letters of some fonts."""
+    shapes = [s for d in pdf.objects if isinstance(d, Dictionary) and isinstance(d.get("/CharProcs"), Dictionary) for s in d["/CharProcs"].values() if isinstance(s, Stream)]
+    return [*pdf.pages, *(s for s in pdf.objects if isinstance(s, Stream) and (s.get("/Subtype") == Name.Form or s.get("/PatternType") == 1)), *shapes]
+
+
 def _quiet(pdf: pikepdf.Pdf, wanted: set[str]) -> None:
     """Take out what stands in for print when it is read aloud or copied: it repeats the words of the page, whole or in
     pieces. Descriptions of pictures stay unless they have digits or a piece of a removed word."""
@@ -1881,7 +1917,7 @@ def _quiet(pdf: pikepdf.Pdf, wanted: set[str]) -> None:
             todo.extend(v for v in one.values() if isinstance(v, (Dictionary, Array)) and not v.is_indirect)
         elif isinstance(one, Array):
             todo.extend(v for v in one if isinstance(v, (Dictionary, Array)) and not v.is_indirect)
-    for drawing in [*pdf.pages, *(s for s in pdf.objects if isinstance(s, Stream) and s.get("/Subtype") == Name.Form)]:
+    for drawing in _drawings(pdf):
         if not _inline_words(drawing):
             continue
         steps = list(pikepdf.parse_content_stream(drawing))
@@ -2072,7 +2108,7 @@ def _kept_values(
         # They may be in pieces, so also look at them end to end.
         tags = list(spoken)
         pages = len(pdf.pages)
-        for index, drawing in enumerate([*pdf.pages, *(s for s in pdf.objects if isinstance(s, Stream) and s.get("/Subtype") == Name.Form)]):
+        for index, drawing in enumerate(_drawings(pdf)):
             words = _inline_words(drawing)
             gone = here.get(index, set()) if index < pages else set().union(*here.values())
             if gone and words and _says(words, gone):

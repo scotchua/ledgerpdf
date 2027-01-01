@@ -41,6 +41,8 @@ Versioning once a stable compatibility promise is published.
 - Account numbers printed in groups, after words such as **Account No.**, or below
   that heading in a table are found, and so is the same number wherever else it
   stands without a label. So are SSNs and EINs in a list with commas and no spaces.
+- A search for SSNs or EINs also finds nine digits in any other groups after their
+  label, and then that number wherever else it stands.
 - After a search for account numbers, SSNs or EINs, the window names pages with
   other long numbers that may be one, and, after any search, pages with stamps that
   are pictures, so that you can look at them.
