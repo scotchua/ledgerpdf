@@ -2668,3 +2668,11 @@ def test_a_word_beside_a_single_word_goes_on_the_right_side():
     one, two = ("900-12-", [72, 690, 120, 702], True), ("3456", [122, 690, 150, 702], True)
     for first, second in ((one, [one, two]), (two, [one, two])):
         assert [[w[0] for w in line] for line in picture_redaction.also_read([[first]], [second], [])] == [["900-12-", "3456"]]
+
+
+@pytest.mark.parametrize("digits, named", [("1 3 . 2 9 5 9", True), ("1 . . 2", False)])
+def test_boxes_of_which_the_reader_got_only_some_digits_name_the_page(tmp_path, monkeypatch, digits, named):
+    row = [(d, [72 + 17 * k, 680, 80 + 17 * k, 692], True) for k, d in enumerate(digits.split()) if d != "."]
+    monkeypatch.setattr(picture_redaction, "read_page", lambda *_, **__: [[("Social security number", [72, 698, 160, 706], True)], row])
+    src = pdf(tmp_path / "a.pdf", typed((72, 300, "Total")))
+    assert redact(src, tmp_path / "out.pdf")["numbersToCheck"] == ([1] if named else [])

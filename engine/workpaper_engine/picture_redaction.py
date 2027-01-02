@@ -1279,7 +1279,11 @@ def under_labels(lines: list[list[tuple]], number: re.Pattern[str]) -> list[tupl
 _SMUDGED = re.compile(r"(?=(?:\D*\d){6})[|\[\]() ]*(?:[0-9OoIlSBCDZ|()\[\]?][-. |]{0,2}){8,}")
 
 
-def under_tax_labels(lines: list[list[tuple]], labels: re.Pattern[str]) -> list[tuple[str, list[Box]]]:
+# A number printed one digit to a box of which the reader got only some.
+_PARTLY = re.compile(r"(?:[|\[\]()]*\d[|\[\]()]*(?: |$)){4,8}")
+
+
+def under_tax_labels(lines: list[list[tuple]], labels: re.Pattern[str], *, partly: bool = False) -> list[tuple[str, list[Box]]]:
     """What stands right below the heading of a tax number on a scan and has about as many digits, however badly it was
     read. The heading says what it is."""
     words = [(str(word).translate(LOOKALIKES), word, box) for line in lines for word, box, *_ in line]
@@ -1294,7 +1298,7 @@ def under_tax_labels(lines: list[list[tuple]], labels: re.Pattern[str]) -> list[
             if re.match(r"[^\w]*\w*\d", text[head.end():]):
                 continue  # The number follows.
             box = _around([b for a, e, b in spans if a < head.end() and head.start() < e])
-            out += [found for found in _below(words, box, False, _SMUDGED, 24.0) if found not in out]
+            out += [found for found in _below(words, box, False, _PARTLY if partly else _SMUDGED, 60.0 if partly else 24.0) if found not in out]
     return out
 
 

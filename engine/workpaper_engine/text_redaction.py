@@ -1508,6 +1508,9 @@ def _unlisted(lines: list[list[tuple]], labels: set[str], listed: list[list[floa
         # Some groups of a longer row, next to one that is listed, are not one number.
         if not (all(there) if whole else any(there)):
             out.append(text)
+    if labels & {"pattern:ssn", "pattern:ein"}:
+        out += [text for text, boxes in picture_redaction.under_tax_labels(lines, _TAX_HEADS, partly=True)
+                if not known(text) and not all(_covered(b, listed) for b in boxes)]
     if "pattern:account" in labels:
         out += [text for text, boxes in picture_redaction.under_labels(lines, _BELOW_ACCOUNT)
                 if not known(text) and not all(_covered(b, listed) for b in boxes)]
