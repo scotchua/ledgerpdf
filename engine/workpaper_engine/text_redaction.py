@@ -47,7 +47,9 @@ from . import ocr, picture_redaction
 from .edit_copy_io import publish_new_pdf
 from .pdf_snapshot import read_pdf_snapshot
 
-_ACCOUNT = (r"\b(?:(?:ACCOUNT|ACCT|ACC|A/C)\.?\s*(?:NUMBER|NUM|NBR|NO)?|(?:MEMBER|POLICY|LOAN|CONTRACT)\s*(?:NUMBER|NUM|NBR|NO\b|ID\b|#)|"
+#: Words that leave no doubt that an account number follows.
+_SURE_HEAD = r"\b(?:(?:ACCOUNT|ACCT|ACC|A/C)S?\.?|MEMBER|POLICY|LOAN|CONTRACT|CHECKING|SAVINGS)\s*(?:NUMBER|NUM|NBR|NO|#)[.#:\s]*"
+_ACCOUNT = (r"\b(?:(?:ACCOUNT|ACCT|ACC|A/C)\.?\s*(?:NUMBER|NUM|NBR|NO)?|(?:MEMBER|POLICY|LOAN|CONTRACT)\s*(?:NUMBER|NUM|NBR|NO\b|ID\b|#)|(?:CHECKING|SAVINGS)\s*(?:NUMBER|NUM|NBR|NO\b|#)|"
             # With seven digits or more: a smaller number beside these is more likely an amount.
             r"(?:CHECKING|SAVINGS)(?=[-.#:\s]*(?:[A-Z]{1,3})?(?:[ -]?\d){7}))[-.#:\s]*")
 #: The number itself: in one piece or with dashes, or in groups as on a statement. It may start with letters, as Z12-345678.
@@ -60,11 +62,15 @@ _ACCOUNT_NUMBER = (rf"(?:[A-Z]{{1,3}}-?(?=\d))?(?:(?=(?:{_SEP}?\d){{8,20}}(?!\d)
                    rf"\d(?:{_SEP}\d){{5,19}}(?!{_SEP}?\d|[.,/]\d)|"
                    # Any other grouping, as long as every group is near the next.
                    rf"\d(?:{_SEP}?(?!{picture_redaction.DATE})\d){{5,19}}(?![.,/]?\d))")
-#: Right after Account No. a number with one point is an account number, not an amount.
-_POINT = r"\b(?:ACCOUNT|ACCT|ACC|A/C)S?\.?\s*(?:NUMBER|NUM|NBR|NO|#)[.#:\s]*(?:[A-Z]{1,3}-?)?(?=(?:\.?\d){6,20}(?!\.?\d))\d{2,12}\.\d{1,12}(?!\.?\d)"
+#: A number with letters inside, such as 1234A5678.
+_MIXED = r"(?=(?:-?[A-Z]{0,3}-?\d){6,20}(?!\d))(?=[A-Z\d-]*\d-?[A-Z]{1,3}-?\d)[A-Z\d]+(?:-[A-Z\d]+)*(?![A-Z\d])"
+#: Right after Account No. a number with one point or with slashes is an account number, not an amount or a date.
+_POINT = (rf"{_SURE_HEAD}(?:{_MIXED}|(?:[A-Z]{{1,3}}-?)?(?=(?:[./]?\d){{6,20}}(?![./]?\d))"
+          r"(?:\d{2,12}\.\d{1,12}|(?!\d{1,2}/\d{1,2}/\d)\d{2,12}(?:/\d{1,12}){1,3})(?![./]?\d))")
 #: Words that say what a number is.
 _LABELS = {"pattern:ssn": r"\bS\.?S\.?N\b|\bSOCIAL\s+SECURITY\b|\bSOC\.?\s*SEC\b\.?|\bSS\s?#", "pattern:ein": r"\bF?\.?E\.?I\.?N\b|\bT\.?I\.?N\b|\b(?:TAX|TAXPAYER|EMPLOYER)\s+I\.?D",
-           "pattern:account": r"\b(?:(?:ACCOUNT|ACCT|ACC|A/C)S?\b|(?:MEMBER|POLICY|LOAN|CONTRACT)\s*(?:NUMBER|NUM|NBR|NO\b|ID\b|#))"}
+           "pattern:account": r"\b(?:(?:ACCOUNT|ACCT|ACC|A/C)S?\b|(?:MEMBER|POLICY|LOAN|CONTRACT|CHECKING|SAVINGS)\s*(?:NUMBER|NUM|NBR|NO\b|ID\b|#)|"
+                              r"(?:CHECKING|SAVINGS)(?=[-.#:\s]*(?:[\s/-]{0,3}\d){7}))"}
 BUILTIN_PATTERNS: dict[str, re.Pattern[str]] = {
     # Also one digit to a box, as tax forms print them.
     # With both dashes it counts whatever letter or comma is beside it, as in an old Medicare number or a list. Without
@@ -89,13 +95,18 @@ MISREAD_PATTERNS = {
     "ein": re.compile(rf"(?<![0-9A-Za-z])(?<![0-9][.,])(?=(?:[^\d\n]{{0,3}}\d){{6}}){_D}{{2}}\s?[-.~_]\s?{_D}{{7}}(?![0-9A-Za-z])"),
 }
 #: Headings of a tax number, with the number below.
-_TAX_HEADS = re.compile(rf"{_LABELS['pattern:ssn']}|{_LABELS['pattern:ein']}|\bFEDERAL\s+I\.?D|\bI\.?D\.?\s*(?:NUMBER|NO\b)", re.IGNORECASE)
+_TAX_HEADS = {"pattern:ssn": re.compile(rf"{_LABELS['pattern:ssn']}|\bT\.?I\.?N\b|\b(?:TAX|TAXPAYER)\s+I\.?D", re.IGNORECASE),
+              "pattern:ein": re.compile(rf"{_LABELS['pattern:ein']}|\bFEDERAL\s+I\.?D|\bI\.?D\.?\s*(?:NUMBER|NO\b)", re.IGNORECASE)}
+#: What is plainly the other kind.
+_OTHER_KIND = {"pattern:ssn": re.compile(r"\D*\d{2}\s?-\s?\d{7}\D*"), "pattern:ein": re.compile(r"\D*\d{3}\s?-\s?\d{2}\s?-\s?\d{4}\D*")}
 #: An account number split over form boxes.
 SPLIT_ACCOUNT = re.compile(_ACCOUNT + rf"\d(?:[\s-]?(?!{picture_redaction.DATE})\d){{5,19}}\b(?![.,/]\d)", re.IGNORECASE)
 #: The same without its label, in a column of a table.
-ACCOUNT_ALONE = re.compile(_ACCOUNT_NUMBER, re.IGNORECASE)
+ACCOUNT_ALONE = re.compile(f"{_MIXED}|{_ACCOUNT_NUMBER}", re.IGNORECASE)
 #: Any long number below such a heading, with points too. What the search did not list is named for a person to check.
-_BELOW_ACCOUNT = re.compile(r"(?:[A-Z]{1,3}-?)?\d(?:[ ./-]{0,3}\d){5,}", re.IGNORECASE)
+_BELOW_ACCOUNT = re.compile(rf"{_MIXED}|(?:[A-Z]{{1,3}}-?)?\d(?:[ ./-]{{0,3}}\d){{5,}}", re.IGNORECASE)
+#: A number with letters inside after a label that says less.
+_LABELED_MIXED = re.compile(rf"{_LABELS['pattern:account']}[\s.:#-]{{0,6}}{_MIXED}", re.IGNORECASE)
 MAX_TERM_LEN = 200
 MAX_PATTERN_LEN = 200
 #: More than this is refused: stopping early would leave the rest in place without a word.
@@ -169,7 +180,7 @@ def _compile_matchers(literals: list[str], pattern_names: list[str], custom_rege
         pattern = r"\s+".join(words)
         if len(term) >= 4 and term.replace(" ", "").isalpha():
             # Or spaced out, as in a letterhead.
-            pattern += r"|(?<!\S)" + r"\s+".join(r"\s".join(re.escape(ch) for ch in w) for w in plain.split()) + r"(?!\S)"
+            pattern += r"|(?<!\S)" + r"\s+".join(r"\s".join(picture_redaction.one_letter(ch) for ch in w) for w in plain.split()) + r"(?!\S)"
         rx = re.compile(picture_redaction.asked(term, pattern), re.IGNORECASE)
         _TERMS[rx.pattern] = term
         compiled.append((f"literal:{lit[:24]}", rx))
@@ -1298,11 +1309,14 @@ def _mark_matches(marks: list[dict[str, Any]], source_sha: str, matchers: list[t
     out: list[dict[str, Any]] = []
 
     def add(label: str, text: str, found: list[dict[str, Any]], at: tuple[int, int, int] | None) -> None:
+        # What a comment's own fields hold, such as its author, is not on the page. What it shows there is matched apart.
+        unseen = at is not None and not any(m["field"] or m["picture"] for m in found)
         text, boxes = " ".join(text.split()), [m["box"] for m in found]
         page, key = found[0]["page"], picture_redaction.squeezed(text)
         same = next((o for o in out if o["pageIndex"] == page and picture_redaction.squeezed(o["text"]) == key and o["note"] == found[0]["note"]), None)
         if same is not None:
             same["noteSpans"] += [at] if at else []
+            same["noteOnly"] = same["noteOnly"] and unseen
             return
         if len(out) >= MAX_MATCHES:
             raise _too_many()
@@ -1311,7 +1325,7 @@ def _mark_matches(marks: list[dict[str, Any]], source_sha: str, matchers: list[t
             "pageIndex": page, "pageNumber": page + 1, "matcher": label, "text": text, "maskedText": _mask_preview(text),
             "charRange": [0, 0], "boxesPdfPt": boxes, "inMark": True,
             # Only the words of a comment, which may have an icon: there is nothing on the page to black out.
-            "noteOnly": not any(m["field"] or m["picture"] or m["letters"].strip() or m["text"].strip() for m in found),
+            "noteOnly": unseen,
             "note": found[0]["note"], "noteSpans": [at] if at else [],
         })
 
@@ -1440,7 +1454,7 @@ def _bare(match: dict[str, Any]) -> str:
     """An account number without its label, or nothing when this is no account number."""
     if match["matcher"] != "pattern:account":
         return ""
-    number = re.sub(r"^" + _ACCOUNT, "", match["text"].translate(LOOKALIKES), flags=re.IGNORECASE).strip()
+    number = re.sub(rf"^(?:{_SURE_HEAD}|{_ACCOUNT})", "", match["text"].translate(LOOKALIKES), flags=re.IGNORECASE).strip()
     return number if sum(ch.isdigit() for ch in number) >= 6 else ""
 
 
@@ -1459,7 +1473,7 @@ def _every_match(
     searched once more in whatever groups it may stand."""
     matches = _all_matches(data, digest, matchers, scanned)
     # Without its last groups too: those may be another number on the next line.
-    parts = {"".join(groups[:k]) for groups, two in ((re.split(r"[\s.-]+", _bare(m)), m.get("broken", _on_two_lines(m["boxesPdfPt"]))) for m in matches)
+    parts = {"".join(groups[:k]) for groups, two in ((re.split(r"[\s./-]+", _bare(m)), m.get("broken", _on_two_lines(m["boxesPdfPt"]))) for m in matches)
              for k in range(1 if two and any(len(g) > 1 for g in groups) else len(groups), len(groups) + 1)}
     numbers = sorted({n for n in parts if sum(ch.isdigit() for ch in n) >= 6}, key=lambda n: (-len(n), n))
     wider = {}
@@ -1487,6 +1501,13 @@ def _every_match(
     return [m for m in matches if not twice(m)], matchers
 
 
+def _below_tax_heads(lines: list[list[tuple]], labels: set[str], partly: bool = False) -> list[tuple[str, list[list[float]]]]:
+    """Badly read numbers below the heading of a tax number of a kind that was asked for."""
+    return [hit for label, heads in _TAX_HEADS.items() if label in labels
+            for hit in picture_redaction.under_tax_labels(lines, heads, partly=partly)
+            if not _OTHER_KIND[label].fullmatch(hit[0]) or len(labels & set(_TAX_HEADS)) == 2]
+
+
 def _unlisted(lines: list[list[tuple]], labels: set[str], listed: list[list[float]], staying: list[str] | None = None) -> list[str]:
     """The numbers in these lines that are not listed and may be one: six digits or more in an account search,
     nine in a search for SSNs or EINs, in whatever groups. A scan reader's places are not exact, so there the numbers
@@ -1509,10 +1530,10 @@ def _unlisted(lines: list[list[tuple]], labels: set[str], listed: list[list[floa
         if not (all(there) if whole else any(there)):
             out.append(text)
     if labels & {"pattern:ssn", "pattern:ein"}:
-        out += [text for text, boxes in picture_redaction.under_tax_labels(lines, _TAX_HEADS, partly=True)
+        out += [text for text, boxes in _below_tax_heads(lines, labels, partly=True)
                 if not known(text) and not all(_covered(b, listed) for b in boxes)]
     if "pattern:account" in labels:
-        out += [text for text, boxes in picture_redaction.under_labels(lines, _BELOW_ACCOUNT)
+        out += [text for text, boxes in picture_redaction.under_labels(lines, _BELOW_ACCOUNT) + picture_redaction.find_in_lines(lines, [_LABELED_MIXED])
                 if not known(text) and not all(_covered(b, listed) for b in boxes)]
     return out
 
@@ -1816,8 +1837,8 @@ def _still_there(
     for line in every + (sure if sure != every else []):
         add(picture_redaction.find_in_lines([line], rxs))
     add(_in_columns(every, matchers, hits))
-    if estimated and any(label in _PLAIN for label, _ in matchers):
-        add(picture_redaction.under_tax_labels(every, _TAX_HEADS))
+    if estimated:
+        add(_below_tax_heads(every, {label for label, _ in matchers}))
     # A number that was found elsewhere may run on to the next line here.
     add([hit for hit in picture_redaction.find_in_lines(every, _known(matchers)) if _on_two_lines(hit[1])])
     staying, left = list(staying), []

@@ -42,6 +42,9 @@ ACCENTS = {chr(n): base for n in [*range(0xC0, 0x250), *range(0x370, 0x530), *ra
 TWINS = dict(zip("\u0410\u0412\u0415\u041a\u041c\u041d\u041e\u0420\u0421\u0422\u0425\u0430\u0435\u043e\u0440\u0441\u0445\u0391\u0392\u0395\u0396\u0397\u0399\u039a\u039c\u039d\u039f\u03a1\u03a4\u03a5\u03a7\u03bf",
                  "ABEKMHOPCTXaeopcxABEZHIKMNOPTYXo"))
 ACCENTS = {one: TWINS.get(base, base) for one, base in ACCENTS.items()}
+#: The small letters of those capitals that do not look like ours, and our letter that the capital became. A name in
+#: capitals and the same name in small letters are then still the same.
+SMALL = {small: plain.lower() for capital, plain in TWINS.items() if capital.isupper() and (small := capital.lower()) not in TWINS}
 #: Word and other programs print dashes, quotes and spaces that look ordinary and are not. Each stands for one character.
 LOOKALIKES = str.maketrans({**ACCENTS, **TWINS, **{chr(n): chr(n - 0xFEE0) for n in range(0xFF01, 0xFF5F)},
                             **dict.fromkeys("\u2018\u2019\u201a\u201b\u02bc\u2032\xb4`", "'"), **dict.fromkeys("\u201c\u201d\u201e\u2033", '"'), **dict.fromkeys("\u2010\u2011\u2012\u2013\u2014\u2015\u2212\xad\ufe58\ufe63\uff0d\x02", "-"),
@@ -950,7 +953,8 @@ def also_read(first: list[list[tuple]] | None, second: list[list[tuple]] | None,
     # A word that was read only in part the first time gives way to the whole one.
     for word in (word for line in second for word in line):
         pieces = [w for line in first for w in line if part(w[1], word[1]) > 0.5]
-        if pieces and sum(part(word[1], w[1]) for w in pieces) < 0.8 and len(squeezed(word[0])) > sum(len(squeezed(w[0])) for w in pieces):
+        said, whole = "".join(squeezed(w[0]) for w in pieces), squeezed(word[0])
+        if pieces and len(whole) > len(said) and (said in whole or sum(part(word[1], w[1]) for w in pieces) < 0.8):
             first = [kept for line in first if (kept := [word if w is pieces[0] else w for w in line if w is pieces[0] or not any(w is p for p in pieces)])]
     # What was read over a black area and past it may hold a word that the second reading has by itself.
     taken = [word[1] for line in first for word in line if sum(part(word[1], b) for b in black) < 0.5] + black
@@ -1032,8 +1036,11 @@ def _word_steps(lines: list[list[tuple]], black: list[Box], turn: int, letters: 
             continue
         under = max((max(0.0, min(x1, b[2]) - max(x0, b[0])) * max(0.0, min(y1, b[3]) - max(y0, b[1])) for b in black), default=0.0)
         if under >= 0.5 * wide * high:
-            # Part of it can still be seen.
-            missed += under < 0.85 * wide * high
+            # Part of it can still be seen, unless that part was read as a word of its own.
+            missed += under < 0.85 * wide * high and not any(
+                other is not box and x0 - 1 <= (other[0] + other[2]) / 2 <= x1 + 1 and y0 - 1 <= (other[1] + other[3]) / 2 <= y1 + 1
+                and not any(b[0] < (other[0] + other[2]) / 2 < b[2] and b[1] < (other[1] + other[3]) / 2 < b[3] for b in black)
+                for line in lines for _, other, *_ in line)
             continue
         size = min(max(high / 0.75, 0.5), 1000.0)
         try:
@@ -1377,6 +1384,8 @@ def _held(text: str, at: list[tuple[int, int, Box]], before: list[tuple[int, int
     breaks = []
     # Groups of digits stand near each other. Single digits may be in boxes.
     groups = max((len(run) for run in re.findall(r"\d+", text)), default=0) > 1
+    # Account alone, far from a number, may be a cell of its own. Account No. or a colon means that the number follows.
+    vague = re.fullmatch(r"(?:ACCOUNT|ACCT|ACC|A/C|CHECKING|SAVINGS)S?\.?\s*(?:[A-Z]{1,3}-?)?", text[:first], re.IGNORECASE) is not None
     row = [[b[1], b[0], b[3], b[2]] if votes > 0 else b for _, _, b in before]
     steps = [(a, b) for (_, a), (_, b) in zip(turned, turned[1:]) if min(a[3], b[3]) - max(a[1], b[1]) > 0.5 * min(a[3] - a[1], b[3] - b[1])]
     back = sum(1 if b[0] > a[0] else -1 for a, b in steps) < 0
@@ -1386,7 +1395,7 @@ def _held(text: str, at: list[tuple[int, int, Box]], before: list[tuple[int, int
         gap = max(b[0] - a[2], a[0] - b[2])
         if label and start <= first:
             # A number on another line stands below its label, or where the line of the label starts.
-            apart = not same_line and max(b[1] - a[3], a[1] - b[3]) > 2 * tall
+            apart = (vague and gap > 150) if same_line else max(b[1] - a[3], a[1] - b[3]) > 2 * tall
             if not same_line and not apart:
                 beside = [p for s, p in turned if s < start]
                 left, right = min(p[0] for p in beside), max(p[2] for p in beside)
@@ -1524,12 +1533,23 @@ def scraps(lines: list[list[tuple[str, Box]]], black: list[Box], removed: list[s
 
 def loose(text: str) -> re.Pattern[str]:
     """The same words however the reader spaced them or read their dashes."""
-    return re.compile(asked(text, letters(squeezed(text), r"[\s\-.,:#]*")) or r"(?!)", re.IGNORECASE)
+    plain = squeezed(text)
+    # A long number may have slashes too, but not where that makes it a date.
+    if sum(ch.isdigit() for ch in plain) >= 7:
+        return re.compile(asked(text, r"(?!\d{1,2}/\d{1,2}/(?:\d{4}|\d{2})(?!\d))" + letters(plain, r"[\s\-.,:#/]*")), re.IGNORECASE)
+    return re.compile(asked(text, letters(plain, r"[\s\-.,:#]*")) or r"(?!)", re.IGNORECASE)
 
 
 def asked(text: str, pattern: str) -> str:
     """Marks a long number that a person typed in: its digits are no chance, however the page breaks it."""
     return f"(?P<asked>{pattern})" if sum(ch.isdigit() for ch in text) >= 6 else pattern
+
+
+def one_letter(ch: str) -> str:
+    """A pattern for a letter, large or small, also where its capital looks like one of ours and its small letter does not."""
+    plain = SMALL.get(ch.lower(), ch.lower())
+    others = "".join(small for small, one in SMALL.items() if one == plain)
+    return f"[{plain}{others}]" if others else re.escape(ch)
 
 
 def letters(text: str, between: str) -> str:
@@ -1539,7 +1559,7 @@ def letters(text: str, between: str) -> str:
     while at < len(text):
         joined = next((k for k in JOINED if text[at:at + len(k)].casefold() == k), None)
         one = text[at:at + len(joined or " ")]
-        plain = between.join(re.escape(ch) + "[\u0300-\u036f]*" for ch in one)
+        plain = between.join(one_letter(ch) + "[\u0300-\u036f]*" for ch in one)
         out.append(f"(?:{plain}|{'|'.join(JOINED[joined])})" if joined else plain)
         at += len(one)
     return between.join(out)
@@ -1547,4 +1567,4 @@ def letters(text: str, between: str) -> str:
 
 def squeezed(text: str) -> str:
     plain = "".join(ch for ch in unicodedata.normalize("NFKD", text.translate(LOOKALIKES)) if not unicodedata.combining(ch))
-    return re.sub(r"[\s\-.,:#]+", "", plain).casefold()
+    return "".join(SMALL.get(ch, ch) for ch in re.sub(r"[\s\-.,:#]+", "", plain).casefold())

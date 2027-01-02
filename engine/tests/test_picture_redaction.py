@@ -2630,14 +2630,14 @@ def test_the_report_says_which_numbers_to_look_at_without_writing_them_out(tmp_p
 def test_a_badly_read_number_below_its_heading_is_found_on_a_scan(said):
     lines = [[("SSN", [72, 700, 90, 706], True), ("Date", [300, 700, 320, 706], True)],
              [(w, [72 + 24 * k, 688, 92 + 24 * k, 696], True) for k, w in enumerate(said[0].split())] + [("12/16/2025", [300, 688, 340, 696], True)]]
-    found = picture_redaction.under_tax_labels(lines, text_redaction._TAX_HEADS)
+    found = text_redaction._below_tax_heads(lines, {"pattern:ssn"})
     assert [text for text, _ in found] == said
 
 
 @pytest.mark.parametrize("value", ["12/16/2025", "782,159.39", "XXX-XX-1461", "12345"])
 def test_other_things_below_such_a_heading_stay(value):
     lines = [[("SSN", [72, 700, 90, 706], True)], [(value, [72, 688, 130, 696], True)]]
-    assert picture_redaction.under_tax_labels(lines, text_redaction._TAX_HEADS) == []
+    assert text_redaction._below_tax_heads(lines, {"pattern:ssn"}) == []
 
 
 def test_a_match_that_was_only_in_a_comment_is_counted_apart(tmp_path, reader):
@@ -2676,3 +2676,87 @@ def test_boxes_of_which_the_reader_got_only_some_digits_name_the_page(tmp_path, 
     monkeypatch.setattr(picture_redaction, "read_page", lambda *_, **__: [[("Social security number", [72, 698, 160, 706], True)], row])
     src = pdf(tmp_path / "a.pdf", typed((72, 300, "Total")))
     assert redact(src, tmp_path / "out.pdf")["numbersToCheck"] == ([1] if named else [])
+
+
+# Codex round 18.
+
+
+@pytest.mark.parametrize("text", [
+    "Checking No. 123456.78", "Savings # 1234/5678", "Account No. 1234A5678", "Policy No. 4567B8901", "Loan Number 12-345B-678", "Account No. 1234/5678"])
+def test_an_account_number_right_after_a_sure_label_is_found_in_any_form(tmp_path, reader, text):
+    src = pdf(tmp_path / "a.pdf", typed((72, 92, "Account No. 888888")), typed((72, 92, text), (72, 300, "Total")))
+    redact(src, tmp_path / "out.pdf", patterns=["account"])
+    assert not any(ch.isdigit() for ch in left(tmp_path / "out.pdf", 1))
+
+
+@pytest.mark.parametrize("text", ["Account 1234A5678", "Checking 1234/5678"])
+def test_a_number_after_a_label_that_says_less_is_listed_or_named(tmp_path, reader, text):
+    found = search_sensitive_text({"path": pdf(tmp_path / "a.pdf", typed((72, 92, text))), "patterns": ["account"]})
+    assert found["matchCount"] == 1 or found["numbersToCheck"] == [1]
+
+
+@pytest.mark.parametrize("text", ["Account No. 12/31/2025", "Savings 125,000.00", "Checking 1,234.56"])
+def test_a_date_or_amount_after_such_a_label_stays(tmp_path, reader, text):
+    found = search_sensitive_text({"path": pdf(tmp_path / "a.pdf", typed((72, 92, text))), "patterns": ["account"]})
+    assert found["matchCount"] == 0
+
+
+@pytest.mark.parametrize("term, text, kept", [(SSN, "SSN 900/12/3456", "SSN"), ("12312025", "Due 12/31/2025", "Due 12/31/2025")])
+def test_a_typed_number_is_found_with_slashes_but_not_in_a_date(tmp_path, reader, term, text, kept):
+    src = pdf(tmp_path / "a.pdf", typed((72, 92, term)), typed((72, 92, text)))
+    redact(src, tmp_path / "out.pdf", patterns=[], terms=[term])
+    assert left(tmp_path / "out.pdf", 1).split() == kept.split()
+
+
+def test_a_nearly_whole_first_reading_gives_way_to_the_whole_number():
+    part, whole = ("900-98-765", [72, 690, 142, 702], True), ("900-98-7654", [72, 690, 150, 702], True)
+    assert picture_redaction.also_read([[part]], [[whole]], []) == [[whole]]
+
+
+@pytest.mark.parametrize("wanted, head, number", [("pattern:ssn", "EIN", "12-3456789"), ("pattern:ein", "SSN", "900-12-3456"), ("pattern:ssn", "TIN", "12-3456789")])
+def test_a_tax_number_of_the_other_kind_stays(wanted, head, number):
+    lines = [[(head, [72, 700, 90, 706], True)], [(number, [72, 688, 130, 696], True)]]
+    assert text_redaction._below_tax_heads(lines, {wanted}) == []
+    assert text_redaction._below_tax_heads(lines, {"pattern:ssn", "pattern:ein"})
+
+
+def test_the_word_account_does_not_reach_across_a_table(tmp_path, reader):
+    table = typed((72, 92, "Type"), (460, 92, "Invoice No."), (72, 108, "Account"), (460, 108, "12345678"))
+    found = search_sensitive_text({"path": pdf(tmp_path / "a.pdf", table), "patterns": ["account"]})
+    assert found["matchCount"] == 0 and found["numbersToCheck"] == [1]
+    form = typed((72, 92, "Account No."), (460, 92, "12345678"))
+    assert search_sensitive_text({"path": pdf(tmp_path / "b.pdf", form), "patterns": ["account"]})["matchCount"] == 1
+
+
+def test_a_match_in_the_author_of_a_comment_leaves_what_the_comment_shows(tmp_path, reader):
+    src = pdf(tmp_path / "a.pdf", typed((72, 92, "Nothing here")))
+    with pikepdf.open(src, allow_overwriting_input=True) as doc:
+        font = doc.make_indirect(pikepdf.Dictionary(Type=Name.Font, Subtype=Name.Type1, BaseFont=Name.Helvetica))
+        look = doc.make_indirect(pikepdf.Stream(
+            doc, b"BT /F 14 Tf 2 6 Td (Approved for filing) Tj ET", Type=Name.XObject, Subtype=Name.Form, BBox=[0, 0, 160, 20],
+            Resources=pikepdf.Dictionary(Font=pikepdf.Dictionary(F=font))))
+        doc.pages[0].Annots = doc.make_indirect(pikepdf.Array([doc.make_indirect(pikepdf.Dictionary(
+            Type=Name.Annot, Subtype=Name.FreeText, Rect=[300, 300, 460, 320], T="Jane Doe", Contents="Approved for filing",
+            AP=pikepdf.Dictionary(N=look)))]))
+        doc.save(src)
+    result = redact(src, tmp_path / "out.pdf", patterns=[], terms=["Jane Doe"])
+    assert result["onlyInComments"] == 1 and dark(pictures(tmp_path / "out.pdf")[0], 300, HIGH - 320, 460, HIGH - 300) < 0.5
+    result = redact(src, tmp_path / "two.pdf", patterns=[], terms=["Approved"])
+    assert result["onlyInComments"] == 0 and dark(pictures(tmp_path / "two.pdf")[0], 302, HIGH - 318, 458, HIGH - 302) > 0.95
+
+
+@pytest.mark.parametrize("term, text", [
+    ("\u0395\u03bb\u03ad\u03bd\u03b7", "\u0395\u039b\u0395\u039d\u0397"), ("\u0395\u039b\u0395\u039d\u0397", "\u0395\u03bb\u03ad\u03bd\u03b7"),
+    ("\u0410\u043d\u0434\u0440\u0435\u0439", "\u0410\u041d\u0414\u0420\u0415\u0419"), ("\u0410\u041d\u0414\u0420\u0415\u0419", "\u0410\u043d\u0434\u0440\u0435\u0439")])
+def test_capitals_and_small_letters_are_alike_in_other_alphabets(term, text):
+    (_, rx), = text_redaction._compile_matchers([term], [], [])
+    assert rx.search(text.translate(picture_redaction.LOOKALIKES))
+    assert picture_redaction.squeezed(term) == picture_redaction.squeezed(text)
+    assert picture_redaction.loose(term).search(text.translate(picture_redaction.LOOKALIKES))
+
+
+def test_a_word_read_again_beside_black_is_not_reported_missing():
+    black, both, alone = [100, 690, 170, 702], ("IIIwages", [100, 690, 212, 702], False), ("wages", [174, 690, 212, 702], True)
+    _, count, missed = picture_redaction._word_steps([[both, alone]], [black], 0, picture_redaction._Letters())
+    assert (count, missed) == (1, 0)
+    assert picture_redaction._word_steps([[both]], [black], 0, picture_redaction._Letters())[2] == 1
