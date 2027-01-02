@@ -467,6 +467,9 @@ print(json.dumps({"ok": True}))
             dlg.get_by_role("button", name="Save redacted copy…").click()
             expect(dlg).to_contain_text("Redacted copy saved", timeout=120000)
             expect(dlg).to_contain_text("One match was blacked out.")
+            expect(dlg).to_contain_text("The search can miss a number,")
+            if os.environ.get("WPT_LOOK_SHOT"):
+                dlg.screenshot(path=os.environ["WPT_LOOK_SHOT"].replace(".png", "-report.png"))
             # Looking over the pages is offered, never required.
             dlg.get_by_role("button", name="Look over the pages").click()
             expect(dlg.get_by_role("img", name="Page 1 of the redacted copy")).to_be_visible(timeout=20000)

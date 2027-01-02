@@ -36,10 +36,14 @@ MAX_OUTPUT_BYTES = 256 * 1024 * 1024
 MAX_DEPTH = 8
 WORDS_FONT = "/WPT_OCR_Helvetica"
 #: Letters with accents, as the plain letter: a name is often typed both ways.
-ACCENTS = {chr(n): base for n in [*range(0xC0, 0x250), *range(0x1E00, 0x1F00)]
-           if (base := unicodedata.normalize("NFD", chr(n))[0]) != chr(n) and base.isascii()}
+ACCENTS = {chr(n): base for n in [*range(0xC0, 0x250), *range(0x370, 0x530), *range(0x1E00, 0x2000)]
+           if (base := unicodedata.normalize("NFD", chr(n))[0]) != chr(n) and base.isalpha()}
+#: Greek and Cyrillic capitals, and a few small letters, that look just like ours. A scan reader mixes them up.
+TWINS = dict(zip("\u0410\u0412\u0415\u041a\u041c\u041d\u041e\u0420\u0421\u0422\u0425\u0430\u0435\u043e\u0440\u0441\u0445\u0391\u0392\u0395\u0396\u0397\u0399\u039a\u039c\u039d\u039f\u03a1\u03a4\u03a5\u03a7\u03bf",
+                 "ABEKMHOPCTXaeopcxABEZHIKMNOPTYXo"))
+ACCENTS = {one: TWINS.get(base, base) for one, base in ACCENTS.items()}
 #: Word and other programs print dashes, quotes and spaces that look ordinary and are not. Each stands for one character.
-LOOKALIKES = str.maketrans({**ACCENTS, **{chr(n): chr(n - 0xFEE0) for n in range(0xFF01, 0xFF5F)},
+LOOKALIKES = str.maketrans({**ACCENTS, **TWINS, **{chr(n): chr(n - 0xFEE0) for n in range(0xFF01, 0xFF5F)},
                             **dict.fromkeys("\u2018\u2019\u201a\u201b\u02bc\u2032\xb4`", "'"), **dict.fromkeys("\u201c\u201d\u201e\u2033", '"'), **dict.fromkeys("\u2010\u2011\u2012\u2013\u2014\u2015\u2212\xad\ufe58\ufe63\uff0d\x02", "-"),
                             **dict.fromkeys("\xa0\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u202f\u3000\t", " ")})
 #: Words further apart than this, in points, are not read as one number. Forms print an SSN in boxes up to half an
@@ -615,9 +619,13 @@ _AMOUNT = (r"\$ ?\d[\d,]*(?:\.\d+)?|(?<![\d,.])\d{1,3}(?:,\d{3})+(?:\.\d+)?(?!\d
 _STATE = (r"(?:A[KLRZ]|C[AOT]|D[CE]|FL|GA|HI|I[AL]|K[SY]|LA|M[ADEINOST]|N[CDEHJMVY]|O[HKR]|PA|RI|S[CD]|T[NX]|UT|V[AT]|W[AIVY]) {1,2}\d{5}"
           # These two are also short for other things, so the ZIP code must be one of theirs.
           r"|(?:ZIP|Zip)(?: [Cc]ode| CODE)?:? {1,2}\d{5}|ID {1,2}83[2-8]\d\d|IN {1,2}4[67]\d{3}")
+#: Numbers whose own label says that they are something else.
+_OTHER_KINDS = (r"(?i:(?<![A-Za-z])(?:INVOICE|OMB|CUSIP|PHONE|TELEPHONE|TEL|FAX|SHARES)\.?\s{0,2}(?:NUMBER|NUM|NO|#)?[.:#\s]{0,3})"
+                r"(?:\(\d{3}\) ?)?\d[\dA-Z.-]*(?![\dA-Z])")
 _KNOWN_KINDS = re.compile(
-    _AMOUNT + r"|(?<![\d-])(?:1[- ])?(?:\([2-9]\d\d\) ?|[2-9]\d\d[- ])[2-9]\d\d-\d{4}(?![\d-])" + rf"|(?<![A-Za-z])(?:{_STATE})-\d{{4}}(?![\d-])")
-_AMOUNTS = re.compile(_AMOUNT)
+    _OTHER_KINDS + "|" + _AMOUNT + r"|(?<![\d-])(?:1[- ])?(?:\([2-9]\d\d\) ?|[2-9]\d\d[- ])[2-9]\d\d-\d{4}(?![\d-])" + rf"|(?<![A-Za-z])(?:{_STATE})-\d{{4}}(?![\d-])")
+#: Right after a label, six digits and a point are more likely the number the label names than an amount.
+_AMOUNTS = re.compile(_AMOUNT.replace(r"\d+\.\d{1,2}(?![\d.]", r"\d{1,5}\.\d{1,2}(?![\d.]"))
 
 
 def _hide(kinds: re.Pattern[str], text: str) -> str:
@@ -787,16 +795,21 @@ def _overlap(box: Box, boxes: list[Box]) -> bool:
 
 def rebuild(
     data: bytes, boxes_by_page: dict[int, list[Box]], keep_by_page: dict[int, list[Box]], exact: set[int], deadline: float,
+    found: dict[int, list[Box]] | None = None, before: bytes | None = None,
 ) -> tuple[bytes, dict[int, list[Box]], list[int]]:
     """A new file with one picture for each page, black where the boxes are.
 
     On the exact pages the words were already taken out as text, so the boxes
-    are right and are not widened.
+    are right and are not widened. Places found later, by reading the copy, are
+    always widened. With an earlier copy, only the pages with such places are
+    drawn again.
 
     Returns the file, what was blacked out on each page in PDF points, and the
     pages where ink ran on past the edge of a black area.
     """
     digests, black, points, unclear = [], {}, {}, []
+    found = found or {}
+    earlier = pikepdf.open(BytesIO(before)) if before else None
     with pdfium.PdfDocument(data) as doc, pikepdf.Pdf.new() as out, pikepdf.open(BytesIO(data)) as source:
         if len(doc) != len(source.pages) or len(doc) > MAX_PAGES:
             raise CannotRebuild
@@ -813,16 +826,18 @@ def rebuild(
             if not (wide > 0 and high > 0):
                 raise CannotRebuild
             scale = min(DPI / 72, math.sqrt(MAX_PIXELS / (wide * high)))
-            image = _draw(page, scale, marks=True)
+            old = earlier.pages[index].obj.Resources.XObject.Page if earlier is not None and not found.get(index) else None
+            image = _draw(page, scale, marks=True) if old is None else None
             page.close()
-            boxes = boxes_by_page.get(index, [])
-            if boxes:
+            boxes = boxes_by_page.get(index, []) if old is None else []
+            later = found.get(index, [])
+            if boxes or later:
                 gray = image.convert("L")
                 staying = [_region(box, frame, scale, image.size) for box in keep_by_page.get(index, [])]
                 pen = ImageDraw.Draw(image)
-                for box in boxes:
+                for n, box in enumerate([*boxes, *later]):
                     area, clear = _region(box, frame, scale, image.size), True
-                    if index not in exact:
+                    if index not in exact or n >= len(boxes):
                         area, clear = _grown(gray, area, staying)
                     if area[0] >= area[2] or area[1] >= area[3]:
                         raise CannotRebuild
@@ -832,15 +847,19 @@ def rebuild(
                         frame[0] + area[0] / scale, frame[3] - area[3] / scale, frame[0] + area[2] / scale, frame[3] - area[1] / scale])
                     if not clear and index not in unclear:
                         unclear.append(index)
-            channels = image.split()
-            if all(ImageChops.difference(channels[0], other).getextrema()[1] <= 8 for other in channels[1:]):
-                image = image.convert("L")
-            coded = BytesIO()
-            image.save(coded, "JPEG", quality=85)
-            total += coded.tell()
+            if old is None:
+                channels = image.split()
+                if all(ImageChops.difference(channels[0], other).getextrema()[1] <= 8 for other in channels[1:]):
+                    image = image.convert("L")
+                coded = BytesIO()
+                image.save(coded, "JPEG", quality=85)
+                picture, size, gray_only = coded.getvalue(), image.size, image.mode == "L"
+            else:
+                picture, size, gray_only = old.read_raw_bytes(), (int(old.Width), int(old.Height)), old.ColorSpace == Name.DeviceGray
+            total += len(picture)
             if total > MAX_OUTPUT_BYTES:
                 raise CannotRebuild
-            digests.append(sha256(coded.getvalue()).hexdigest())
+            digests.append(sha256(picture).hexdigest())
             fresh = out.add_blank_page(page_size=(wide, high))
             fresh.obj.MediaBox = Array([round(v, 4) for v in frame])
             if turn:
@@ -849,8 +868,8 @@ def rebuild(
             if unit is not None:
                 fresh.obj.UserUnit = float(unit)
             fresh.obj.Resources = Dictionary(XObject=Dictionary(Page=out.make_indirect(Stream(
-                out, coded.getvalue(), Type=Name.XObject, Subtype=Name.Image, Width=image.width, Height=image.height,
-                ColorSpace=Name.DeviceGray if image.mode == "L" else Name.DeviceRGB, BitsPerComponent=8, Filter=Name.DCTDecode))))
+                out, picture, Type=Name.XObject, Subtype=Name.Image, Width=size[0], Height=size[1],
+                ColorSpace=Name.DeviceGray if gray_only else Name.DeviceRGB, BitsPerComponent=8, Filter=Name.DCTDecode))))
             fresh.obj.Contents = out.make_stream(
                 f"q {wide:.4f} 0 0 {high:.4f} {frame[0]:.4f} {frame[1]:.4f} cm /Page Do Q".encode())
         coded = BytesIO()
@@ -922,7 +941,19 @@ def also_read(first: list[list[tuple]] | None, second: list[list[tuple]] | None,
     """What was read first, and the words that only the second reading has, each in its place on its line."""
     if first is None or second is None:
         return second if first is None else first
-    taken = [word[1] for line in first for word in line] + black
+
+    def part(box: Box, other: Box) -> float:
+        """How much of a box lies inside another."""
+        shared = max(0.0, min(box[2], other[2]) - max(box[0], other[0])) * max(0.0, min(box[3], other[3]) - max(box[1], other[1]))
+        return shared / max(1e-6, (box[2] - box[0]) * (box[3] - box[1]))
+
+    # A word that was read only in part the first time gives way to the whole one.
+    for word in (word for line in second for word in line):
+        pieces = [w for line in first for w in line if part(w[1], word[1]) > 0.5]
+        if pieces and sum(part(word[1], w[1]) for w in pieces) < 0.8 and len(squeezed(word[0])) > sum(len(squeezed(w[0])) for w in pieces):
+            first = [kept for line in first if (kept := [word if w is pieces[0] else w for w in line if w is pieces[0] or not any(w is p for p in pieces)])]
+    # What was read over a black area and past it may hold a word that the second reading has by itself.
+    taken = [word[1] for line in first for word in line if sum(part(word[1], b) for b in black) < 0.5] + black
 
     def new(box: Box) -> bool:
         size = (box[2] - box[0]) * (box[3] - box[1])
@@ -942,6 +973,11 @@ def also_read(first: list[list[tuple]] | None, second: list[list[tuple]] | None,
                 if min(box[high], whole[high]) - max(box[low], whole[low]) > 0.5 * (box[high] - box[low]):
                     # Between the two words where it makes the line least longer, whichever way the line runs.
                     at = [w[1] for w in line]
+                    if len(at) == 1:
+                        # Beside one word only, the second reading says which comes first.
+                        both = [w for w in more if w is word or part(w[1], at[0]) > 0.5]
+                        line.insert(0 if both[0] is word and (len(both) > 1 or box[0] < at[0][0]) else 1, word)
+                        break
                     line.insert(min(range(len(at) + 1), key=lambda i: (far(at[i - 1], box) if i else 0) + (far(box, at[i]) if i < len(at) else 0)
                                     - (far(at[i - 1], at[i]) if 0 < i < len(at) else 0)), word)
                     break
@@ -994,8 +1030,10 @@ def _word_steps(lines: list[list[tuple]], black: list[Box], turn: int, letters: 
         if not (wide > 0 and high > 0 and len(text) <= 160):
             missed += 1
             continue
-        if any(
-                max(0.0, min(x1, b[2]) - max(x0, b[0])) * max(0.0, min(y1, b[3]) - max(y0, b[1])) >= 0.5 * wide * high for b in black):
+        under = max((max(0.0, min(x1, b[2]) - max(x0, b[0])) * max(0.0, min(y1, b[3]) - max(y0, b[1])) for b in black), default=0.0)
+        if under >= 0.5 * wide * high:
+            # Part of it can still be seen.
+            missed += under < 0.85 * wide * high
             continue
         size = min(max(high / 0.75, 0.5), 1000.0)
         try:
@@ -1183,7 +1221,6 @@ def find_in_lines(lines: list[list[tuple[str, Box]]], patterns: list[re.Pattern[
     out: list[tuple[str, list[Box]]] = []
     seen: list[tuple[int, int]] = []
 
-
     def pieces(start: int, end: int) -> list[tuple[int, int, Box]]:
         # Letters of a form box all have the place of the box.
         return [(max(a, start) - start, min(b, end) - max(a, start), one) for a, b, box, word in spans if a < end and start < b
@@ -1214,46 +1251,86 @@ def under_labels(lines: list[list[tuple]], number: re.Pattern[str]) -> list[tupl
     for line in lines:
         names = [(str(word).translate(LOOKALIKES), box) for word, box, *_ in line]
         for i, (name, box) in enumerate(names):
-            head = re.fullmatch(r"\W*(?:ACCOUNT|ACCT|ACC|A/C)(S?)([.:#]*(?:NUMBERS?|NUM|NBR|NOS?)?)[.:#)]*", name, re.IGNORECASE)
+            head = re.fullmatch(r"\W*(?:ACCOUNT|ACCT|ACC|A/C|(?P<other>MEMBER|POLICY|LOAN|CONTRACT)|(?P<bank>CHECKING|SAVINGS)|(?P<bare>NUMBER|NO))(S?)(?P<number>[.:#]*(?:NUMBERS?|NUM|NBR|NOS?)?)[.:#)]*", name, re.IGNORECASE)
             if head is None:
                 continue
-            sure, end = bool(head[2].strip(".:")), i + 1
+            sure, end = bool(head["number"].strip(".:")), i + 1
             while end < len(names) and re.fullmatch(r"(?:NUMBERS?|NUM|NBR|NOS?|#)[.:#)]*", names[end][0], re.IGNORECASE):
                 box, sure, end = _union(box, names[end][1]), True, end + 1
             tall = box[3] - box[1]
+            if head["other"] and not sure:
+                continue
+            if head["bare"] and i and box[0] - names[i - 1][1][2] < tall:
+                continue  # The number of something else, such as Invoice Number.
             after = names[end] if end < len(names) else None
-            if after is not None and (after[0][:1].isdigit() or (not sure and after[1][0] - box[2] < 0.6 * tall)):
+            # A year may start the next heading, such as 2026 Balance.
+            year = after is not None and re.fullmatch(r"(?:19|20)\d\d", after[0]) is not None and not (end + 1 < len(names) and names[end + 1][0][:1].isdigit())
+            if after is not None and ((after[0][:1].isdigit() and not year) or (not year and not sure and after[1][0] - box[2] < 0.6 * tall)):
                 continue  # The number follows, or this is the start of other words, such as Account Balance.
-            low = box[1]
-            for middle in sorted({(b[1] + b[3]) / 2 for _, _, b in words if (b[1] + b[3]) / 2 < box[1]}, reverse=True):
-                row = sorted((w for w in words if w[2][1] < middle < w[2][3] and (w[2][1] + w[2][3]) / 2 < box[1]), key=lambda w: w[2][0])
-                inside = [w for w in row if w[2][0] < box[2] + tall and box[0] - tall < w[2][2]]
-                if not inside:
-                    continue
-                if low - max(w[2][3] for w in inside) > 3 * tall:
-                    break
-                # The cells of the row: numbers in groups stay together, and anything else or a gap starts another.
-                cells: list[list[tuple[str, str, Box]]] = []
-                for w in row:
-                    near = cells and w[2][0] - cells[-1][-1][2][2] < 0.6 * tall and all(re.fullmatch(r"[A-Z]{0,3}-?[\d-]+", v[0], re.IGNORECASE) for v in (cells[-1][-1], w))
-                    if near:
-                        cells[-1].append(w)
-                    else:
-                        cells.append([w])
-                fitting = [(min(c[-1][2][2], box[2]) - max(c[0][2][0], box[0]), k) for k, c in enumerate(cells)
-                           if number.fullmatch(" ".join(w[0] for w in c)) or (
-                               sure and c[0][2][0] < box[2] and box[0] < c[-1][2][2] and POINTED.fullmatch(" ".join(w[0] for w in c)))]
-                overlap, best = max(fitting, default=(-math.inf, 0))
-                if overlap <= -tall:
-                    continue
-                some = cells[best]
-                text = " ".join(w[0] for w in some)
-                # Below Account No. everything is one. Below Account alone, a date is a date.
-                if sure or not is_date(text):
-                    found = (text, [piece for w in some for piece in _piece(w[1], w[2], 0, len(w[1]), 0, len(w[1]))])
-                    out += [found] if found not in out else []
-                    low = min(w[2][1] for w in some)
+            # A heading that says less needs more digits below it: a check number is shorter.
+            least = 8 if head["bare"] else 7
+            wanted = re.compile(rf"(?=(?:\D*\d){{{least}}})(?:{number.pattern})", number.flags) if head["bank"] or head["bare"] else number
+            for found in _below(words, box, sure, wanted):
+                out += [found] if found not in out else []
     return out
+
+
+#: What a scan reader makes of a nine-digit number that it reads badly, such as 6661 24825 or |5|8|10|0|20|7|7|.
+_SMUDGED = re.compile(r"(?=(?:\D*\d){6})[|\[\]() ]*(?:[0-9OoIlSBCDZ|()\[\]?][-. |]{0,2}){8,}")
+
+
+def under_tax_labels(lines: list[list[tuple]], labels: re.Pattern[str]) -> list[tuple[str, list[Box]]]:
+    """What stands right below the heading of a tax number on a scan and has about as many digits, however badly it was
+    read. The heading says what it is."""
+    words = [(str(word).translate(LOOKALIKES), word, box) for line in lines for word, box, *_ in line]
+    out: list[tuple[str, list[Box]]] = []
+    for line in lines:
+        text, spans = "", []
+        for word, box, *_ in line:
+            text += " " if text else ""
+            spans.append((len(text), len(text) + len(word), box))
+            text += str(word).translate(LOOKALIKES)
+        for head in labels.finditer(text):
+            if re.match(r"[^\w]*\w*\d", text[head.end():]):
+                continue  # The number follows.
+            box = _around([b for a, e, b in spans if a < head.end() and head.start() < e])
+            out += [found for found in _below(words, box, False, _SMUDGED, 24.0) if found not in out]
+    return out
+
+
+def _below(words: list[tuple[str, str, Box]], box: Box, sure: bool, number: re.Pattern[str], apart: float = 0.0) -> Iterable[tuple[str, list[Box]]]:
+    """The cells right below a heading that are such a number, one row after another. Single digits may be this far apart."""
+    tall = box[3] - box[1]
+    plain = r"[0-9OoIlSBCDZ|()\[\]?. -]+" if apart else r"[A-Z]{0,3}-?[\d-]+"
+    low = box[1]
+    for middle in sorted({(b[1] + b[3]) / 2 for _, _, b in words if (b[1] + b[3]) / 2 < box[1]}, reverse=True):
+        row = sorted((w for w in words if w[2][1] < middle < w[2][3] and (w[2][1] + w[2][3]) / 2 < box[1]), key=lambda w: w[2][0])
+        inside = [w for w in row if w[2][0] < box[2] + tall and box[0] - tall < w[2][2]]
+        if not inside:
+            continue
+        if low - max(w[2][3] for w in inside) > 3 * tall:
+            break
+        # The cells of the row: numbers in groups stay together, and anything else or a gap starts another.
+        cells: list[list[tuple[str, str, Box]]] = []
+        for w in row:
+            gap = max(0.6 * tall, apart if cells and sum(ch.isdigit() for v in (*cells[-1], w) for ch in v[0]) <= 10 else 0.0)
+            near = cells and w[2][0] - cells[-1][-1][2][2] < gap and all(re.fullmatch(plain, v[0], re.IGNORECASE) for v in (cells[-1][-1], w))
+            if near:
+                cells[-1].append(w)
+            else:
+                cells.append([w])
+        fitting = [(min(c[-1][2][2], box[2]) - max(c[0][2][0], box[0]), k) for k, c in enumerate(cells)
+                   if number.fullmatch(" ".join(w[0] for w in c)) or (
+                       sure and c[0][2][0] < box[2] and box[0] < c[-1][2][2] and POINTED.fullmatch(" ".join(w[0] for w in c)))]
+        overlap, best = max(fitting, default=(-math.inf, 0))
+        if overlap <= -tall:
+            continue
+        some = cells[best]
+        text = " ".join(w[0] for w in some)
+        # Below Account No. everything is one. Below Account alone, a date is a date.
+        if sure or not is_date(text):
+            yield text, [piece for w in some for piece in _piece(w[1], w[2], 0, len(w[1]), 0, len(w[1]))]
+            low = min(w[2][1] for w in some)
 
 
 def _around(boxes: list[Box]) -> Box:
@@ -1347,7 +1424,7 @@ def held_matches(rx: re.Pattern[str], text: str, places: Any) -> Iterable[tuple[
         if end == start:
             at = end + 1
             continue
-        cut = start + _held(text[start:end], places(start, end), places(max(0, start - 200), start), bool(m.groupdict().get("known")))
+        cut = start + _held(text[start:end], places(start, end), places(max(0, start - 200), start), any(m.groupdict().get(name) for name in ("known", "asked")))
         if cut < end:
             yield start, end, False
             shorter = rx.match(text, start, cut)
@@ -1443,7 +1520,12 @@ def scraps(lines: list[list[tuple[str, Box]]], black: list[Box], removed: list[s
 
 def loose(text: str) -> re.Pattern[str]:
     """The same words however the reader spaced them or read their dashes."""
-    return re.compile(letters(squeezed(text), r"[\s\-.,:#]*") or r"(?!)", re.IGNORECASE)
+    return re.compile(asked(text, letters(squeezed(text), r"[\s\-.,:#]*")) or r"(?!)", re.IGNORECASE)
+
+
+def asked(text: str, pattern: str) -> str:
+    """Marks a long number that a person typed in: its digits are no chance, however the page breaks it."""
+    return f"(?P<asked>{pattern})" if sum(ch.isdigit() for ch in text) >= 6 else pattern
 
 
 def letters(text: str, between: str) -> str:

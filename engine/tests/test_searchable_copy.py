@@ -471,3 +471,13 @@ def test_batch_existing_output_refuses(tmp_path, monkeypatch):
     with pytest.raises(target.SearchableRefusal, match='SEARCHABLE_OUTPUT_EXISTS'):
         target.searchable_copy_batch({'path': str(source), 'output_path': str(output)})
     assert output.read_bytes() == b'keep'
+
+
+def test_one_odd_letter_does_not_cost_the_page():
+    assert target._western('\u0410\u0441count') == 'Account' and target._western('555-771\u0161\u0119') == '555-771\u0161e'
+    assert target._western('12\u6f22') == '12?' and target._western('\u6f22\u5b57') == '\u6f22\u5b57'
+
+
+def test_a_thin_letter_in_a_wide_box_passes():
+    assert target._bounds_match([.2932, .2577, .2977, .2674], [.29135, .25727, .30075, .26744], '1')
+    assert not target._bounds_match([.5, .2577, .51, .2674], [.29135, .25727, .30075, .26744], '1')

@@ -1,6 +1,6 @@
 import { plainError } from '../../../shared/plain-errors'
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
-import type { TextRedactionApplyResult, TextRedactionMatch } from '../../../shared/text-redaction'
+import type { NumberEndings, TextRedactionApplyResult, TextRedactionMatch } from '../../../shared/text-redaction'
 import { dialogKeyHandler } from '../dialog-focus'
 import { RedactionLookOver } from './RedactionLookOver'
 
@@ -26,7 +26,13 @@ function Warning({ children }: { children: ReactNode }): React.JSX.Element {
   )
 }
 
-function ScanWarnings({ scanned, notSearched, small, stamps, numbers }: Record<'scanned' | 'notSearched' | 'small' | 'stamps' | 'numbers', number[]>): React.JSX.Element {
+type Scans = Record<'scanned' | 'notSearched' | 'small' | 'stamps' | 'numbers', number[]> & { endings: NumberEndings[] }
+
+function endingList({ pageNumber, endings, more }: NumberEndings): string {
+  return `page ${pageNumber}: ${endings.map((end) => `…${end}`).join(', ')}${more > 0 ? ` and ${more} more` : ''}`
+}
+
+function ScanWarnings({ scanned, notSearched, small, stamps, numbers, endings }: Scans): React.JSX.Element {
   return (
     <>
       {notSearched.length > 0 && (
@@ -46,6 +52,7 @@ function ScanWarnings({ scanned, notSearched, small, stamps, numbers }: Record<'
         <Warning>
           Long numbers here are not listed, because it is not clear what they are:{' '}
           <strong>{pageList(numbers)}</strong>. If one should go, add it to the words to find and search again.
+          {endings.length > 0 && <> They end in: {endings.map(endingList).join('; ')}.</>}
         </Warning>
       )}
       {small.length > 0 && (
@@ -59,6 +66,11 @@ function ScanWarnings({ scanned, notSearched, small, stamps, numbers }: Record<'
       )}
     </>
   )
+}
+
+function blackedOut(result: TextRedactionApplyResult): number {
+  const later = (result.verification.foundInCopy ?? []).reduce((sum, one) => sum + one.count, 0)
+  return result.redactedMatchCount - (result.onlyInComments ?? 0) + later
 }
 
 export function TextRedactionWorkspace({
@@ -86,7 +98,7 @@ export function TextRedactionWorkspace({
   const [matches, setMatches] = useState<TextRedactionMatch[]>([])
   const [selectedIds, setSelectedIds] = useState<string[]>([])
   const [result, setResult] = useState<TextRedactionApplyResult | null>(null)
-  const [scans, setScans] = useState<Record<'scanned' | 'notSearched' | 'small' | 'stamps' | 'numbers', number[]>>({ scanned: [], notSearched: [], small: [], stamps: [], numbers: [] })
+  const [scans, setScans] = useState<Scans>({ scanned: [], notSearched: [], small: [], stamps: [], numbers: [], endings: [] })
   const [recheckNotSearched, setRecheckNotSearched] = useState<number[]>([])
   const [offPage, setOffPage] = useState(false)
   const [recheckMatches, setRecheckMatches] = useState<number | null>(null)
@@ -142,7 +154,8 @@ export function TextRedactionWorkspace({
         notSearched: preview.pagesNotSearched ?? [],
         small: preview.smallPicturesNotSearched ?? [],
         stamps: preview.stampsNotSearched ?? [],
-        numbers: preview.numbersToCheck ?? []
+        numbers: preview.numbersToCheck ?? [],
+        endings: preview.numberEndings ?? []
       })
       setOffPage(Object.entries(preview.nonStreamHits).some(([kind, hits]) => kind !== 'attachmentsNotChecked' && hits.length > 0))
       setSelectedIds(preview.matches.map((m) => m.matchId))
@@ -158,7 +171,7 @@ export function TextRedactionWorkspace({
   }
 
   const handleSave = useCallback(async () => {
-    if (!sourceSha || !previewId || selectedIds.length === 0) return
+    if (!sourceSha || !previewId) return
     setBusy(true)
     setError(null)
     try {
@@ -190,7 +203,7 @@ export function TextRedactionWorkspace({
       }
       setResult(saved.result)
       onStatus?.(
-        `Saved redacted copy: ${saved.result.redactedMatchCount} ${saved.result.redactedMatchCount === 1 ? 'match' : 'matches'} removed.${
+        `Saved redacted copy: ${blackedOut(saved.result)} ${blackedOut(saved.result) === 1 ? 'match' : 'matches'} blacked out. Look it over before you share it.${
           saved.result.verification.verified ? '' : ' Some of it could not be checked. See the report.'}`
       )
     } catch (err) {
@@ -219,6 +232,10 @@ export function TextRedactionWorkspace({
       setBusy(false)
     }
   }, [result, parsedTerms, patterns])
+
+  const found = result?.verification.foundInCopy ?? []
+  // A scan nobody has read is read while the copy is made, and what turns up is blacked out.
+  const canSave = selectedIds.length > 0 || (matches.length === 0 && scans.notSearched.length > 0)
 
   return (
     <div className="preflight-backdrop" onMouseDown={onClose}>
@@ -306,9 +323,13 @@ export function TextRedactionWorkspace({
                   copy, which leaves all of those out.
                 </Warning>
               )}
-              <ScanWarnings scanned={scans.scanned} notSearched={scans.notSearched} small={scans.small} stamps={scans.stamps} numbers={scans.numbers} />
+              <ScanWarnings scanned={scans.scanned} notSearched={scans.notSearched} small={scans.small} stamps={scans.stamps} numbers={scans.numbers} endings={scans.endings} />
               {matches.length === 0 ? (
-                <p>No matching sensitive text found.</p>
+                <p>
+                  No match was found.
+                  {scans.notSearched.length > 0 &&
+                    ' Pages that are only pictures are read while a copy is made, and matches there are blacked out then. Running OCR first lets you choose them here.'}
+                </p>
               ) : (
                 <ul>
                   {matches.map((m) => (
@@ -337,13 +358,28 @@ export function TextRedactionWorkspace({
                 Output: <code>{result.output_path}</code>
               </p>
               <p>
-                {result.redactedMatchCount === 1 ? 'One match was' : `${result.redactedMatchCount} matches were`} blacked out.
+                {blackedOut(result) === 1 ? 'One match was' : `${blackedOut(result)} matches were`} blacked out.
+                {!!result.onlyInComments && (
+                  result.onlyInComments === 1
+                    ? ' One more was only in a comment. Comments are not in the copy.'
+                    : ` ${result.onlyInComments} more were only in comments. Comments are not in the copy.`
+                )}
                 {!result.verification.verified
                   ? ' Some of the copy could not be checked. See below.'
                   : result.verification.notSearchable?.length
                     ? ' OCR could not read some pages again to check them. See below.'
-                    : ' Every page was read again, and nothing you chose was found.'}
+                    : ' Every page was read again, and the search found nothing more.'}
               </p>
+              <p>
+                <strong>The search can miss a number,</strong> such as an account number with no label or one that OCR
+                misread. Look over the pages before you share the copy.
+              </p>
+              {found.length > 0 && (
+                <p>
+                  This includes {found.reduce((sum, one) => sum + one.count, 0)} that only turned up when the copy was
+                  read: {pageList(found.map((one) => one.pageNumber))}. Look there to see that nothing else was covered.
+                </p>
+              )}
               <p>
                 Every page is a new picture. Links, bookmarks, form boxes, comments and attached files are not in the copy.
                 You can search it, but the words were read by OCR, so some may be wrong.
@@ -391,6 +427,7 @@ export function TextRedactionWorkspace({
                 small={result.smallPicturesNotSearched ?? []}
                 stamps={[]}
                 numbers={result.numbersToCheck ?? []}
+                endings={result.numberEndings ?? []}
               />
               {!!result.commentsRemoved && (
                 <Warning>
@@ -434,7 +471,7 @@ export function TextRedactionWorkspace({
               type="button"
               className="primary"
               onClick={() => void handleSave()}
-              disabled={busy || !previewId || selectedIds.length === 0}
+              disabled={busy || !previewId || !canSave}
             >
               Save redacted copy…
             </button>

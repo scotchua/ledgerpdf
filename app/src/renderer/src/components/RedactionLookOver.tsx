@@ -11,6 +11,7 @@ function reasons(result: TextRedactionApplyResult): Map<number, string[]> {
     for (const page of pages ?? []) why.set(page, [...(why.get(page) ?? []), text])
   }
   add(check.pictureMoreFound, 'More matching text was found here.')
+  add(check.foundInCopy?.map((one) => one.pageNumber), 'More was found and blacked out while the copy was read.')
   add(check.pictureNotRead, 'This page could not be fully read.')
   add(check.stampsNotChecked, 'A stamp or mark here holds a picture or other matching text.')
   add(check.pagesNotSearched, 'A picture or unusual lettering here was not searched.')

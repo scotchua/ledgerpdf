@@ -2253,7 +2253,7 @@ def test_a_date_box_beside_an_account_box(tmp_path, reader):
 
 
 def test_the_start_of_an_account_number_is_no_account_number(tmp_path, reader):
-    src = pdf(tmp_path / "invoice.pdf", typed((72, 92, "Account No. 123456 7890")), typed((72, 92, "Invoice 123456")))
+    src = pdf(tmp_path / "invoice.pdf", typed((72, 92, "Account No. 123456 7890")), typed((72, 92, "Ref. 123456")))
     found = search_sensitive_text({"path": src, "patterns": ["account"]})
     assert {m["pageNumber"] for m in found["matches"]} == {1} and found["numbersToCheck"] == [2]
 
@@ -2499,3 +2499,172 @@ def test_letters_a_reader_makes_out_of_black_do_not_count(tmp_path, monkeypatch,
     src = pdf(tmp_path / "a.pdf", typed((72, 92, SSN), *([] if clean else [(150, 92, "6")])))
     verification = redact(src, tmp_path / "out.pdf", patterns=[], terms=[SSN])["verification"]
     assert verification["verified"] is clean and verification["pictureNotRead"] == ([] if clean else [1])
+
+
+# Codex round 17, and what a test with 240 made-up tax pages found.
+
+
+@pytest.mark.parametrize("second", ["2026", "1998"])
+def test_a_heading_that_starts_with_a_year_does_not_hide_the_column_beside_it(tmp_path, reader, second):
+    src = pdf(tmp_path / "a.pdf", typed((72, 92, "ACCT 888888")),
+              typed((72, 92, "Account No."), (200, 92, f"{second} Balance"), (72, 108, "123456.78"), (200, 108, "$200")))
+    redact(src, tmp_path / "out.pdf", patterns=["account"])
+    assert left(tmp_path / "out.pdf", 1).split() == ["Account", "No.", second, "Balance", "$200"]
+
+
+@pytest.mark.parametrize("sure", [True, False])
+def test_a_known_number_the_copy_shows_over_two_lines_is_blacked_out(tmp_path, monkeypatch, sure):
+    """Drawn as lines on page 2, so that only the reader sees it."""
+    shown = {"lines": [[("900-12-", [72, HIGH - 104, 121, HIGH - 92], True)], [("3456", [72, HIGH - 118, 100, HIGH - 106], sure)]]}
+
+    def read(data, index, turned=None):
+        if index == 0:
+            return []
+        with pdfium.PdfDocument(data) as doc:
+            image = doc[1].render(scale=2).to_pil().convert("RGB")
+        return [] if dark(image, 74, 94, 118, 102) > 0.9 else shown["lines"]
+    monkeypatch.setattr(picture_redaction, "read_page", read)
+    src = pdf(tmp_path / "a.pdf", typed((72, 92, SSN)), typed((72, 300, "Total")))
+    result = redact(src, tmp_path / "out.pdf")
+    assert result["verification"]["foundInCopy"] == [{"pageNumber": 2, "count": 1}]
+    image = pictures(tmp_path / "out.pdf")[1]
+    assert dark(image, 74, 94, 118, 102) > 0.95 and dark(image, 74, 107, 98, 116) > 0.95
+
+
+def test_what_the_copy_still_shows_is_blacked_out_but_not_a_number_that_stays(tmp_path, monkeypatch):
+    hers = [(OTHER, [72, HIGH - 212, 150, HIGH - 198], True)]
+
+    def read(data, index, turned=None):
+        with pdfium.PdfDocument(data) as doc:
+            image = doc[0].render(scale=2).to_pil().convert("RGB")
+        more = [] if dark(image, 76, 402, 146, 410) > 0.9 else [[("900-55-4321", [72, HIGH - 412, 150, HIGH - 400], True)]]
+        return [hers, *more]
+    monkeypatch.setattr(picture_redaction, "read_page", read)
+    src = pdf(tmp_path / "a.pdf", typed((72, 92, SSN), (72, 210, OTHER)))
+    first = search_sensitive_text({"path": src, "patterns": ["ssn"]})["matches"]
+    result = redact(src, tmp_path / "out.pdf", approved_match_ids=[m["matchId"] for m in first if m["text"] == SSN])
+    image = pictures(tmp_path / "out.pdf")[0]
+    assert dark(image, 76, 402, 146, 410) > 0.95 and dark(image, 72, 198, 150, 212) < 0.5
+    assert result["verification"]["foundInCopy"] == [{"pageNumber": 1, "count": 1}] and result["verification"]["pictureMoreFound"] == []
+
+
+@pytest.mark.parametrize("text", ["Account: 123456.78", "ACCT 456789.02", "Account No. A123456.78"])
+def test_a_labeled_account_number_with_a_point_is_listed_or_named(tmp_path, reader, text):
+    found = search_sensitive_text({"path": pdf(tmp_path / "a.pdf", typed((72, 92, text))), "patterns": ["account"]})
+    assert found["matchCount"] == 1 or found["numbersToCheck"] == [1]
+
+
+@pytest.mark.parametrize("text", ["Account: 12345.78", "Account: $123,456.78"])
+def test_an_amount_after_account_is_not_named(tmp_path, reader, text):
+    found = search_sensitive_text({"path": pdf(tmp_path / "a.pdf", typed((72, 92, text))), "patterns": ["account"]})
+    assert found["matchCount"] == 0 and found["numbersToCheck"] == []
+
+
+def test_a_number_a_person_typed_in_is_found_however_the_line_breaks(tmp_path, reader):
+    src = pdf(tmp_path / "a.pdf", typed((72, 92, SSN)), typed((72, 92, "SSN 90012"), (72, 108, "3456"), (72, 300, "Total")))
+    redact(src, tmp_path / "out.pdf", patterns=[], terms=[SSN])
+    assert left(tmp_path / "out.pdf", 1).split() == ["SSN", "Total"]
+
+
+def test_a_whole_second_reading_replaces_a_part():
+    part, whole = ("900-", [72, 690, 100, 702], False), ("900-98-7654", [72, 690, 150, 702], True)
+    name = ("Jane", [20, 690, 60, 702], True)
+    read = picture_redaction.also_read([[name, part]], [[name, whole]], [])
+    assert [[w[0] for w in line] for line in read] == [["Jane", "900-98-7654"]]
+    # A second reading that has less changes nothing.
+    assert picture_redaction.also_read([[name, whole]], [[name, part]], []) == [[name, whole]]
+
+
+def test_a_word_beside_black_that_was_first_read_with_it_stays_searchable():
+    black, both = [100, 690, 170, 702], ("IIIwages", [100, 690, 212, 702], False)
+    read = picture_redaction.also_read([[both]], [[("wages", [174, 690, 212, 702], True)]], [black])
+    assert "wages" in [w[0] for line in read for w in line]
+
+
+@pytest.mark.parametrize("pattern, first, second", [
+    ("account", "Account No. 12345678", "1234/5678"), ("ssn", f"SSN {SSN}", "900/12/3456")])
+def test_a_known_number_with_slashes_is_found(tmp_path, reader, pattern, first, second):
+    src = pdf(tmp_path / "a.pdf", typed((72, 92, first)), typed((72, 92, f"Ref {second}")))
+    redact(src, tmp_path / "out.pdf", patterns=[pattern])
+    assert left(tmp_path / "out.pdf", 1).split() == ["Ref"]
+
+
+@pytest.mark.parametrize("term, text", [
+    ("\u0395\u03bb\u03ad\u03bd\u03b7", "\u0395\u03bb\u03ad\u03bd\u03b7"), ("\u0395\u03bb\u03ad\u03bd\u03b7", "\u0395\u03bb\u03b5\u03bd\u03b7"),
+    ("\u0410\u043d\u0434\u0440\u0435\u0439", "\u0410\u043d\u0434\u0440\u0435\u0439"), ("\uae40\ubbfc", "\uae40\ubbfc"), ("Account", "\u0410\u0441count")])
+def test_a_name_in_other_letters_is_found(term, text):
+    (_, rx), = text_redaction._compile_matchers([term], [], [])
+    assert rx.search(text.translate(picture_redaction.LOOKALIKES))
+
+
+def test_an_account_number_with_two_points_is_taken_whole(tmp_path, reader):
+    src = pdf(tmp_path / "a.pdf", typed((72, 92, "Account No. 123.456.789")), typed((72, 92, "Ref. 123456")))
+    assert [m["text"] for m in search_sensitive_text({"path": src, "patterns": ["account"]})["matches"]] == ["Account No. 123.456.789"]
+
+
+@pytest.mark.parametrize("label", ["Member number", "Policy No.", "Loan #", "Contract number:", "Checking", "Savings:"])
+@pytest.mark.parametrize("below", [True, False])
+def test_account_numbers_with_other_names_are_found(tmp_path, reader, label, below):
+    lines = [(72, 92, label), (72, 106, "98765432")] if below else [(72, 92, f"{label} 98765432")]
+    redact(pdf(tmp_path / "a.pdf", typed(*lines)), tmp_path / "out.pdf", patterns=["account"])
+    assert not any(ch.isdigit() for ch in left(tmp_path / "out.pdf", 0))
+
+
+@pytest.mark.parametrize("text", ["Savings 125000", "Policy 123456 is ours", "Loan 250000 at 6%"])
+def test_a_round_amount_beside_such_a_word_stays(tmp_path, reader, text):
+    assert search_sensitive_text({"path": pdf(tmp_path / "a.pdf", typed((72, 92, text))), "patterns": ["account"]})["matchCount"] == 0
+
+
+@pytest.mark.parametrize("text", ["Invoice 489821", "OMB No. 1545-0074", "CUSIP 820037A33", "Phone (907) 555-1234", "Shares: 2418.9513"])
+def test_a_number_whose_label_says_what_it_is_is_not_named(tmp_path, reader, text):
+    assert search_sensitive_text({"path": pdf(tmp_path / "a.pdf", typed((72, 92, text))), "patterns": ["ssn", "account"]})["numbersToCheck"] == []
+
+
+def test_the_report_says_which_numbers_to_look_at_without_writing_them_out(tmp_path, reader):
+    src = pdf(tmp_path / "a.pdf", typed((72, 92, "Ref 77701234"), (72, 120, "Ref 77705678")))
+    found = search_sensitive_text({"path": src, "patterns": ["account"]})
+    assert found["numberEndings"] == [{"pageNumber": 1, "endings": ["1234", "5678"], "more": 0}]
+
+
+@pytest.mark.parametrize("said", [["6661 24825"], ["89 98528108"], ["|5|8|10|0|20|7|7|"], ["2 2000006 1"], ["5810 2077"]])
+def test_a_badly_read_number_below_its_heading_is_found_on_a_scan(said):
+    lines = [[("SSN", [72, 700, 90, 706], True), ("Date", [300, 700, 320, 706], True)],
+             [(w, [72 + 24 * k, 688, 92 + 24 * k, 696], True) for k, w in enumerate(said[0].split())] + [("12/16/2025", [300, 688, 340, 696], True)]]
+    found = picture_redaction.under_tax_labels(lines, text_redaction._TAX_HEADS)
+    assert [text for text, _ in found] == said
+
+
+@pytest.mark.parametrize("value", ["12/16/2025", "782,159.39", "XXX-XX-1461", "12345"])
+def test_other_things_below_such_a_heading_stay(value):
+    lines = [[("SSN", [72, 700, 90, 706], True)], [(value, [72, 688, 130, 696], True)]]
+    assert picture_redaction.under_tax_labels(lines, text_redaction._TAX_HEADS) == []
+
+
+def test_a_match_that_was_only_in_a_comment_is_counted_apart(tmp_path, reader):
+    src = pdf(tmp_path / "a.pdf", typed((72, 92, "Nothing here")))
+    with pikepdf.open(src, allow_overwriting_input=True) as doc:
+        doc.pages[0].Annots = doc.make_indirect(pikepdf.Array([doc.make_indirect(pikepdf.Dictionary(
+            Type=Name.Annot, Subtype=Name.Text, Rect=[300, 300, 320, 320], Contents=f"SSN {SSN}"))]))
+        doc.save(src)
+    result = redact(src, tmp_path / "out.pdf")
+    assert result["redactedMatchCount"] == 1 and result["onlyInComments"] == 1
+
+
+def test_a_page_the_reader_sees_nothing_on_is_read_again_smaller(monkeypatch, tmp_path):
+    sizes = []
+
+    def once(png):
+        with Image.open(png) as image:
+            sizes.append(image.width)
+        return ([], None) if len(sizes) == 1 else ([{"t": "Total", "box": [0.1, 0.1, 0.2, 0.12], "conf": 99.0}], None)
+    monkeypatch.setattr(ocr, "_BACKENDS", [("stand-in", lambda: True, once)])
+    monkeypatch.delenv("WPT_OCR_ENGINE", raising=False)
+    with pdfium.PdfDocument(pdf(tmp_path / "a.pdf", typed((72, 92, "Total")))) as doc:
+        words, problem, _ = ocr.ocr_page(doc[0])
+    assert [w["t"] for w in words] == ["Total"] and problem is None and sizes[1] < sizes[0]
+
+
+def test_a_word_beside_a_single_word_goes_on_the_right_side():
+    one, two = ("900-12-", [72, 690, 120, 702], True), ("3456", [122, 690, 150, 702], True)
+    for first, second in ((one, [one, two]), (two, [one, two])):
+        assert [[w[0] for w in line] for line in picture_redaction.also_read([[first]], [second], [])] == [["900-12-", "3456"]]

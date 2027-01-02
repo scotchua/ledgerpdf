@@ -377,6 +377,7 @@ const api = {
     smallPicturesNotSearched?: number[]
     stampsNotSearched?: number[]
     numbersToCheck?: number[]
+    numberEndings?: { pageNumber: number; endings: string[]; more: number }[]
   }> => ipcRenderer.invoke('redact:preview_text', req),
   textRedactSave: (req: {
     path: string

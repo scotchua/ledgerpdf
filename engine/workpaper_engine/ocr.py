@@ -254,6 +254,15 @@ def ocr_page(page) -> tuple[list[dict], str | None, str | None]:
                 if forced:
                     break
                 continue
+            for smaller in (0.84, 0.72):
+                # Apple's reader now and then returns nothing at all for a full page with a large black area, and reads
+                # the same page at another size.
+                low, high = image.getextrema()
+                if words or high - low < 64:
+                    break
+                image.resize((max(1, round(image.width * smaller)), max(1, round(image.height * smaller)))).save(png)
+                words, problem = read(png)
+                words = [] if problem else words
             # Applied here, not per backend, so the floor means the same thing
             # whichever engine produced the number.
             return (

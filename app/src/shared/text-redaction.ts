@@ -8,6 +8,13 @@ export interface TextRedactionMatch {
   boxesPdfPt: [number, number, number, number][]
 }
 
+/** The last four digits of each long number on a page that was not listed, to find it by, and how many more there are. */
+export interface NumberEndings {
+  pageNumber: number
+  endings: string[]
+  more: number
+}
+
 export interface TextRedactionSearchResult {
   source_sha256: string
   matchCount: number
@@ -23,6 +30,7 @@ export interface TextRedactionSearchResult {
   stampsNotSearched?: number[]
   /** Pages with a long number that the search did not list, because it is not clear what it is. */
   numbersToCheck?: number[]
+  numberEndings?: NumberEndings[]
 }
 
 export interface TextRedactionApplyResult {
@@ -31,12 +39,15 @@ export interface TextRedactionApplyResult {
   output_path: string
   output_sha256: string
   redactedMatchCount: number
+  /** Of those, the ones that stood only in a comment, so nothing was blacked out for them. */
+  onlyInComments?: number
   excisedCharCount: number
   /** Every page of the copy: each one is a new picture, with words read from that picture for searching. */
   rasterizedPages: number
   smallPicturesNotSearched?: number[]
   scannedPages?: number[]
   numbersToCheck?: number[]
+  numberEndings?: NumberEndings[]
   /** Files attached to the source. None of them go into the copy. */
   attachmentsRemoved?: number
   /** Comments and marks in the source. The copy does not have them as comments. */
@@ -47,6 +58,8 @@ export interface TextRedactionApplyResult {
     pictureNotRead?: number[]
     /** Pages of the copy where reading them again found another match. */
     pictureMoreFound?: number[]
+    /** Matches that only turned up when the copy was read. They were blacked out too. */
+    foundInCopy?: { pageNumber: number; count: number }[]
     /** Pages with a stamp or mark that holds a picture, which is not searched, or another match. */
     stampsNotChecked?: number[]
     pagesNotSearched?: number[]

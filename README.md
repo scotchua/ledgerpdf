@@ -86,9 +86,11 @@ tapes that show their addends, and link a figure to the page that supports it.
   a separate copy. Every page of the copy is a new picture with the words blacked
   out, so nothing hidden in the PDF comes along. OCR then makes the copy
   searchable. The copy has no links, bookmarks, form boxes, comments or attached
-  files. Run OCR on scans first or their words are not searched. OCR can miss a
-  number, so you can look over the pages of the copy in the same window before
-  you share it.
+  files. Run OCR on scans first to choose the matches on them yourself. Otherwise
+  they are read while the copy is made, and matches are blacked out then. The
+  search can miss a number, such as an account number with no label or one that OCR
+  misread, so look over the pages of the copy in the same window before you share
+  it.
 - **Fill a PDF form.** Enter text or check boxes across several pages of a
   saved form. Review the changes together and save one new interactive PDF.
 - **Agents work in the same binder.** Not a chat box bolted onto a GUI — an MCP

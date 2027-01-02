@@ -166,6 +166,13 @@ def _recognize(page, name, read):
             _refuse('VERIFY_FAILED', 'OCR returned an unbounded confidence value.')
         if conf < ocr.MIN_CONFIDENCE:
             continue  # Same disclosed 40/100 floor as ordinary local OCR.
+        if isinstance(value, str):
+            value = _western(value)
+            if value == '?' != item['t']:
+                continue  # One stray sign. A whole word in another alphabet is refused below.
+        if isinstance(box, (list, tuple)) and len(box) == 4 and all(type(v) in (int, float) and -.02 <= v <= 1.02 for v in box):
+            # A word at the edge of a tilted scan may run a hair past it.
+            box = [min(1.0, max(0.0, v)) for v in box]
         if (not isinstance(value, str) or not 1 <= len(value) <= MAX_TOKEN_CHARS or
                 not value.isprintable() or not _win_ansi(value) or
                 not isinstance(box, (list, tuple)) or len(box) != 4 or
@@ -192,6 +199,17 @@ def _win_ansi(value):
     except UnicodeEncodeError:
         return False
     return True
+
+
+def _western(value):
+    """The word in letters the page's font has. A reader now and then returns a look-alike from another alphabet, and
+    one such letter must not cost the whole page. One with no counterpart becomes a question mark."""
+    if _win_ansi(value):
+        return value
+    from .picture_redaction import LOOKALIKES
+    plain = ''.join(ch if _win_ansi(ch) else one if len(one := ch.translate(LOOKALIKES)) == 1 and _win_ansi(one) else '?'
+                    for ch in value)
+    return value if len(value) > 1 and not plain.strip('?') else plain
 
 
 def _pdf_text(value):
@@ -331,6 +349,10 @@ def _bounds_match(actual, expected, text=''):
     descenders and OCR's pixel edge, but width, height, and overlap must agree.
     X8: Skip the vertical height ratio check for punctuation-only words (e.g. a lone '-').
     """
+    if len(text) == 1:
+        # A reader's box for one thin letter, such as a 1, is much wider than the letter.
+        return all(expected[low] - .01 <= actual[low] and actual[high] <= expected[high] + .01 and actual[low] < actual[high]
+                   for low, high in ((0, 2), (1, 3)))
     is_punct_only = bool(text) and all(not ch.isalnum() for ch in text)
     axes = ((0, 2),) if is_punct_only else ((0, 2), (1, 3))
     for left, right in axes:
@@ -343,7 +365,7 @@ def _bounds_match(actual, expected, text=''):
         overlap = max(0, min(a1, e1) - max(a0, e0))
         if not .6 <= ratio <= 1.6 or overlap / max(actual_span, expected_span) < .5:
             return False
-        if abs((a0 + a1 - e0 - e1) / 2) > .01:
+        if abs((a0 + a1 - e0 - e1) / 2) > max(.01, .2 * expected_span):
             return False
     return True
 
